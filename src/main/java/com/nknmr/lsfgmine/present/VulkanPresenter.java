@@ -408,7 +408,13 @@ public final class VulkanPresenter implements AutoCloseable {
             // probe0..probe8 walk the chain in order, so the first one that comes back
             // black names the stage that stopped producing.
             int probeIndex = test.startsWith("probe") ? parseProbe(test) : -1;
-            boolean interpolate = lsfgGraph != null && realFrames > 0;
+            // Only in a world. A menu has nothing to smooth between, and the history it
+            // would leave behind is a frame the next world frame must not be blended with.
+            boolean inWorld = net.minecraft.client.Minecraft.getInstance().level != null;
+            boolean interpolate = lsfgGraph != null && realFrames > 0 && inWorld;
+            if (!inWorld) {
+                realFrames = 0;
+            }
             if (interpolate) {
                 lsfgGraph.recordShared(frame.commandBuffer(), realFrames);
                 lsfgGraph.recordGenerated(frame.commandBuffer(), realFrames, 0);
