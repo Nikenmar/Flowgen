@@ -268,12 +268,11 @@ public final class Presentation {
 
             // Everything able to decline this frame happens inside beginFrame, before any
             // OpenGL work is committed, so a refusal here costs nothing but a fallback.
-            int sharedBuffer = active.beginFrame(width, height);
-            if (sharedBuffer == 0) {
+            if (active.beginFrame(width, height) == 0) {
                 return false;
             }
 
-            readIntoSharedBuffer(target.frameBufferId, sharedBuffer, width, height);
+            readIntoSharedBuffer(target.frameBufferId, active.finalGlBuffer(), width, height);
 
             active.endFrame();
             framePresented = true;
@@ -289,6 +288,36 @@ public final class Presentation {
             LSFGMine.LOGGER.error("Presentation failed mid-frame; handing back to OpenGL", throwable);
             teardown();
             return false;
+        }
+    }
+
+    /**
+     * Reads the world into the buffer the interpolation works from, before the interface is
+     * drawn over it.
+     * <p>
+     * Does nothing when the takeover is not engaged, and on frames where no world is drawn
+     * it is simply never reached.
+     */
+    public static void captureWorld() {
+        VulkanPresenter active = presenter;
+        if (active == null) {
+            return;
+        }
+        try {
+            RenderTarget target = Minecraft.getInstance().getMainRenderTarget();
+            int width = target.width;
+            int height = target.height;
+            int worldBuffer = active.beginFrame(width, height);
+            if (worldBuffer == 0) {
+                return;
+            }
+            readIntoSharedBuffer(target.frameBufferId, worldBuffer, width, height);
+            active.markWorldCaptured();
+        } catch (Throwable throwable) {
+            unavailable = true;
+            unavailableReason = String.valueOf(throwable.getMessage());
+            LSFGMine.LOGGER.error("Could not capture the world; handing back to OpenGL", throwable);
+            teardown();
         }
     }
 

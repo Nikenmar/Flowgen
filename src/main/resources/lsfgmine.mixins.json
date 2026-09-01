@@ -5,6 +5,7 @@
   "compatibilityLevel": "JAVA_21",
   "client": [
     "FrameRateMixin",
+    "GameRendererCaptureMixin",
     "MinecraftPresentMixin",
     "OptionsSubScreenAccessor",
     "RenderSystemSwapMixin",

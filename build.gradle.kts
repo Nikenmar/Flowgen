@@ -62,6 +62,25 @@ dependencies {
     // jarJar only packs the built artifact, so the development client would launch without
     // the Vulkan bindings and fail exactly where a user never would.
     "additionalRuntimeClasspath"("org.lwjgl:lwjgl-vulkan:${prop("lwjgl_version")}")
+    "additionalRuntimeClasspath"("org.lwjgl:lwjgl-shaderc:${prop("lwjgl_version")}")
+    "additionalRuntimeClasspath"("org.lwjgl:lwjgl-shaderc:${prop("lwjgl_version")}:natives-windows")
+
+    // Compiles the compositing shader at runtime. Vulkan takes only SPIR-V, and the one
+    // shader this mod writes itself has to come from somewhere.
+    jarJar(implementation("org.lwjgl:lwjgl-shaderc:${prop("lwjgl_version")}") {
+        isTransitive = false
+        version {
+            strictly("[${prop("lwjgl_version")},4.0)")
+            prefer(prop("lwjgl_version"))
+        }
+    })
+    jarJar(implementation("org.lwjgl:lwjgl-shaderc:${prop("lwjgl_version")}:natives-windows") {
+        isTransitive = false
+        version {
+            strictly("[${prop("lwjgl_version")},4.0)")
+            prefer(prop("lwjgl_version"))
+        }
+    })
 
     jarJar(implementation("org.lwjgl:lwjgl-vulkan:${prop("lwjgl_version")}") {
         isTransitive = false

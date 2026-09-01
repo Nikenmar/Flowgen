@@ -153,6 +153,11 @@ public final class LsfgGraph implements AutoCloseable {
         generated[generatedIndex].record(commandBuffer, frameIndex);
     }
 
+    /** The pool the graph's descriptor sets come from, sized for the composite too. */
+    public LsfgDescriptorPool pool() {
+        return pool;
+    }
+
     public int generatedCount() {
         return generatedCount;
     }

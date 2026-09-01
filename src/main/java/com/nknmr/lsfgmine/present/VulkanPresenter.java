@@ -11,6 +11,7 @@ package com.nknmr.lsfgmine.present;
 
 import com.nknmr.lsfgmine.LSFGMine;
 import com.nknmr.lsfgmine.config.LsfgConfig;
+import com.nknmr.lsfgmine.lsfg.CompositePass;
 import com.nknmr.lsfgmine.lsfg.LsfgGraph;
 import com.nknmr.lsfgmine.lsfg.LsfgPipelines;
 import com.nknmr.lsfgmine.vulkan.FrameImage;
@@ -108,13 +109,20 @@ public final class VulkanPresenter implements AutoCloseable {
     private int frameIndex;
 
     private VkSwapchain swapchain;
-    private InteropBuffer captured;
+    /**
+     * Two captures per frame: the world on its own, which is what gets interpolated, and
+     * the finished frame with the interface on it, which is what gets shown.
+     */
+    private InteropBuffer worldCapture;
+    private InteropBuffer finalCapture;
+    private boolean worldCaptured;
 
     /**
      * The two most recent frames. Interpolation needs a pair, and the newer of them is
      * also what the real frame is presented from, so no separate staging image exists.
      */
     private VkImage2D[] history;
+    private VkImage2D realFrame;
     private int realFrames;
     private boolean probed;
     private boolean needsProbeReport;
@@ -123,6 +131,8 @@ public final class VulkanPresenter implements AutoCloseable {
     private LsfgPipelines lsfgPipelines;
     private LsfgGraph lsfgGraph;
     private final List<VkImage2D> generatedOutputs = new ArrayList<>();
+    private final List<VkImage2D> composedOutputs = new ArrayList<>();
+    private final List<CompositePass> composites = new ArrayList<>();
     private InteropSemaphore glFinished;
     private InteropSemaphore vulkanFinished;
 
@@ -191,6 +201,21 @@ public final class VulkanPresenter implements AutoCloseable {
         this.lsfgPipelines = pipelines;
     }
 
+    /** The buffer the world, without any interface, is read into. */
+    public int worldGlBuffer() {
+        return worldCapture == null ? 0 : worldCapture.glBuffer();
+    }
+
+    /** The buffer the finished frame is read into. */
+    public int finalGlBuffer() {
+        return finalCapture == null ? 0 : finalCapture.glBuffer();
+    }
+
+    /** Records that the world was captured this frame, which is what makes it eligible. */
+    public void markWorldCaptured() {
+        worldCaptured = true;
+    }
+
     public void setVsync(boolean enabled) {
         if (vsync != enabled) {
             vsync = enabled;
@@ -206,8 +231,10 @@ public final class VulkanPresenter implements AutoCloseable {
      * {@link #endFrame}. Skipping is always safe here, because no handover has begun.
      */
     public int beginFrame(int width, int height) {
+        // Called twice a frame now — once when the world is ready and once when the
+        // finished frame is — and the preparation belongs to the first of them.
         if (pendingFrame != null) {
-            throw new IllegalStateException("beginFrame called twice without endFrame");
+            return worldCapture.glBuffer();
         }
         if (width <= 0 || height <= 0) {
             return 0;
@@ -219,10 +246,10 @@ public final class VulkanPresenter implements AutoCloseable {
         if (swapchain == null) {
             return 0;
         }
-        if (captured == null || !captured.matches(width, height)) {
+        if (worldCapture == null || !worldCapture.matches(width, height)) {
             recreateCapture(width, height);
         }
-        if (captured == null || history == null) {
+        if (worldCapture == null || finalCapture == null || history == null) {
             return 0;
         }
 
@@ -248,9 +275,10 @@ public final class VulkanPresenter implements AutoCloseable {
             // The previous frame's blit reads this same image. There is deliberately only
             // one shared image: a ring would let the game run ahead of what is actually on
             // screen, which is latency the mod cannot afford to add.
-            vulkanFinished.waitOnGl(captured.glBuffer());
+            vulkanFinished.waitOnGl(worldCapture.glBuffer());
+            vulkanFinished.waitOnGl(finalCapture.glBuffer());
         }
-        return captured.glBuffer();
+        return worldCapture.glBuffer();
     }
 
     /**
@@ -348,7 +376,8 @@ public final class VulkanPresenter implements AutoCloseable {
         }
         pendingFrame = null;
 
-        glFinished.signalFromGl(captured.glBuffer());
+        glFinished.signalFromGl(worldCapture.glBuffer());
+        glFinished.signalFromGl(finalCapture.glBuffer());
 
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkUtil.check(vkResetFences(context.device(), frame.fence()), "vkResetFences");
@@ -377,12 +406,30 @@ public final class VulkanPresenter implements AutoCloseable {
                     .layerCount(1));
             copy.get(0).imageOffset().set(0, 0, 0);
             copy.get(0).imageExtent().set(current.width(), current.height(), 1);
+            if (worldCaptured) {
+                vkCmdCopyBufferToImage(
+                        frame.commandBuffer(),
+                        worldCapture.buffer(),
+                        current.image(),
+                        VK_IMAGE_LAYOUT_GENERAL,
+                        copy
+                );
+            }
             vkCmdCopyBufferToImage(
                     frame.commandBuffer(),
-                    captured.buffer(),
-                    current.image(),
+                    finalCapture.buffer(),
+                    realFrame.image(),
                     VK_IMAGE_LAYOUT_GENERAL,
                     copy
+            );
+            generalBarrier(
+                    stack,
+                    frame.commandBuffer(),
+                    realFrame.image(),
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT
             );
 
             // The interpolation samples what was just written, and the blit below reads it
@@ -399,7 +446,9 @@ public final class VulkanPresenter implements AutoCloseable {
 
             // Interpolation needs a pair, so the first frame after a resize only fills
             // history and is shown as it is.
-            VkImage2D presented = current;
+            // The finished frame is what a real frame shows; the world capture only ever
+            // feeds the interpolation.
+            VkImage2D presented = realFrame;
             // Diagnostic: show the interpolated frame in place of the real one. A frame
             // that is merely half a step behind proves the whole chain, where showing both
             // would need pacing to be in place first.
@@ -411,7 +460,7 @@ public final class VulkanPresenter implements AutoCloseable {
             // Only in a world. A menu has nothing to smooth between, and the history it
             // would leave behind is a frame the next world frame must not be blended with.
             boolean inWorld = net.minecraft.client.Minecraft.getInstance().level != null;
-            boolean interpolate = lsfgGraph != null && realFrames > 0 && inWorld;
+            boolean interpolate = lsfgGraph != null && realFrames > 0 && inWorld && worldCaptured;
             if (!inWorld) {
                 realFrames = 0;
             }
@@ -419,7 +468,11 @@ public final class VulkanPresenter implements AutoCloseable {
                 lsfgGraph.recordShared(frame.commandBuffer(), realFrames);
                 lsfgGraph.recordGenerated(frame.commandBuffer(), realFrames, 0);
 
-                VkImage2D output = generatedOutputs.get(0);
+                // The composite reads what the interpolation just wrote, then the blit
+                // reads what the composite wrote.
+                composites.get(0).record(frame.commandBuffer());
+
+                VkImage2D output = composedOutputs.get(0);
                 generalBarrier(
                         stack,
                         frame.commandBuffer(),
@@ -489,6 +542,7 @@ public final class VulkanPresenter implements AutoCloseable {
                     VK_FILTER_LINEAR
             );
             realFrames++;
+            worldCaptured = false;
 
             // Once, after the temporal history has had a few frames to fill, so a probe
             // reports what the chain settles at rather than what it starts with.
@@ -542,9 +596,17 @@ public final class VulkanPresenter implements AutoCloseable {
         vkDeviceWaitIdle(context.device());
         vulkanHoldsCapture = false;
 
-        if (captured != null) {
-            captured.close();
-            captured = null;
+        if (worldCapture != null) {
+            worldCapture.close();
+            worldCapture = null;
+        }
+        if (finalCapture != null) {
+            finalCapture.close();
+            finalCapture = null;
+        }
+        if (realFrame != null) {
+            realFrame.close();
+            realFrame = null;
         }
         if (history != null) {
             for (VkImage2D image : history) {
@@ -558,7 +620,9 @@ public final class VulkanPresenter implements AutoCloseable {
             vulkanFinished = InteropSemaphore.create(context);
         }
         try {
-            captured = InteropBuffer.create(context, width, height);
+            worldCapture = InteropBuffer.create(context, width, height);
+            finalCapture = InteropBuffer.create(context, width, height);
+            realFrame = VkImage2D.create(context, width, height, FrameImage.FORMAT);
             history = new VkImage2D[]{
                     VkImage2D.create(context, width, height, FrameImage.FORMAT),
                     VkImage2D.create(context, width, height, FrameImage.FORMAT)
@@ -568,7 +632,8 @@ public final class VulkanPresenter implements AutoCloseable {
             moveEverythingToGeneral();
         } catch (RuntimeException exception) {
             LSFGMine.LOGGER.error("Could not allocate the {}x{} frame transport", width, height, exception);
-            captured = null;
+            worldCapture = null;
+            finalCapture = null;
             history = null;
         }
     }
@@ -588,6 +653,7 @@ public final class VulkanPresenter implements AutoCloseable {
         try {
             for (int i = 0; i < generatedFrames; i++) {
                 generatedOutputs.add(VkImage2D.create(context, width, height, FrameImage.FORMAT));
+                composedOutputs.add(VkImage2D.create(context, width, height, FrameImage.FORMAT));
             }
             lsfgGraph = new LsfgGraph(
                     context,
@@ -601,9 +667,22 @@ public final class VulkanPresenter implements AutoCloseable {
                     LsfgConfig.performance(),
                     LsfgConfig.hdr()
             );
+            for (int i = 0; i < generatedFrames; i++) {
+                composites.add(CompositePass.create(
+                        context,
+                        lsfgGraph.pool(),
+                        generatedOutputs.get(i),
+                        realFrame,
+                        history[0],
+                        composedOutputs.get(i)
+                ));
+            }
+
             LSFGMine.LOGGER.info(
-                    "Frame generation ready at {}x{}: {} generated frame(s) per rendered frame",
-                    width, height, generatedFrames
+                    "Frame generation ready at {}x{}: {} generated frame(s) per rendered frame, "
+                            + "runtime shader compiler {}",
+                    width, height, generatedFrames,
+                    com.nknmr.lsfgmine.lsfg.CompositePass.available() ? "available" : "MISSING"
             );
         } catch (Throwable throwable) {
             LSFGMine.LOGGER.error("Could not build the frame generation graph", throwable);
@@ -626,6 +705,10 @@ public final class VulkanPresenter implements AutoCloseable {
         for (VkImage2D output : generatedOutputs) {
             all.add(output.image());
         }
+        for (VkImage2D output : composedOutputs) {
+            all.add(output.image());
+        }
+        all.add(realFrame.image());
         if (lsfgGraph != null) {
             for (long image : lsfgGraph.imageHandles()) {
                 all.add(image);
@@ -685,10 +768,18 @@ public final class VulkanPresenter implements AutoCloseable {
             lsfgGraph.close();
             lsfgGraph = null;
         }
+        for (CompositePass composite : composites) {
+            composite.close();
+        }
+        composites.clear();
         for (VkImage2D output : generatedOutputs) {
             output.close();
         }
         generatedOutputs.clear();
+        for (VkImage2D output : composedOutputs) {
+            output.close();
+        }
+        composedOutputs.clear();
     }
 
     private void recreateSwapchain() {
@@ -760,9 +851,17 @@ public final class VulkanPresenter implements AutoCloseable {
             swapchain.close();
             swapchain = null;
         }
-        if (captured != null) {
-            captured.close();
-            captured = null;
+        if (worldCapture != null) {
+            worldCapture.close();
+            worldCapture = null;
+        }
+        if (finalCapture != null) {
+            finalCapture.close();
+            finalCapture = null;
+        }
+        if (realFrame != null) {
+            realFrame.close();
+            realFrame = null;
         }
         if (history != null) {
             for (VkImage2D image : history) {
