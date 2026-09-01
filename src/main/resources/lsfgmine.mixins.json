@@ -4,6 +4,7 @@
   "package": "com.nknmr.lsfgmine.mixin",
   "compatibilityLevel": "JAVA_21",
   "client": [
+    "FrameRateMixin",
     "MinecraftPresentMixin",
     "OptionsSubScreenAccessor",
     "RenderSystemSwapMixin",

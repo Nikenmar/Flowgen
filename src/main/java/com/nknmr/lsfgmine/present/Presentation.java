@@ -97,6 +97,34 @@ public final class Presentation {
         return unavailable ? unavailableReason : null;
     }
 
+    /** Frames put on screen since the counter was last read, which is once a second. */
+    private static int presentedFrames;
+
+    /**
+     * Rewrites Minecraft's frame rate line to separate what was drawn from what was shown.
+     * <p>
+     * The two stop being the same number the moment interpolation is on, and that
+     * difference is the whole point of the mod, so it is worth reading directly rather
+     * than inferring from a counter that no longer means what it used to. The presented
+     * figure is measured, not the rendered one multiplied by the setting: if the extra
+     * frames are not actually reaching the screen, the line says so.
+     */
+    public static String decorateFrameRate(String original) {
+        int presented = presentedFrames;
+        presentedFrames = 0;
+
+        if (!engaged() || lsfg == null || !original.contains(" fps")) {
+            return original;
+        }
+        int space = original.indexOf(' ');
+        if (space <= 0) {
+            return original;
+        }
+        String rendered = original.substring(0, space);
+        String rest = original.substring(space + " fps".length());
+        return presented + " " + LsfgConfig.multiplier() + "XLSFG fps (" + rendered + " fps)" + rest;
+    }
+
     /**
      * Reports whether this frame was presented by Vulkan, and clears the flag.
      * <p>
@@ -249,6 +277,7 @@ public final class Presentation {
 
             active.endFrame();
             framePresented = true;
+            presentedFrames++;
             return true;
         } catch (Throwable throwable) {
             // Throwable rather than RuntimeException: LWJGL reports an exhausted off-heap
