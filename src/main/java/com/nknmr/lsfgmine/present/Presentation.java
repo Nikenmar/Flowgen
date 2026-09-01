@@ -11,7 +11,9 @@ package com.nknmr.lsfgmine.present;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.nknmr.lsfgmine.LSFGMine;
+import com.nknmr.lsfgmine.config.LosslessLocator;
 import com.nknmr.lsfgmine.config.LsfgConfig;
+import com.nknmr.lsfgmine.lsfg.LsfgPipelines;
 import com.nknmr.lsfgmine.vulkan.LargeStack;
 import com.nknmr.lsfgmine.vulkan.VkContext;
 import com.nknmr.lsfgmine.vulkan.VkUtil;
@@ -33,6 +35,7 @@ import org.lwjgl.vulkan.VkWin32SurfaceCreateInfoKHR;
 import org.lwjgl.vulkan.VkInstance;
 
 import java.nio.ByteBuffer;
+import java.nio.file.Path;
 import java.nio.LongBuffer;
 
 /**
@@ -57,6 +60,7 @@ public final class Presentation {
     private static long surface;
     private static VkContext context;
     private static VulkanPresenter presenter;
+    private static LsfgPipelines lsfg;
 
     private static boolean started;
 
@@ -153,6 +157,7 @@ public final class Presentation {
             // Published last: this field is what every other entry point reads, so it must
             // not become visible until everything behind it exists.
             presenter = created;
+            loadFrameGeneration();
             LSFGMine.LOGGER.info(
                     "Presenting through Vulkan on {} (OpenGL context: {})",
                     context.deviceName(),
@@ -168,6 +173,38 @@ public final class Presentation {
             LSFGMine.LOGGER.error("Could not take over presentation; Minecraft keeps presenting", throwable);
             teardown();
         }
+    }
+
+    /**
+     * Compiles the frame generation passes, if a copy of Lossless Scaling can be found.
+     * <p>
+     * Failing is not fatal and never touches presentation: without these the mod simply
+     * shows every frame once, which is what it does today anyway. Compiling them here
+     * rather than on the first interpolated frame means a shader the driver rejects is
+     * reported when the feature is switched on.
+     */
+    private static void loadFrameGeneration() {
+        Path dll = LosslessLocator.find();
+        if (dll == null) {
+            LSFGMine.LOGGER.info("Lossless Scaling was not found; frames are presented one for one");
+            return;
+        }
+        try {
+            lsfg = LsfgPipelines.create(
+                    context,
+                    dll,
+                    LsfgConfig.performance(),
+                    LsfgConfig.hdr()
+            );
+        } catch (Throwable throwable) {
+            lsfg = null;
+            LSFGMine.LOGGER.error("Could not compile the frame generation passes", throwable);
+        }
+    }
+
+    /** The compiled frame generation passes, or {@code null} when there are none. */
+    public static LsfgPipelines frameGeneration() {
+        return lsfg;
     }
 
     /**
@@ -274,6 +311,10 @@ public final class Presentation {
         framePresented = false;
         if (active != null) {
             active.close();
+        }
+        if (lsfg != null) {
+            lsfg.close();
+            lsfg = null;
         }
         // Ordered: the device has to be gone before the surface, and the surface before the
         // instance it was created from.

@@ -24,7 +24,10 @@ import org.lwjgl.vulkan.VkPhysicalDevice;
 import org.lwjgl.vulkan.VkPhysicalDeviceIDProperties;
 import org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties;
 import org.lwjgl.vulkan.VkPhysicalDeviceProperties;
+import org.lwjgl.vulkan.VkPhysicalDeviceFeatures2;
 import org.lwjgl.vulkan.VkPhysicalDeviceProperties2;
+import org.lwjgl.vulkan.VkPhysicalDeviceVulkan11Features;
+import org.lwjgl.vulkan.VkPhysicalDeviceVulkan12Features;
 import org.lwjgl.vulkan.VkQueue;
 import org.lwjgl.vulkan.VkQueueFamilyProperties;
 
@@ -64,8 +67,12 @@ import static org.lwjgl.vulkan.VK10.vkGetPhysicalDeviceProperties;
 import static org.lwjgl.vulkan.VK10.vkGetPhysicalDeviceQueueFamilyProperties;
 import static org.lwjgl.vulkan.VK11.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
 import static org.lwjgl.vulkan.VK11.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+import static org.lwjgl.vulkan.VK11.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+import static org.lwjgl.vulkan.VK12.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+import static org.lwjgl.vulkan.VK11.vkGetPhysicalDeviceFeatures2;
 import static org.lwjgl.vulkan.VK11.vkGetPhysicalDeviceProperties2;
 import static org.lwjgl.vulkan.VK12.VK_API_VERSION_1_2;
+import static org.lwjgl.vulkan.VK12.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
 
 /**
  * The Vulkan instance, device and queue the presentation path runs on.
@@ -86,6 +93,7 @@ public final class VkContext implements AutoCloseable {
     private final long commandPool;
     private final VkPhysicalDeviceMemoryProperties memoryProperties;
     private final String deviceName;
+    private final boolean float16;
 
     private VkContext(
             VkInstance instance,
@@ -95,7 +103,8 @@ public final class VkContext implements AutoCloseable {
             int queueFamilyIndex,
             long commandPool,
             VkPhysicalDeviceMemoryProperties memoryProperties,
-            String deviceName
+            String deviceName,
+            boolean float16
     ) {
         this.instance = instance;
         this.physicalDevice = physicalDevice;
@@ -105,6 +114,7 @@ public final class VkContext implements AutoCloseable {
         this.commandPool = commandPool;
         this.memoryProperties = memoryProperties;
         this.deviceName = deviceName;
+        this.float16 = float16;
     }
 
     /**
@@ -313,8 +323,31 @@ public final class VkContext implements AutoCloseable {
             }
             extensionNames.flip();
 
+            // Half precision is asked for because the frame generation passes ship in two
+            // builds and the fp16 one is the faster path. It is requested only where the
+            // device offers it; the full-precision passes are the fallback, not an error.
+            VkPhysicalDeviceVulkan12Features features12 = VkPhysicalDeviceVulkan12Features.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
+            VkPhysicalDeviceVulkan11Features features11 = VkPhysicalDeviceVulkan11Features.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES)
+                    .pNext(features12.address());
+            VkPhysicalDeviceFeatures2 features = VkPhysicalDeviceFeatures2.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
+                    .pNext(features11.address());
+            vkGetPhysicalDeviceFeatures2(physicalDevice, features);
+
+            // Half-precision arithmetic is useless without somewhere to keep the values,
+            // so both halves are required before the fp16 passes are considered available.
+            boolean float16 = features12.shaderFloat16()
+                    && features11.storageBuffer16BitAccess()
+                    && features11.uniformAndStorageBuffer16BitAccess();
+            features12.shaderFloat16(float16);
+            features11.storageBuffer16BitAccess(float16);
+            features11.uniformAndStorageBuffer16BitAccess(float16);
+
             VkDeviceCreateInfo createInfo = VkDeviceCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO)
+                    .pNext(features.address())
                     .pQueueCreateInfos(queueCreateInfo)
                     .ppEnabledExtensionNames(extensionNames);
 
@@ -347,7 +380,8 @@ public final class VkContext implements AutoCloseable {
                     queueFamilyIndex,
                     pPool.get(0),
                     memoryProperties,
-                    nameOf(physicalDevice)
+                    nameOf(physicalDevice),
+                    float16
             );
         }
     }
@@ -390,6 +424,11 @@ public final class VkContext implements AutoCloseable {
 
     public String deviceName() {
         return deviceName;
+    }
+
+    /** Whether half-precision shader arithmetic and 16-bit storage were enabled. */
+    public boolean float16() {
+        return float16;
     }
 
     /** Destroys the device; the instance belongs to the caller. */

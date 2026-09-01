@@ -59,6 +59,10 @@ neoForge {
 dependencies {
     compileOnly("net.caffeinemc:sodium-neoforge-mod:${prop("sodium_version")}")
 
+    // jarJar only packs the built artifact, so the development client would launch without
+    // the Vulkan bindings and fail exactly where a user never would.
+    "additionalRuntimeClasspath"("org.lwjgl:lwjgl-vulkan:${prop("lwjgl_version")}")
+
     jarJar(implementation("org.lwjgl:lwjgl-vulkan:${prop("lwjgl_version")}") {
         isTransitive = false
         version {
