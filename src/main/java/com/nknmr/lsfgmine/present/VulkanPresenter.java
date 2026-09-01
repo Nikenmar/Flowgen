@@ -10,7 +10,11 @@
 package com.nknmr.lsfgmine.present;
 
 import com.nknmr.lsfgmine.LSFGMine;
+import com.nknmr.lsfgmine.config.LsfgConfig;
+import com.nknmr.lsfgmine.lsfg.LsfgGraph;
+import com.nknmr.lsfgmine.lsfg.LsfgPipelines;
 import com.nknmr.lsfgmine.vulkan.FrameImage;
+import com.nknmr.lsfgmine.vulkan.VkImage2D;
 import com.nknmr.lsfgmine.vulkan.InteropBuffer;
 import com.nknmr.lsfgmine.vulkan.InteropSemaphore;
 import com.nknmr.lsfgmine.vulkan.VkContext;
@@ -31,6 +35,8 @@ import org.lwjgl.vulkan.VkSemaphoreCreateInfo;
 import org.lwjgl.vulkan.VkSubmitInfo;
 
 import java.nio.LongBuffer;
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.lwjgl.vulkan.KHRSwapchain.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 import static org.lwjgl.vulkan.VK10.VK_ACCESS_MEMORY_READ_BIT;
@@ -101,6 +107,13 @@ public final class VulkanPresenter implements AutoCloseable {
     private VkSwapchain swapchain;
     private InteropBuffer captured;
     private FrameImage frameImage;
+
+    /** Built beside the frame image, and only when there are passes to build it from. */
+    private LsfgPipelines lsfgPipelines;
+    private LsfgGraph lsfgGraph;
+    private VkImage2D historyA;
+    private VkImage2D historyB;
+    private final List<VkImage2D> generatedOutputs = new ArrayList<>();
     private InteropSemaphore glFinished;
     private InteropSemaphore vulkanFinished;
 
@@ -158,6 +171,15 @@ public final class VulkanPresenter implements AutoCloseable {
                 );
             }
         }
+    }
+
+    /**
+     * Supplies the compiled passes, which lets the interpolation graph be built whenever
+     * the frame size settles. Passing {@code null} leaves the presenter showing every frame
+     * once.
+     */
+    public void setFrameGeneration(LsfgPipelines pipelines) {
+        this.lsfgPipelines = pipelines;
     }
 
     public void setVsync(boolean enabled) {
@@ -465,6 +487,7 @@ public final class VulkanPresenter implements AutoCloseable {
             frameImage.close();
             frameImage = null;
         }
+        destroyFrameGeneration();
         if (glFinished == null) {
             glFinished = InteropSemaphore.create(context);
             vulkanFinished = InteropSemaphore.create(context);
@@ -472,10 +495,68 @@ public final class VulkanPresenter implements AutoCloseable {
         try {
             captured = InteropBuffer.create(context, width, height);
             frameImage = FrameImage.create(context, width, height);
+            buildFrameGeneration(width, height);
         } catch (RuntimeException exception) {
             LSFGMine.LOGGER.error("Could not allocate the {}x{} frame transport", width, height, exception);
             captured = null;
             frameImage = null;
+        }
+    }
+
+    /**
+     * Builds the interpolation for the current frame size.
+     * <p>
+     * Everything it allocates depends on the extent, so it is rebuilt alongside the frame
+     * image rather than kept across a resize. Failure is contained here: the presenter goes
+     * on showing every frame once, which is what it does without any of this.
+     */
+    private void buildFrameGeneration(int width, int height) {
+        if (lsfgPipelines == null) {
+            return;
+        }
+        int generatedFrames = Math.max(1, LsfgConfig.multiplier() - 1);
+        try {
+            historyA = VkImage2D.create(context, width, height, FrameImage.FORMAT);
+            historyB = VkImage2D.create(context, width, height, FrameImage.FORMAT);
+            for (int i = 0; i < generatedFrames; i++) {
+                generatedOutputs.add(VkImage2D.create(context, width, height, FrameImage.FORMAT));
+            }
+            lsfgGraph = new LsfgGraph(
+                    context,
+                    lsfgPipelines,
+                    historyA,
+                    historyB,
+                    generatedOutputs,
+                    LsfgConfig.flowScale(),
+                    LsfgConfig.performance(),
+                    LsfgConfig.hdr()
+            );
+            LSFGMine.LOGGER.info(
+                    "Frame generation ready at {}x{}: {} generated frame(s) per rendered frame",
+                    width, height, generatedFrames
+            );
+        } catch (Throwable throwable) {
+            LSFGMine.LOGGER.error("Could not build the frame generation graph", throwable);
+            destroyFrameGeneration();
+        }
+    }
+
+    private void destroyFrameGeneration() {
+        if (lsfgGraph != null) {
+            lsfgGraph.close();
+            lsfgGraph = null;
+        }
+        for (VkImage2D output : generatedOutputs) {
+            output.close();
+        }
+        generatedOutputs.clear();
+        if (historyA != null) {
+            historyA.close();
+            historyA = null;
+        }
+        if (historyB != null) {
+            historyB.close();
+            historyB = null;
         }
     }
 
@@ -535,6 +616,7 @@ public final class VulkanPresenter implements AutoCloseable {
             frameImage.close();
             frameImage = null;
         }
+        destroyFrameGeneration();
         if (glFinished != null) {
             glFinished.close();
             glFinished = null;

@@ -196,6 +196,7 @@ public final class Presentation {
                     LsfgConfig.performance(),
                     LsfgConfig.hdr()
             );
+            presenter.setFrameGeneration(lsfg);
         } catch (Throwable throwable) {
             lsfg = null;
             LSFGMine.LOGGER.error("Could not compile the frame generation passes", throwable);
