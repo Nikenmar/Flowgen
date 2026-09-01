@@ -116,12 +116,12 @@ public final class VulkanPresenter implements AutoCloseable {
      */
     private VkImage2D[] history;
     private int realFrames;
+    private boolean probed;
+    private boolean needsProbeReport;
 
     /** Built beside the frame image, and only when there are passes to build it from. */
     private LsfgPipelines lsfgPipelines;
     private LsfgGraph lsfgGraph;
-    private VkImage2D historyA;
-    private VkImage2D historyB;
     private final List<VkImage2D> generatedOutputs = new ArrayList<>();
     private InteropSemaphore glFinished;
     private InteropSemaphore vulkanFinished;
@@ -403,7 +403,11 @@ public final class VulkanPresenter implements AutoCloseable {
             // Diagnostic: show the interpolated frame in place of the real one. A frame
             // that is merely half a step behind proves the whole chain, where showing both
             // would need pacing to be in place first.
-            boolean showGenerated = "generated".equals(LsfgConfig.presentTest());
+            String test = LsfgConfig.presentTest();
+            boolean showGenerated = "generated".equals(test);
+            // probe0..probe8 walk the chain in order, so the first one that comes back
+            // black names the stage that stopped producing.
+            int probeIndex = test.startsWith("probe") ? parseProbe(test) : -1;
             boolean interpolate = lsfgGraph != null && realFrames > 0;
             if (interpolate) {
                 lsfgGraph.recordShared(frame.commandBuffer(), realFrames);
@@ -421,6 +425,20 @@ public final class VulkanPresenter implements AutoCloseable {
                 );
                 if (showGenerated) {
                     presented = output;
+                } else if (probeIndex >= 0) {
+                    VkImage2D probe = lsfgGraph.probe(probeIndex);
+                    if (probe != null) {
+                        generalBarrier(
+                                stack,
+                                frame.commandBuffer(),
+                                probe.image(),
+                                VK_ACCESS_SHADER_WRITE_BIT,
+                                VK_ACCESS_TRANSFER_READ_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT
+                        );
+                        presented = probe;
+                    }
                 }
             }
 
@@ -466,6 +484,13 @@ public final class VulkanPresenter implements AutoCloseable {
             );
             realFrames++;
 
+            // Once, after the temporal history has had a few frames to fill, so a probe
+            // reports what the chain settles at rather than what it starts with.
+            if (interpolate && !probed && realFrames > 8) {
+                probed = true;
+                needsProbeReport = true;
+            }
+
             transition(
                     stack,
                     frame.commandBuffer(),
@@ -497,6 +522,11 @@ public final class VulkanPresenter implements AutoCloseable {
             if (!swapchain.present(pendingImageIndex, frame.renderFinished())) {
                 swapchainOutOfDate = true;
             }
+        }
+
+        if (needsProbeReport) {
+            needsProbeReport = false;
+            ChainProbe.report(context, lsfgGraph, generatedOutputs.get(0));
         }
     }
 
@@ -550,16 +580,16 @@ public final class VulkanPresenter implements AutoCloseable {
         }
         int generatedFrames = Math.max(1, LsfgConfig.multiplier() - 1);
         try {
-            historyA = VkImage2D.create(context, width, height, FrameImage.FORMAT);
-            historyB = VkImage2D.create(context, width, height, FrameImage.FORMAT);
             for (int i = 0; i < generatedFrames; i++) {
                 generatedOutputs.add(VkImage2D.create(context, width, height, FrameImage.FORMAT));
             }
             lsfgGraph = new LsfgGraph(
                     context,
                     lsfgPipelines,
-                    historyA,
-                    historyB,
+                    // The very images the captured frame is copied into. Giving the graph
+                    // its own pair would leave it reading two images nobody ever writes.
+                    history[0],
+                    history[1],
                     generatedOutputs,
                     LsfgConfig.flowScale(),
                     LsfgConfig.performance(),
@@ -636,6 +666,14 @@ public final class VulkanPresenter implements AutoCloseable {
         LSFGMine.LOGGER.debug("Moved {} images into the general layout", all.size());
     }
 
+    private static int parseProbe(String test) {
+        try {
+            return Integer.parseInt(test.substring("probe".length()));
+        } catch (NumberFormatException exception) {
+            return -1;
+        }
+    }
+
     private void destroyFrameGeneration() {
         if (lsfgGraph != null) {
             lsfgGraph.close();
@@ -645,14 +683,6 @@ public final class VulkanPresenter implements AutoCloseable {
             output.close();
         }
         generatedOutputs.clear();
-        if (historyA != null) {
-            historyA.close();
-            historyA = null;
-        }
-        if (historyB != null) {
-            historyB.close();
-            historyB = null;
-        }
     }
 
     private void recreateSwapchain() {

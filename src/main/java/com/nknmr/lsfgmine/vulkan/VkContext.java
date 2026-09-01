@@ -10,7 +10,9 @@
 package com.nknmr.lsfgmine.vulkan;
 
 import com.nknmr.lsfgmine.LSFGMine;
+import com.nknmr.lsfgmine.config.LsfgConfig;
 import org.lwjgl.PointerBuffer;
+import org.lwjgl.vulkan.EXTDebugUtils;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VkApplicationInfo;
 import org.lwjgl.vulkan.VkCommandPoolCreateInfo;
@@ -20,6 +22,9 @@ import org.lwjgl.vulkan.VkDeviceQueueCreateInfo;
 import org.lwjgl.vulkan.VkExtensionProperties;
 import org.lwjgl.vulkan.VkInstance;
 import org.lwjgl.vulkan.VkInstanceCreateInfo;
+import org.lwjgl.vulkan.VkLayerProperties;
+import org.lwjgl.vulkan.VkDebugUtilsMessengerCallbackDataEXT;
+import org.lwjgl.vulkan.VkDebugUtilsMessengerCreateInfoEXT;
 import org.lwjgl.vulkan.VkPhysicalDevice;
 import org.lwjgl.vulkan.VkPhysicalDeviceIDProperties;
 import org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties;
@@ -60,6 +65,7 @@ import static org.lwjgl.vulkan.VK10.vkDestroyCommandPool;
 import static org.lwjgl.vulkan.VK10.vkDestroyDevice;
 import static org.lwjgl.vulkan.VK10.vkDestroyInstance;
 import static org.lwjgl.vulkan.VK10.vkEnumerateDeviceExtensionProperties;
+import static org.lwjgl.vulkan.VK10.vkEnumerateInstanceLayerProperties;
 import static org.lwjgl.vulkan.VK10.vkEnumeratePhysicalDevices;
 import static org.lwjgl.vulkan.VK10.vkGetDeviceQueue;
 import static org.lwjgl.vulkan.VK10.vkGetPhysicalDeviceMemoryProperties;
@@ -84,6 +90,7 @@ import static org.lwjgl.vulkan.VK12.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2
  */
 public final class VkContext implements AutoCloseable {
     private static final int API_VERSION = VK_API_VERSION_1_2;
+    private static final String VALIDATION_LAYER = "VK_LAYER_KHRONOS_validation";
 
     private final VkInstance instance;
     private final VkPhysicalDevice physicalDevice;
@@ -152,14 +159,84 @@ public final class VkContext implements AutoCloseable {
                     .engineVersion(1)
                     .apiVersion(API_VERSION);
 
+            boolean validate = LsfgConfig.validation() && hasValidationLayer(stack);
+            if (LsfgConfig.validation() && !validate) {
+                LSFGMine.LOGGER.warn(
+                        "Vulkan validation was asked for but the layer is not installed; "
+                                + "install the Vulkan SDK to get it"
+                );
+            }
+            if (validate) {
+                // The debug messenger extension has to join the surface ones, so the list
+                // is rebuilt rather than appended to.
+                surfaceExtensions = stack.pointers(
+                        stack.UTF8(VK_KHR_SURFACE_EXTENSION_NAME),
+                        stack.UTF8(VK_KHR_WIN32_SURFACE_EXTENSION_NAME),
+                        stack.UTF8(EXTDebugUtils.VK_EXT_DEBUG_UTILS_EXTENSION_NAME)
+                );
+            }
+
             VkInstanceCreateInfo createInfo = VkInstanceCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO)
                     .pApplicationInfo(applicationInfo)
                     .ppEnabledExtensionNames(surfaceExtensions);
+            if (validate) {
+                createInfo.ppEnabledLayerNames(stack.pointers(stack.UTF8(VALIDATION_LAYER)));
+                LSFGMine.LOGGER.info("Vulkan validation layer enabled");
+            }
 
             PointerBuffer pInstance = stack.mallocPointer(1);
             VkUtil.check(vkCreateInstance(createInfo, null, pInstance), "vkCreateInstance");
-            return new VkInstance(pInstance.get(0), createInfo);
+            VkInstance instance = new VkInstance(pInstance.get(0), createInfo);
+            if (validate) {
+                attachMessenger(instance);
+            }
+            return instance;
+        }
+    }
+
+    private static boolean hasValidationLayer(MemoryStack stack) {
+        IntBuffer count = stack.mallocInt(1);
+        if (vkEnumerateInstanceLayerProperties(count, null) != 0) {
+            return false;
+        }
+        VkLayerProperties.Buffer layers = VkLayerProperties.malloc(count.get(0), stack);
+        if (vkEnumerateInstanceLayerProperties(count, layers) != 0) {
+            return false;
+        }
+        for (VkLayerProperties layer : layers) {
+            if (VALIDATION_LAYER.equals(layer.layerNameString())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Routes validation messages into the game log.
+     * <p>
+     * The messenger is deliberately never destroyed: it lives as long as the instance, and
+     * the callback has to outlive every Vulkan call that might complain.
+     */
+    private static void attachMessenger(VkInstance instance) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkDebugUtilsMessengerCreateInfoEXT createInfo = VkDebugUtilsMessengerCreateInfoEXT.calloc(stack)
+                    .sType(EXTDebugUtils.VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT)
+                    .messageSeverity(
+                            EXTDebugUtils.VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT
+                                    | EXTDebugUtils.VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT)
+                    .messageType(
+                            EXTDebugUtils.VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT
+                                    | EXTDebugUtils.VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT
+                                    | EXTDebugUtils.VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT)
+                    .pfnUserCallback((severity, types, data, user) -> {
+                        VkDebugUtilsMessengerCallbackDataEXT callbackData =
+                                VkDebugUtilsMessengerCallbackDataEXT.create(data);
+                        LSFGMine.LOGGER.warn("Vulkan validation: {}", callbackData.pMessageString());
+                        return 0;
+                    });
+            LongBuffer pMessenger = stack.mallocLong(1);
+            EXTDebugUtils.vkCreateDebugUtilsMessengerEXT(instance, createInfo, null, pMessenger);
         }
     }
 

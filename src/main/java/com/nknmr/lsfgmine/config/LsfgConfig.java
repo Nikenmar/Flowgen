@@ -38,6 +38,7 @@ public final class LsfgConfig {
     private static final String KEY_HDR = "hdr";
     private static final String KEY_DLL_PATH = "lossless_dll_path";
     private static final String KEY_PRESENT_TEST = "debug_present_test";
+    private static final String KEY_VALIDATION = "debug_validation";
 
     public static final int MIN_MULTIPLIER = 2;
     public static final int MAX_MULTIPLIER = 4;
@@ -53,6 +54,7 @@ public final class LsfgConfig {
     private static boolean hdr;
     private static String dllPath = "";
     private static String presentTest = "";
+    private static boolean validation;
 
     private LsfgConfig() {
     }
@@ -79,6 +81,7 @@ public final class LsfgConfig {
         hdr = readBoolean(properties, KEY_HDR, false);
         dllPath = properties.getProperty(KEY_DLL_PATH, "").trim();
         presentTest = properties.getProperty(KEY_PRESENT_TEST, "").trim();
+        validation = readBoolean(properties, KEY_VALIDATION, false);
     }
 
     public static synchronized void save() {
@@ -90,6 +93,7 @@ public final class LsfgConfig {
         properties.setProperty(KEY_HDR, Boolean.toString(hdr));
         properties.setProperty(KEY_DLL_PATH, dllPath);
         properties.setProperty(KEY_PRESENT_TEST, presentTest);
+        properties.setProperty(KEY_VALIDATION, Boolean.toString(validation));
         try {
             Path parent = FILE.getParent();
             if (parent != null) {
@@ -174,6 +178,16 @@ public final class LsfgConfig {
     public static synchronized String presentTest() {
         load();
         return presentTest;
+    }
+
+    /**
+     * Whether to ask for the Vulkan validation layer. Off by default: it costs real
+     * performance, and it exists here because a compute pass that does nothing reports
+     * nothing, so without it a silent mistake is invisible.
+     */
+    public static synchronized boolean validation() {
+        load();
+        return validation;
     }
 
     private static boolean readBoolean(Properties properties, String key, boolean fallback) {

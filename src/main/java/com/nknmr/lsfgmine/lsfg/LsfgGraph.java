@@ -158,6 +158,29 @@ public final class LsfgGraph implements AutoCloseable {
     }
 
     /**
+     * An image from partway along the chain, for finding where a black frame starts.
+     * <p>
+     * The passes report nothing when they produce nothing, so the only way to locate a
+     * break is to look at what each stage left behind. The order here follows the flow of
+     * the algorithm, so the first probe that comes back black is the first stage that
+     * failed.
+     */
+    public VkImage2D probe(int index) {
+        return switch (index) {
+            case 0 -> mipmaps.levels.get(0);
+            case 1 -> mipmaps.levels.get(3);
+            case 2 -> alpha0[0].images.get(0);
+            case 3 -> alpha1[0].images.get(0).get(0);
+            case 4 -> beta0.images.get(0);
+            case 5 -> beta1.images.get(0);
+            case 6 -> generated[0].gamma0[0].images.get(0);
+            case 7 -> generated[0].gamma1[LEVELS - 1].image;
+            case 8 -> generated[0].delta1[generated[0].delta1.length - 1].image0;
+            default -> null;
+        };
+    }
+
+    /**
      * Every image the graph owns.
      * <p>
      * They are created in the undefined layout and the passes expect them in
