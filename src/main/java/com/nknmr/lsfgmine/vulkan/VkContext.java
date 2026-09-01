@@ -1,0 +1,407 @@
+/*
+ * LSFGMine - Lossless Scaling frame generation inside Minecraft.
+ * Copyright (C) 2026 nknmr
+ *
+ * This program is free software: you can redistribute it and/or modify it under
+ * the terms of the GNU General Public License as published by the Free Software
+ * Foundation, either version 3 of the License, or (at your option) any later
+ * version.
+ */
+package com.nknmr.lsfgmine.vulkan;
+
+import com.nknmr.lsfgmine.LSFGMine;
+import org.lwjgl.PointerBuffer;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.VkApplicationInfo;
+import org.lwjgl.vulkan.VkCommandPoolCreateInfo;
+import org.lwjgl.vulkan.VkDevice;
+import org.lwjgl.vulkan.VkDeviceCreateInfo;
+import org.lwjgl.vulkan.VkDeviceQueueCreateInfo;
+import org.lwjgl.vulkan.VkExtensionProperties;
+import org.lwjgl.vulkan.VkInstance;
+import org.lwjgl.vulkan.VkInstanceCreateInfo;
+import org.lwjgl.vulkan.VkPhysicalDevice;
+import org.lwjgl.vulkan.VkPhysicalDeviceIDProperties;
+import org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties;
+import org.lwjgl.vulkan.VkPhysicalDeviceProperties;
+import org.lwjgl.vulkan.VkPhysicalDeviceProperties2;
+import org.lwjgl.vulkan.VkQueue;
+import org.lwjgl.vulkan.VkQueueFamilyProperties;
+
+import java.nio.ByteBuffer;
+import java.nio.IntBuffer;
+import java.nio.LongBuffer;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
+import static org.lwjgl.vulkan.KHRSurface.VK_KHR_SURFACE_EXTENSION_NAME;
+import static org.lwjgl.vulkan.KHRWin32Surface.VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+import static org.lwjgl.vulkan.KHRExternalMemoryWin32.VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME;
+import static org.lwjgl.vulkan.KHRExternalSemaphoreWin32.VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME;
+import static org.lwjgl.vulkan.KHRSurface.vkGetPhysicalDeviceSurfaceSupportKHR;
+import static org.lwjgl.vulkan.KHRSwapchain.VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+import static org.lwjgl.vulkan.VK10.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+import static org.lwjgl.vulkan.VK10.VK_QUEUE_GRAPHICS_BIT;
+import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_APPLICATION_INFO;
+import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+import static org.lwjgl.vulkan.VK10.VK_TRUE;
+import static org.lwjgl.vulkan.VK10.vkCreateCommandPool;
+import static org.lwjgl.vulkan.VK10.vkCreateDevice;
+import static org.lwjgl.vulkan.VK10.vkCreateInstance;
+import static org.lwjgl.vulkan.VK10.vkDestroyCommandPool;
+import static org.lwjgl.vulkan.VK10.vkDestroyDevice;
+import static org.lwjgl.vulkan.VK10.vkDestroyInstance;
+import static org.lwjgl.vulkan.VK10.vkEnumerateDeviceExtensionProperties;
+import static org.lwjgl.vulkan.VK10.vkEnumeratePhysicalDevices;
+import static org.lwjgl.vulkan.VK10.vkGetDeviceQueue;
+import static org.lwjgl.vulkan.VK10.vkGetPhysicalDeviceMemoryProperties;
+import static org.lwjgl.vulkan.VK10.vkGetPhysicalDeviceProperties;
+import static org.lwjgl.vulkan.VK10.vkGetPhysicalDeviceQueueFamilyProperties;
+import static org.lwjgl.vulkan.VK11.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+import static org.lwjgl.vulkan.VK11.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+import static org.lwjgl.vulkan.VK11.vkGetPhysicalDeviceProperties2;
+import static org.lwjgl.vulkan.VK12.VK_API_VERSION_1_2;
+
+/**
+ * The Vulkan instance, device and queue the presentation path runs on.
+ * <p>
+ * The device is not chosen by score but by identity: it must be the same physical GPU
+ * OpenGL is rendering on, or the shared image memory the capture path depends on cannot be
+ * imported. Vulkan reports a {@code deviceUUID} and so does {@code GL_EXT_memory_object},
+ * and the two are directly comparable — see {@link #create(long, byte[])}.
+ */
+public final class VkContext implements AutoCloseable {
+    private static final int API_VERSION = VK_API_VERSION_1_2;
+
+    private final VkInstance instance;
+    private final VkPhysicalDevice physicalDevice;
+    private final VkDevice device;
+    private final VkQueue queue;
+    private final int queueFamilyIndex;
+    private final long commandPool;
+    private final VkPhysicalDeviceMemoryProperties memoryProperties;
+    private final String deviceName;
+
+    private VkContext(
+            VkInstance instance,
+            VkPhysicalDevice physicalDevice,
+            VkDevice device,
+            VkQueue queue,
+            int queueFamilyIndex,
+            long commandPool,
+            VkPhysicalDeviceMemoryProperties memoryProperties,
+            String deviceName
+    ) {
+        this.instance = instance;
+        this.physicalDevice = physicalDevice;
+        this.device = device;
+        this.queue = queue;
+        this.queueFamilyIndex = queueFamilyIndex;
+        this.commandPool = commandPool;
+        this.memoryProperties = memoryProperties;
+        this.deviceName = deviceName;
+    }
+
+    /**
+     * Builds a device able to present to {@code surface}.
+     * <p>
+     * The instance is not owned by the returned context: the surface was created from it
+     * and has to be destroyed first, so the caller keeps both and tears them down in order.
+     *
+     * @param surface      surface used to verify the queue family can present
+     * @param glDeviceUuid the 16-byte {@code GL_DEVICE_UUID_EXT} of the OpenGL renderer,
+     *                     or {@code null} when OpenGL could not report one
+     */
+    public static VkContext create(VkInstance instance, long surface, byte[] glDeviceUuid) {
+        VkPhysicalDevice physicalDevice = selectPhysicalDevice(instance, surface, glDeviceUuid);
+        return createDevice(instance, physicalDevice, surface);
+    }
+
+    /** Creates the instance the window surface and the device are both built from. */
+    public static VkInstance createInstance() {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            // Named directly rather than asked of GLFW. LWJGL's GLFW bindings live in
+            // Minecraft's own module, which cannot see the Vulkan bindings this mod brings
+            // with it, so anything in GLFW that mentions a Vulkan type is unusable here.
+            // These two are what a Win32 surface needs, and this mod is Windows-only.
+            PointerBuffer surfaceExtensions = stack.pointers(
+                    stack.UTF8(VK_KHR_SURFACE_EXTENSION_NAME),
+                    stack.UTF8(VK_KHR_WIN32_SURFACE_EXTENSION_NAME)
+            );
+
+            VkApplicationInfo applicationInfo = VkApplicationInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_APPLICATION_INFO)
+                    .pApplicationName(stack.UTF8("LSFGMine"))
+                    .applicationVersion(1)
+                    .pEngineName(stack.UTF8("LSFGMine"))
+                    .engineVersion(1)
+                    .apiVersion(API_VERSION);
+
+            VkInstanceCreateInfo createInfo = VkInstanceCreateInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO)
+                    .pApplicationInfo(applicationInfo)
+                    .ppEnabledExtensionNames(surfaceExtensions);
+
+            PointerBuffer pInstance = stack.mallocPointer(1);
+            VkUtil.check(vkCreateInstance(createInfo, null, pInstance), "vkCreateInstance");
+            return new VkInstance(pInstance.get(0), createInfo);
+        }
+    }
+
+    private static VkPhysicalDevice selectPhysicalDevice(
+            VkInstance instance,
+            long surface,
+            byte[] glDeviceUuid
+    ) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            IntBuffer count = stack.mallocInt(1);
+            VkUtil.check(vkEnumeratePhysicalDevices(instance, count, null), "vkEnumeratePhysicalDevices");
+            if (count.get(0) == 0) {
+                throw new VkUtil.VulkanException("No Vulkan physical devices are available");
+            }
+            PointerBuffer handles = stack.mallocPointer(count.get(0));
+            VkUtil.check(vkEnumeratePhysicalDevices(instance, count, handles), "vkEnumeratePhysicalDevices");
+
+            VkPhysicalDevice fallback = null;
+            for (int i = 0; i < handles.capacity(); i++) {
+                VkPhysicalDevice candidate = new VkPhysicalDevice(handles.get(i), instance);
+                if (!supportsRequiredExtensions(candidate) || findQueueFamily(candidate, surface) < 0) {
+                    continue;
+                }
+                if (fallback == null) {
+                    fallback = candidate;
+                }
+                if (glDeviceUuid != null && matchesUuid(candidate, glDeviceUuid)) {
+                    LSFGMine.LOGGER.info("Vulkan device matched to the OpenGL renderer by UUID: {}",
+                            nameOf(candidate));
+                    return candidate;
+                }
+            }
+
+            if (fallback == null) {
+                throw new VkUtil.VulkanException(
+                        "No Vulkan device supports presentation plus external memory/semaphore sharing"
+                );
+            }
+            // Falling through means either OpenGL would not report a UUID or no Vulkan
+            // device claimed it. On a single-GPU machine that is harmless; on a hybrid one
+            // the import below will fail loudly rather than render garbage.
+            LSFGMine.LOGGER.warn(
+                    "Could not match a Vulkan device to the OpenGL renderer by UUID; using {}",
+                    nameOf(fallback)
+            );
+            return fallback;
+        }
+    }
+
+    private static boolean matchesUuid(VkPhysicalDevice physicalDevice, byte[] glDeviceUuid) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkPhysicalDeviceIDProperties idProperties = VkPhysicalDeviceIDProperties.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES);
+            VkPhysicalDeviceProperties2 properties = VkPhysicalDeviceProperties2.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2)
+                    .pNext(idProperties);
+            vkGetPhysicalDeviceProperties2(physicalDevice, properties);
+
+            ByteBuffer uuid = idProperties.deviceUUID();
+            if (uuid.remaining() != glDeviceUuid.length) {
+                return false;
+            }
+            for (int i = 0; i < glDeviceUuid.length; i++) {
+                if (uuid.get(i) != glDeviceUuid[i]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    private static boolean supportsRequiredExtensions(VkPhysicalDevice physicalDevice) {
+        return availableExtensions(physicalDevice).containsAll(requiredDeviceExtensions());
+    }
+
+    private static List<String> requiredDeviceExtensions() {
+        List<String> extensions = new ArrayList<>();
+        extensions.add(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+        extensions.add(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+        extensions.add(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
+        return extensions;
+    }
+
+    private static Set<String> availableExtensions(VkPhysicalDevice physicalDevice) {
+        int count;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            IntBuffer pCount = stack.mallocInt(1);
+            VkUtil.check(
+                    vkEnumerateDeviceExtensionProperties(physicalDevice, (ByteBuffer) null, pCount, null),
+                    "vkEnumerateDeviceExtensionProperties"
+            );
+            count = pCount.get(0);
+        }
+
+        // Deliberately off the stack. A current driver reports enough extensions that this
+        // array alone rivals LWJGL's entire 64 KB per-thread stack, and a heap allocation
+        // costs one free() rather than a hard limit.
+        VkExtensionProperties.Buffer properties = VkExtensionProperties.malloc(count);
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            IntBuffer pCount = stack.ints(count);
+            VkUtil.check(
+                    vkEnumerateDeviceExtensionProperties(physicalDevice, (ByteBuffer) null, pCount, properties),
+                    "vkEnumerateDeviceExtensionProperties"
+            );
+            Set<String> names = new HashSet<>();
+            for (VkExtensionProperties property : properties) {
+                names.add(property.extensionNameString());
+            }
+            return names;
+        } finally {
+            properties.free();
+        }
+    }
+
+    private static int findQueueFamily(VkPhysicalDevice physicalDevice, long surface) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            IntBuffer count = stack.mallocInt(1);
+            vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, count, null);
+            VkQueueFamilyProperties.Buffer families =
+                    VkQueueFamilyProperties.malloc(count.get(0), stack);
+            vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, count, families);
+
+            IntBuffer supported = stack.mallocInt(1);
+            for (int i = 0; i < families.capacity(); i++) {
+                if ((families.get(i).queueFlags() & VK_QUEUE_GRAPHICS_BIT) == 0) {
+                    continue;
+                }
+                VkUtil.check(
+                        vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, i, surface, supported),
+                        "vkGetPhysicalDeviceSurfaceSupportKHR"
+                );
+                if (supported.get(0) == VK_TRUE) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+    }
+
+    private static VkContext createDevice(
+            VkInstance instance,
+            VkPhysicalDevice physicalDevice,
+            long surface
+    ) {
+        int queueFamilyIndex = findQueueFamily(physicalDevice, surface);
+        if (queueFamilyIndex < 0) {
+            throw new VkUtil.VulkanException("Selected Vulkan device cannot present to the window surface");
+        }
+
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkDeviceQueueCreateInfo.Buffer queueCreateInfo = VkDeviceQueueCreateInfo.calloc(1, stack);
+            queueCreateInfo.get(0)
+                    .sType(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO)
+                    .queueFamilyIndex(queueFamilyIndex)
+                    .pQueuePriorities(stack.floats(1.0f));
+
+            List<String> required = requiredDeviceExtensions();
+            PointerBuffer extensionNames = stack.mallocPointer(required.size());
+            for (String extension : required) {
+                extensionNames.put(stack.UTF8(extension));
+            }
+            extensionNames.flip();
+
+            VkDeviceCreateInfo createInfo = VkDeviceCreateInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO)
+                    .pQueueCreateInfos(queueCreateInfo)
+                    .ppEnabledExtensionNames(extensionNames);
+
+            PointerBuffer pDevice = stack.mallocPointer(1);
+            VkUtil.check(vkCreateDevice(physicalDevice, createInfo, null, pDevice), "vkCreateDevice");
+            VkDevice device = new VkDevice(pDevice.get(0), physicalDevice, createInfo, API_VERSION);
+
+            PointerBuffer pQueue = stack.mallocPointer(1);
+            vkGetDeviceQueue(device, queueFamilyIndex, 0, pQueue);
+            VkQueue queue = new VkQueue(pQueue.get(0), device);
+
+            VkCommandPoolCreateInfo poolCreateInfo = VkCommandPoolCreateInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO)
+                    .flags(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT)
+                    .queueFamilyIndex(queueFamilyIndex);
+            LongBuffer pPool = stack.mallocLong(1);
+            VkUtil.check(vkCreateCommandPool(device, poolCreateInfo, null, pPool), "vkCreateCommandPool");
+
+            // Memory properties are queried once and kept: they are immutable for the
+            // lifetime of the physical device and every image allocation needs them.
+            VkPhysicalDeviceMemoryProperties memoryProperties =
+                    VkPhysicalDeviceMemoryProperties.calloc();
+            vkGetPhysicalDeviceMemoryProperties(physicalDevice, memoryProperties);
+
+            return new VkContext(
+                    instance,
+                    physicalDevice,
+                    device,
+                    queue,
+                    queueFamilyIndex,
+                    pPool.get(0),
+                    memoryProperties,
+                    nameOf(physicalDevice)
+            );
+        }
+    }
+
+    private static String nameOf(VkPhysicalDevice physicalDevice) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkPhysicalDeviceProperties properties = VkPhysicalDeviceProperties.malloc(stack);
+            vkGetPhysicalDeviceProperties(physicalDevice, properties);
+            return properties.deviceNameString();
+        }
+    }
+
+    public VkInstance instance() {
+        return instance;
+    }
+
+    public VkPhysicalDevice physicalDevice() {
+        return physicalDevice;
+    }
+
+    public VkDevice device() {
+        return device;
+    }
+
+    public VkQueue queue() {
+        return queue;
+    }
+
+    public int queueFamilyIndex() {
+        return queueFamilyIndex;
+    }
+
+    public long commandPool() {
+        return commandPool;
+    }
+
+    public VkPhysicalDeviceMemoryProperties memoryProperties() {
+        return memoryProperties;
+    }
+
+    public String deviceName() {
+        return deviceName;
+    }
+
+    /** Destroys the device; the instance belongs to the caller. */
+    @Override
+    public void close() {
+        vkDestroyCommandPool(device, commandPool, null);
+        vkDestroyDevice(device, null);
+        memoryProperties.free();
+    }
+
+    /** Destroys an instance created by {@link #createInstance()}. */
+    public static void destroyInstance(VkInstance instance) {
+        vkDestroyInstance(instance, null);
+    }
+}

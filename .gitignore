@@ -1,0 +1,11 @@
+.gradle/
+build/
+run/
+_research/
+native/build/
+*.log
+
+# Local ML training workspace, dataset recorder, and legacy dev proofs (kept local, not published in mod repo).
+ml/
+tools/mcflow-recorder/
+tools/cadence-check/

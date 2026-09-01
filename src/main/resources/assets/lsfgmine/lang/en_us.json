@@ -1,0 +1,19 @@
+{
+  "lsfgmine.options.title": "LSFGMine",
+  "lsfgmine.options.button": "Frame Generation...",
+  "lsfgmine.options.enabled": "Frame Generation",
+  "lsfgmine.options.enabled.tooltip": "Generates intermediate frames with Lossless Scaling LSFG 3.1. Applies immediately.",
+  "lsfgmine.options.multiplier": "Multiplier",
+  "lsfgmine.options.flow_scale": "Flow Scale",
+  "lsfgmine.options.flow_scale.tooltip": "Resolution of the motion estimation pass. Lower is faster and blurrier in motion.",
+  "lsfgmine.options.performance": "Performance Mode",
+  "lsfgmine.options.performance.tooltip": "Uses the lighter shader variants. Faster, slightly worse interpolation.",
+  "lsfgmine.options.hdr": "HDR",
+  "lsfgmine.options.dll.found": "Lossless Scaling: found",
+  "lsfgmine.options.dll.missing": "Lossless Scaling: not found",
+  "lsfgmine.options.dll.hint": "Set the path to Lossless.dll in config/lsfgmine.properties",
+  "lsfgmine.options.unavailable": "Unavailable on this system: %s",
+  "lsfgmine.options.group": "Frame Generation",
+  "lsfgmine.options.multiplier.tooltip": "How many frames are presented per frame the game renders. Higher multipliers need more headroom and add more interpolation artifacts.",
+  "lsfgmine.options.hdr.tooltip": "Shares frames as 16-bit floating point instead of 8-bit. Only useful on an HDR display."
+}

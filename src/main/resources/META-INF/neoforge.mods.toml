@@ -1,0 +1,41 @@
+modLoader = "javafml"
+loaderVersion = "[4,)"
+license = "${mod_license}"
+issueTrackerURL = "https://github.com/nknmr/lsfgmine/issues"
+
+[[mods]]
+modId = "${mod_id}"
+version = "${mod_version}"
+displayName = "${mod_name}"
+authors = "${mod_authors}"
+description = '''
+Lossless Scaling Frame Generation (LSFG 3.1) inside Minecraft.
+
+Interpolates the HUD-less game image and presents the result through a Vulkan
+swapchain, so no window focus is required and the HUD never ghosts. Requires a
+legitimately owned copy of Lossless Scaling; its shaders are read from your own
+installation and are never redistributed.
+'''
+
+[[mixins]]
+config = "lsfgmine.mixins.json"
+
+# Sodium replaces the vanilla video settings screen, so this is how the mod becomes
+# reachable from the menu players actually open. Sodium loads the class by name only when
+# it is present, which is why no dependency on it is declared.
+[modproperties.${mod_id}]
+"sodium:config_api_user" = "com.nknmr.lsfgmine.compat.sodium.SodiumConfigPage"
+
+[[dependencies.lsfgmine]]
+modId = "neoforge"
+type = "required"
+versionRange = "[21.1,)"
+ordering = "NONE"
+side = "CLIENT"
+
+[[dependencies.lsfgmine]]
+modId = "minecraft"
+type = "required"
+versionRange = "[1.21.1,1.21.2)"
+ordering = "NONE"
+side = "CLIENT"

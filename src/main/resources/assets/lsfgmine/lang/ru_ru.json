@@ -1,0 +1,19 @@
+{
+  "lsfgmine.options.title": "LSFGMine",
+  "lsfgmine.options.button": "Генерация кадров...",
+  "lsfgmine.options.enabled": "Генерация кадров",
+  "lsfgmine.options.enabled.tooltip": "Генерирует промежуточные кадры через Lossless Scaling LSFG 3.1. Применяется сразу.",
+  "lsfgmine.options.multiplier": "Множитель",
+  "lsfgmine.options.flow_scale": "Масштаб потока",
+  "lsfgmine.options.flow_scale.tooltip": "Разрешение расчёта движения. Ниже — быстрее и более размыто в движении.",
+  "lsfgmine.options.performance": "Режим производительности",
+  "lsfgmine.options.performance.tooltip": "Облегчённые варианты шейдеров. Быстрее, интерполяция чуть хуже.",
+  "lsfgmine.options.hdr": "HDR",
+  "lsfgmine.options.dll.found": "Lossless Scaling: найден",
+  "lsfgmine.options.dll.missing": "Lossless Scaling: не найден",
+  "lsfgmine.options.dll.hint": "Укажи путь к Lossless.dll в config/lsfgmine.properties",
+  "lsfgmine.options.unavailable": "Недоступно на этой системе: %s",
+  "lsfgmine.options.group": "Генерация кадров",
+  "lsfgmine.options.multiplier.tooltip": "Сколько кадров показывается на каждый отрисованный игрой. Больший множитель требует запаса производительности и даёт больше артефактов интерполяции.",
+  "lsfgmine.options.hdr.tooltip": "Передаёт кадры в 16-битном формате вместо 8-битного. Имеет смысл только на HDR-мониторе."
+}

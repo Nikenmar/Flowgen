@@ -1,0 +1,564 @@
+/*
+ * LSFGMine - Lossless Scaling frame generation inside Minecraft.
+ * Copyright (C) 2026 nknmr
+ *
+ * This program is free software: you can redistribute it and/or modify it under
+ * the terms of the GNU General Public License as published by the Free Software
+ * Foundation, either version 3 of the License, or (at your option) any later
+ * version.
+ */
+package com.nknmr.lsfgmine.present;
+
+import com.nknmr.lsfgmine.LSFGMine;
+import com.nknmr.lsfgmine.vulkan.FrameImage;
+import com.nknmr.lsfgmine.vulkan.InteropBuffer;
+import com.nknmr.lsfgmine.vulkan.InteropSemaphore;
+import com.nknmr.lsfgmine.vulkan.VkContext;
+import com.nknmr.lsfgmine.vulkan.VkSwapchain;
+import com.nknmr.lsfgmine.vulkan.VkUtil;
+import org.lwjgl.PointerBuffer;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkCommandBufferAllocateInfo;
+import org.lwjgl.vulkan.VkClearColorValue;
+import org.lwjgl.vulkan.VkCommandBufferBeginInfo;
+import org.lwjgl.vulkan.VkFenceCreateInfo;
+import org.lwjgl.vulkan.VkBufferImageCopy;
+import org.lwjgl.vulkan.VkImageBlit;
+import org.lwjgl.vulkan.VkImageMemoryBarrier;
+import org.lwjgl.vulkan.VkImageSubresourceRange;
+import org.lwjgl.vulkan.VkSemaphoreCreateInfo;
+import org.lwjgl.vulkan.VkSubmitInfo;
+
+import java.nio.LongBuffer;
+
+import static org.lwjgl.vulkan.KHRSwapchain.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+import static org.lwjgl.vulkan.VK10.VK_ACCESS_MEMORY_READ_BIT;
+import static org.lwjgl.vulkan.VK10.VK_ACCESS_TRANSFER_READ_BIT;
+import static org.lwjgl.vulkan.VK10.VK_ACCESS_TRANSFER_WRITE_BIT;
+import static org.lwjgl.vulkan.VK10.VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+import static org.lwjgl.vulkan.VK10.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+import static org.lwjgl.vulkan.VK10.VK_FENCE_CREATE_SIGNALED_BIT;
+import static org.lwjgl.vulkan.VK10.VK_FILTER_LINEAR;
+import static org.lwjgl.vulkan.VK10.VK_IMAGE_ASPECT_COLOR_BIT;
+import static org.lwjgl.vulkan.VK10.VK_IMAGE_LAYOUT_GENERAL;
+import static org.lwjgl.vulkan.VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+import static org.lwjgl.vulkan.VK10.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+import static org.lwjgl.vulkan.VK10.VK_IMAGE_LAYOUT_UNDEFINED;
+import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_TRANSFER_BIT;
+import static org.lwjgl.vulkan.VK10.VK_QUEUE_FAMILY_IGNORED;
+import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_SUBMIT_INFO;
+import static org.lwjgl.vulkan.VK10.vkAllocateCommandBuffers;
+import static org.lwjgl.vulkan.VK10.vkBeginCommandBuffer;
+import static org.lwjgl.vulkan.VK10.vkCmdBlitImage;
+import static org.lwjgl.vulkan.VK10.vkCmdCopyBufferToImage;
+import static org.lwjgl.vulkan.VK10.vkCmdClearColorImage;
+import static org.lwjgl.vulkan.VK10.vkCmdPipelineBarrier;
+import static org.lwjgl.vulkan.VK10.vkCreateFence;
+import static org.lwjgl.vulkan.VK10.vkCreateSemaphore;
+import static org.lwjgl.vulkan.VK10.vkDestroyFence;
+import static org.lwjgl.vulkan.VK10.vkDestroySemaphore;
+import static org.lwjgl.vulkan.VK10.vkDeviceWaitIdle;
+import static org.lwjgl.vulkan.VK10.vkEndCommandBuffer;
+import static org.lwjgl.vulkan.VK10.vkFreeCommandBuffers;
+import static org.lwjgl.vulkan.VK10.vkQueueSubmit;
+import static org.lwjgl.vulkan.VK10.vkResetCommandBuffer;
+import static org.lwjgl.vulkan.VK10.vkResetFences;
+import static org.lwjgl.vulkan.VK10.vkWaitForFences;
+
+/**
+ * Owns the swapchain and puts one captured frame on screen per game frame.
+ * <p>
+ * A frame is committed in two steps. {@link #beginFrame} performs every check that can
+ * fail — swapchain state, shared image size, an available swapchain image — before OpenGL
+ * is asked to do anything, and only then hands back a texture to draw into. {@link
+ * #endFrame} assumes that groundwork and cannot back out.
+ * <p>
+ * The split is not stylistic. Handover between the two APIs runs on binary semaphores, and
+ * a frame abandoned after OpenGL has already signalled would leave one signal outstanding
+ * and the next OpenGL wait with nothing to wake it: a GPU-side deadlock that no timeout
+ * recovers from. Deciding first and signalling second makes skipping a frame free.
+ * <p>
+ * Everything here runs on the render thread with Minecraft's OpenGL context current.
+ */
+public final class VulkanPresenter implements AutoCloseable {
+    /** Frames the CPU may run ahead of the GPU. */
+    private static final int FRAMES_IN_FLIGHT = 2;
+
+    private final VkContext context;
+    private final long surface;
+
+    private final FrameSync[] frames = new FrameSync[FRAMES_IN_FLIGHT];
+    private int frameIndex;
+
+    private VkSwapchain swapchain;
+    private InteropBuffer captured;
+    private FrameImage frameImage;
+    private InteropSemaphore glFinished;
+    private InteropSemaphore vulkanFinished;
+
+    private boolean vsync = true;
+    private boolean swapchainOutOfDate;
+
+    /** Set once a submission has been made that reads the shared image. */
+    private boolean vulkanHoldsCapture;
+
+    /** Non-null between {@link #beginFrame} and {@link #endFrame}. */
+    private FrameSync pendingFrame;
+    private int pendingImageIndex;
+
+    public VulkanPresenter(VkContext context, long surface) {
+        this.context = context;
+        this.surface = surface;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkCommandBufferAllocateInfo allocateInfo = VkCommandBufferAllocateInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
+                    .commandPool(context.commandPool())
+                    .level(VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+                    .commandBufferCount(FRAMES_IN_FLIGHT);
+            PointerBuffer pCommandBuffers = stack.mallocPointer(FRAMES_IN_FLIGHT);
+            VkUtil.check(
+                    vkAllocateCommandBuffers(context.device(), allocateInfo, pCommandBuffers),
+                    "vkAllocateCommandBuffers"
+            );
+
+            VkSemaphoreCreateInfo semaphoreInfo = VkSemaphoreCreateInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
+            // Created signalled so the first wait on each slot returns immediately.
+            VkFenceCreateInfo fenceInfo = VkFenceCreateInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO)
+                    .flags(VK_FENCE_CREATE_SIGNALED_BIT);
+
+            for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
+                LongBuffer pImageAvailable = stack.mallocLong(1);
+                LongBuffer pRenderFinished = stack.mallocLong(1);
+                LongBuffer pFence = stack.mallocLong(1);
+                VkUtil.check(
+                        vkCreateSemaphore(context.device(), semaphoreInfo, null, pImageAvailable),
+                        "vkCreateSemaphore"
+                );
+                VkUtil.check(
+                        vkCreateSemaphore(context.device(), semaphoreInfo, null, pRenderFinished),
+                        "vkCreateSemaphore"
+                );
+                VkUtil.check(vkCreateFence(context.device(), fenceInfo, null, pFence), "vkCreateFence");
+
+                frames[i] = new FrameSync(
+                        new VkCommandBuffer(pCommandBuffers.get(i), context.device()),
+                        pImageAvailable.get(0),
+                        pRenderFinished.get(0),
+                        pFence.get(0)
+                );
+            }
+        }
+    }
+
+    public void setVsync(boolean enabled) {
+        if (vsync != enabled) {
+            vsync = enabled;
+            swapchainOutOfDate = true;
+        }
+    }
+
+    /**
+     * Prepares a frame and returns the OpenGL texture it must be drawn into.
+     * <p>
+     * Returns {@code 0} when this frame cannot be presented — a minimised window, a
+     * swapchain being rebuilt — in which case the caller must draw nothing and not call
+     * {@link #endFrame}. Skipping is always safe here, because no handover has begun.
+     */
+    public int beginFrame(int width, int height) {
+        if (pendingFrame != null) {
+            throw new IllegalStateException("beginFrame called twice without endFrame");
+        }
+        if (width <= 0 || height <= 0) {
+            return 0;
+        }
+
+        if (swapchainOutOfDate || swapchain == null) {
+            recreateSwapchain();
+        }
+        if (swapchain == null) {
+            return 0;
+        }
+        if (captured == null || !captured.matches(width, height)) {
+            recreateCapture(width, height);
+        }
+        if (captured == null || frameImage == null) {
+            return 0;
+        }
+
+        FrameSync frame = frames[frameIndex];
+        VkUtil.check(
+                vkWaitForFences(context.device(), frame.fence(), true, Long.MAX_VALUE),
+                "vkWaitForFences"
+        );
+
+        int imageIndex = swapchain.acquire(frame.imageAvailable());
+        if (imageIndex == VkSwapchain.OUT_OF_DATE) {
+            // The acquire signalled nothing, so the slot is untouched and can be reused as
+            // it stands once the chain has been rebuilt.
+            swapchainOutOfDate = true;
+            return 0;
+        }
+
+        pendingFrame = frame;
+        pendingImageIndex = imageIndex;
+        frameIndex = (frameIndex + 1) % FRAMES_IN_FLIGHT;
+
+        if (vulkanHoldsCapture) {
+            // The previous frame's blit reads this same image. There is deliberately only
+            // one shared image: a ring would let the game run ahead of what is actually on
+            // screen, which is latency the mod cannot afford to add.
+            vulkanFinished.waitOnGl(captured.glBuffer());
+        }
+        return captured.glBuffer();
+    }
+
+    /**
+     * Presents a flat colour, touching neither the shared image nor the OpenGL semaphores.
+     * <p>
+     * Purely diagnostic. If this shows a clean colour, then the surface, the swapchain, the
+     * present queue and the hooks that suppress Minecraft's own presentation are all
+     * correct, and any corruption belongs to the image shared with OpenGL. If it does not,
+     * the fault is here instead. Nothing else distinguishes the two.
+     *
+     * @return whether a frame was presented
+     */
+    public boolean presentSolidColour() {
+        if (swapchainOutOfDate || swapchain == null) {
+            recreateSwapchain();
+        }
+        if (swapchain == null) {
+            return false;
+        }
+
+        FrameSync frame = frames[frameIndex];
+        VkUtil.check(
+                vkWaitForFences(context.device(), frame.fence(), true, Long.MAX_VALUE),
+                "vkWaitForFences"
+        );
+        int imageIndex = swapchain.acquire(frame.imageAvailable());
+        if (imageIndex == VkSwapchain.OUT_OF_DATE) {
+            swapchainOutOfDate = true;
+            return false;
+        }
+        frameIndex = (frameIndex + 1) % FRAMES_IN_FLIGHT;
+
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkUtil.check(vkResetFences(context.device(), frame.fence()), "vkResetFences");
+            VkUtil.check(vkResetCommandBuffer(frame.commandBuffer(), 0), "vkResetCommandBuffer");
+
+            VkCommandBufferBeginInfo beginInfo = VkCommandBufferBeginInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
+                    .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+            VkUtil.check(vkBeginCommandBuffer(frame.commandBuffer(), beginInfo), "vkBeginCommandBuffer");
+
+            long image = swapchain.image(imageIndex);
+            transition(
+                    stack, frame.commandBuffer(), image,
+                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT
+            );
+
+            VkClearColorValue colour = VkClearColorValue.calloc(stack);
+            colour.float32(0, 0.15f).float32(1, 0.55f).float32(2, 0.85f).float32(3, 1.0f);
+            VkImageSubresourceRange range = VkImageSubresourceRange.calloc(stack)
+                    .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
+                    .baseMipLevel(0)
+                    .levelCount(1)
+                    .baseArrayLayer(0)
+                    .layerCount(1);
+            vkCmdClearColorImage(
+                    frame.commandBuffer(),
+                    image,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    colour,
+                    VkImageSubresourceRange.calloc(1, stack).put(0, range)
+            );
+
+            transition(
+                    stack, frame.commandBuffer(), image,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
+            );
+            VkUtil.check(vkEndCommandBuffer(frame.commandBuffer()), "vkEndCommandBuffer");
+
+            VkSubmitInfo submitInfo = VkSubmitInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
+                    .waitSemaphoreCount(1)
+                    .pWaitSemaphores(stack.longs(frame.imageAvailable()))
+                    .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_TRANSFER_BIT))
+                    .pCommandBuffers(stack.pointers(frame.commandBuffer()))
+                    .pSignalSemaphores(stack.longs(frame.renderFinished()));
+            VkUtil.check(vkQueueSubmit(context.queue(), submitInfo, frame.fence()), "vkQueueSubmit");
+
+            if (!swapchain.present(imageIndex, frame.renderFinished())) {
+                swapchainOutOfDate = true;
+            }
+        }
+        return true;
+    }
+
+    /** Hands the drawn frame to Vulkan, blits it into the swapchain image and presents. */
+    public void endFrame() {
+        FrameSync frame = pendingFrame;
+        if (frame == null) {
+            throw new IllegalStateException("endFrame called without a prepared frame");
+        }
+        pendingFrame = null;
+
+        glFinished.signalFromGl(captured.glBuffer());
+
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkUtil.check(vkResetFences(context.device(), frame.fence()), "vkResetFences");
+            VkUtil.check(vkResetCommandBuffer(frame.commandBuffer(), 0), "vkResetCommandBuffer");
+
+            VkCommandBufferBeginInfo beginInfo = VkCommandBufferBeginInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
+                    .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+            VkUtil.check(vkBeginCommandBuffer(frame.commandBuffer(), beginInfo), "vkBeginCommandBuffer");
+
+            // The captured rows land in an image first: a buffer copy can neither flip
+            // nor scale, and both stand between what OpenGL produced and what the swapchain
+            // expects.
+            transition(
+                    stack,
+                    frame.commandBuffer(),
+                    frameImage.image(),
+                    VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    0,
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT
+            );
+
+            VkBufferImageCopy.Buffer copy = VkBufferImageCopy.calloc(1, stack);
+            copy.get(0)
+                    .bufferOffset(0L)
+                    // Zero means tightly packed, which is exactly what glReadPixels wrote.
+                    .bufferRowLength(0)
+                    .bufferImageHeight(0);
+            copy.get(0).imageSubresource(it -> it
+                    .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
+                    .mipLevel(0)
+                    .baseArrayLayer(0)
+                    .layerCount(1));
+            copy.get(0).imageOffset().set(0, 0, 0);
+            copy.get(0).imageExtent().set(frameImage.width(), frameImage.height(), 1);
+            vkCmdCopyBufferToImage(
+                    frame.commandBuffer(),
+                    captured.buffer(),
+                    frameImage.image(),
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    copy
+            );
+
+            transition(
+                    stack,
+                    frame.commandBuffer(),
+                    frameImage.image(),
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_TRANSFER_READ_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT
+            );
+
+            long swapchainImage = swapchain.image(pendingImageIndex);
+            transition(
+                    stack,
+                    frame.commandBuffer(),
+                    swapchainImage,
+                    VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    0,
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT
+            );
+
+            VkImageBlit.Buffer blit = VkImageBlit.calloc(1, stack);
+            blit.get(0).srcSubresource(it -> it
+                    .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
+                    .mipLevel(0)
+                    .baseArrayLayer(0)
+                    .layerCount(1));
+            blit.get(0).dstSubresource(it -> it
+                    .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
+                    .mipLevel(0)
+                    .baseArrayLayer(0)
+                    .layerCount(1));
+            // OpenGL reads pixels bottom-up and Vulkan images are top-down, so the source
+            // rectangle is inverted rather than the rows being reordered anywhere else.
+            blit.get(0).srcOffsets(0).set(0, frameImage.height(), 0);
+            blit.get(0).srcOffsets(1).set(frameImage.width(), 0, 1);
+            blit.get(0).dstOffsets(0).set(0, 0, 0);
+            blit.get(0).dstOffsets(1).set(swapchain.width(), swapchain.height(), 1);
+
+            vkCmdBlitImage(
+                    frame.commandBuffer(),
+                    frameImage.image(),
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    swapchainImage,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    blit,
+                    VK_FILTER_LINEAR
+            );
+
+            transition(
+                    stack,
+                    frame.commandBuffer(),
+                    swapchainImage,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_MEMORY_READ_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
+            );
+
+            VkUtil.check(vkEndCommandBuffer(frame.commandBuffer()), "vkEndCommandBuffer");
+
+            VkSubmitInfo submitInfo = VkSubmitInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
+                    .waitSemaphoreCount(2)
+                    .pWaitSemaphores(stack.longs(glFinished.handle(), frame.imageAvailable()))
+                    .pWaitDstStageMask(stack.ints(
+                            VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT
+                    ))
+                    .pCommandBuffers(stack.pointers(frame.commandBuffer()))
+                    .pSignalSemaphores(stack.longs(frame.renderFinished(), vulkanFinished.handle()));
+
+            VkUtil.check(vkQueueSubmit(context.queue(), submitInfo, frame.fence()), "vkQueueSubmit");
+            vulkanHoldsCapture = true;
+
+            if (!swapchain.present(pendingImageIndex, frame.renderFinished())) {
+                swapchainOutOfDate = true;
+            }
+        }
+    }
+
+    private void recreateCapture(int width, int height) {
+        // Any submission still reading the old image has to finish first, and the semaphore
+        // pairing starts over with the new one.
+        vkDeviceWaitIdle(context.device());
+        vulkanHoldsCapture = false;
+
+        if (captured != null) {
+            captured.close();
+            captured = null;
+        }
+        if (frameImage != null) {
+            frameImage.close();
+            frameImage = null;
+        }
+        if (glFinished == null) {
+            glFinished = InteropSemaphore.create(context);
+            vulkanFinished = InteropSemaphore.create(context);
+        }
+        try {
+            captured = InteropBuffer.create(context, width, height);
+            frameImage = FrameImage.create(context, width, height);
+        } catch (RuntimeException exception) {
+            LSFGMine.LOGGER.error("Could not allocate the {}x{} frame transport", width, height, exception);
+            captured = null;
+            frameImage = null;
+        }
+    }
+
+    private void recreateSwapchain() {
+        vkDeviceWaitIdle(context.device());
+        if (swapchain != null) {
+            swapchain.close();
+            swapchain = null;
+        }
+        swapchain = VkSwapchain.create(context, surface, vsync, 0);
+        swapchainOutOfDate = swapchain == null;
+    }
+
+    private static void transition(
+            MemoryStack stack,
+            VkCommandBuffer commandBuffer,
+            long image,
+            int oldLayout,
+            int newLayout,
+            int srcAccess,
+            int dstAccess,
+            int srcStage,
+            int dstStage
+    ) {
+        VkImageMemoryBarrier.Buffer barrier = VkImageMemoryBarrier.calloc(1, stack);
+        barrier.get(0)
+                .sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
+                .srcAccessMask(srcAccess)
+                .dstAccessMask(dstAccess)
+                .oldLayout(oldLayout)
+                .newLayout(newLayout)
+                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .image(image);
+        barrier.get(0).subresourceRange()
+                .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
+                .baseMipLevel(0)
+                .levelCount(1)
+                .baseArrayLayer(0)
+                .layerCount(1);
+
+        vkCmdPipelineBarrier(commandBuffer, srcStage, dstStage, 0, null, null, barrier);
+    }
+
+    @Override
+    public void close() {
+        vkDeviceWaitIdle(context.device());
+        if (swapchain != null) {
+            swapchain.close();
+            swapchain = null;
+        }
+        if (captured != null) {
+            captured.close();
+            captured = null;
+        }
+        if (frameImage != null) {
+            frameImage.close();
+            frameImage = null;
+        }
+        if (glFinished != null) {
+            glFinished.close();
+            glFinished = null;
+        }
+        if (vulkanFinished != null) {
+            vulkanFinished.close();
+            vulkanFinished = null;
+        }
+        for (FrameSync frame : frames) {
+            if (frame == null) {
+                continue;
+            }
+            vkDestroySemaphore(context.device(), frame.imageAvailable(), null);
+            vkDestroySemaphore(context.device(), frame.renderFinished(), null);
+            vkDestroyFence(context.device(), frame.fence(), null);
+            vkFreeCommandBuffers(context.device(), context.commandPool(), frame.commandBuffer());
+        }
+    }
+
+    private record FrameSync(
+            VkCommandBuffer commandBuffer,
+            long imageAvailable,
+            long renderFinished,
+            long fence
+    ) {
+    }
+}

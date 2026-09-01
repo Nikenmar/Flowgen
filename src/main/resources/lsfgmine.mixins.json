@@ -1,0 +1,16 @@
+{
+  "required": true,
+  "minVersion": "0.8.5",
+  "package": "com.nknmr.lsfgmine.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "MinecraftPresentMixin",
+    "OptionsSubScreenAccessor",
+    "RenderSystemSwapMixin",
+    "VideoSettingsMixin",
+    "WindowMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 0
+  }
+}

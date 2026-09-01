@@ -1,0 +1,343 @@
+/*
+ * LSFGMine - Lossless Scaling frame generation inside Minecraft.
+ * Copyright (C) 2026 nknmr
+ *
+ * This program is free software: you can redistribute it and/or modify it under
+ * the terms of the GNU General Public License as published by the Free Software
+ * Foundation, either version 3 of the License, or (at your option) any later
+ * version.
+ */
+package com.nknmr.lsfgmine.vulkan;
+
+import com.nknmr.lsfgmine.LSFGMine;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.VkExtent2D;
+import org.lwjgl.vulkan.VkPresentInfoKHR;
+import org.lwjgl.vulkan.VkSurfaceCapabilitiesKHR;
+import org.lwjgl.vulkan.VkSurfaceFormatKHR;
+import org.lwjgl.vulkan.VkSwapchainCreateInfoKHR;
+
+import java.nio.IntBuffer;
+import java.nio.LongBuffer;
+
+import static org.lwjgl.vulkan.KHRSurface.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+import static org.lwjgl.vulkan.KHRSurface.VK_PRESENT_MODE_FIFO_KHR;
+import static org.lwjgl.vulkan.KHRSurface.VK_PRESENT_MODE_IMMEDIATE_KHR;
+import static org.lwjgl.vulkan.KHRSurface.VK_PRESENT_MODE_MAILBOX_KHR;
+import static org.lwjgl.vulkan.KHRSurface.vkGetPhysicalDeviceSurfaceCapabilitiesKHR;
+import static org.lwjgl.vulkan.KHRSurface.vkGetPhysicalDeviceSurfaceFormatsKHR;
+import static org.lwjgl.vulkan.KHRSurface.vkGetPhysicalDeviceSurfacePresentModesKHR;
+import static org.lwjgl.vulkan.KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR;
+import static org.lwjgl.vulkan.KHRSwapchain.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+import static org.lwjgl.vulkan.KHRSwapchain.VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+import static org.lwjgl.vulkan.KHRSwapchain.VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+import static org.lwjgl.vulkan.KHRSwapchain.VK_SUBOPTIMAL_KHR;
+import static org.lwjgl.vulkan.KHRSwapchain.vkAcquireNextImageKHR;
+import static org.lwjgl.vulkan.KHRSwapchain.vkCreateSwapchainKHR;
+import static org.lwjgl.vulkan.KHRSwapchain.vkDestroySwapchainKHR;
+import static org.lwjgl.vulkan.KHRSwapchain.vkGetSwapchainImagesKHR;
+import static org.lwjgl.vulkan.KHRSwapchain.vkQueuePresentKHR;
+import static org.lwjgl.vulkan.VK10.VK_FORMAT_B8G8R8A8_UNORM;
+import static org.lwjgl.vulkan.VK10.VK_FORMAT_R8G8B8A8_UNORM;
+import static org.lwjgl.vulkan.VK10.VK_FORMAT_UNDEFINED;
+import static org.lwjgl.vulkan.VK10.VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+import static org.lwjgl.vulkan.VK10.VK_SHARING_MODE_EXCLUSIVE;
+import static org.lwjgl.vulkan.VK10.VK_SUCCESS;
+
+/**
+ * The Vulkan swapchain that replaces {@code glfwSwapBuffers} as the way frames reach the
+ * screen.
+ * <p>
+ * Presentation is taken over wholesale rather than shared, because the point of the mod is
+ * to put more images on screen than the game renders, and OpenGL's presentation offers no
+ * way to do that. Everything Minecraft draws still goes through OpenGL and lands in its own
+ * framebuffer; only the final hand-off to the compositor changes.
+ * <p>
+ * The image count is deliberately generous. Every generated frame needs an image of its
+ * own in flight alongside the real one, so a chain sized for single-frame presentation
+ * would stall the moment interpolation is switched on.
+ */
+public final class VkSwapchain implements AutoCloseable {
+    /** Returned by {@link #acquire} when the chain no longer matches the surface. */
+    public static final int OUT_OF_DATE = -1;
+
+    private final VkContext context;
+    private final long surface;
+    private final long swapchain;
+    private final long[] images;
+    private final int format;
+    private final int width;
+    private final int height;
+    private final boolean vsync;
+
+    private VkSwapchain(
+            VkContext context,
+            long surface,
+            long swapchain,
+            long[] images,
+            int format,
+            int width,
+            int height,
+            boolean vsync
+    ) {
+        this.context = context;
+        this.surface = surface;
+        this.swapchain = swapchain;
+        this.images = images;
+        this.format = format;
+        this.width = width;
+        this.height = height;
+        this.vsync = vsync;
+    }
+
+    /**
+     * Creates a swapchain sized to the surface.
+     *
+     * @param extraImages images to reserve beyond the driver minimum, one per generated
+     *                    frame that may be in flight
+     * @return the new chain, or {@code null} when the surface currently has no area, which
+     *         is what a minimised window looks like
+     */
+    public static VkSwapchain create(
+            VkContext context,
+            long surface,
+            boolean vsync,
+            int extraImages
+    ) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkSurfaceCapabilitiesKHR capabilities = VkSurfaceCapabilitiesKHR.malloc(stack);
+            VkUtil.check(
+                    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(context.physicalDevice(), surface, capabilities),
+                    "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"
+            );
+
+            VkExtent2D extent = capabilities.currentExtent();
+            int width = extent.width();
+            int height = extent.height();
+            if (width == 0 || height == 0 || width == 0xFFFFFFFF) {
+                return null;
+            }
+
+            int surfaceFormat = chooseFormat(context, surface, stack);
+            int presentMode = choosePresentMode(context, surface, vsync, stack);
+
+            int minImages = capabilities.minImageCount() + 1 + Math.max(0, extraImages);
+            if (capabilities.maxImageCount() > 0) {
+                minImages = Math.min(minImages, capabilities.maxImageCount());
+            }
+
+            VkSwapchainCreateInfoKHR createInfo = VkSwapchainCreateInfoKHR.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR)
+                    .surface(surface)
+                    .minImageCount(minImages)
+                    .imageFormat(surfaceFormat)
+                    .imageColorSpace(VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+                    .imageArrayLayers(1)
+                    // The captured frame is blitted straight in; nothing renders to the
+                    // swapchain image, so transfer-destination is the only usage needed.
+                    .imageUsage(VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+                    .imageSharingMode(VK_SHARING_MODE_EXCLUSIVE)
+                    .preTransform(capabilities.currentTransform())
+                    .compositeAlpha(chooseCompositeAlpha(capabilities))
+                    .presentMode(presentMode)
+                    .clipped(true)
+                    .oldSwapchain(0L);
+            createInfo.imageExtent().width(width).height(height);
+
+            LongBuffer pSwapchain = stack.mallocLong(1);
+            VkUtil.check(
+                    vkCreateSwapchainKHR(context.device(), createInfo, null, pSwapchain),
+                    "vkCreateSwapchainKHR"
+            );
+            long swapchain = pSwapchain.get(0);
+
+            IntBuffer count = stack.mallocInt(1);
+            VkUtil.check(
+                    vkGetSwapchainImagesKHR(context.device(), swapchain, count, null),
+                    "vkGetSwapchainImagesKHR"
+            );
+            LongBuffer pImages = stack.mallocLong(count.get(0));
+            VkUtil.check(
+                    vkGetSwapchainImagesKHR(context.device(), swapchain, count, pImages),
+                    "vkGetSwapchainImagesKHR"
+            );
+            long[] images = new long[count.get(0)];
+            pImages.get(images);
+
+            LSFGMine.LOGGER.info(
+                    "Vulkan swapchain: {}x{}, images={}, presentMode={}, vsync={}",
+                    width, height, images.length, presentModeName(presentMode), vsync
+            );
+            return new VkSwapchain(context, surface, swapchain, images, surfaceFormat, width, height, vsync);
+        }
+    }
+
+    private static int chooseFormat(VkContext context, long surface, MemoryStack stack) {
+        IntBuffer count = stack.mallocInt(1);
+        VkUtil.check(
+                vkGetPhysicalDeviceSurfaceFormatsKHR(context.physicalDevice(), surface, count, null),
+                "vkGetPhysicalDeviceSurfaceFormatsKHR"
+        );
+        VkSurfaceFormatKHR.Buffer formats = VkSurfaceFormatKHR.malloc(count.get(0), stack);
+        VkUtil.check(
+                vkGetPhysicalDeviceSurfaceFormatsKHR(context.physicalDevice(), surface, count, formats),
+                "vkGetPhysicalDeviceSurfaceFormatsKHR"
+        );
+
+        // Minecraft renders and presents without an sRGB-encoding step, so a UNORM
+        // swapchain reproduces the untouched image. Picking an _SRGB format here would
+        // make everything visibly washed out.
+        for (VkSurfaceFormatKHR candidate : formats) {
+            if (candidate.colorSpace() != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                continue;
+            }
+            if (candidate.format() == VK_FORMAT_B8G8R8A8_UNORM
+                    || candidate.format() == VK_FORMAT_R8G8B8A8_UNORM) {
+                return candidate.format();
+            }
+        }
+        if (formats.capacity() == 1 && formats.get(0).format() == VK_FORMAT_UNDEFINED) {
+            return VK_FORMAT_B8G8R8A8_UNORM;
+        }
+        return formats.get(0).format();
+    }
+
+    private static int choosePresentMode(
+            VkContext context,
+            long surface,
+            boolean vsync,
+            MemoryStack stack
+    ) {
+        if (vsync) {
+            // FIFO is the only mode guaranteed to exist, and it is what vsync means.
+            return VK_PRESENT_MODE_FIFO_KHR;
+        }
+
+        IntBuffer count = stack.mallocInt(1);
+        VkUtil.check(
+                vkGetPhysicalDeviceSurfacePresentModesKHR(context.physicalDevice(), surface, count, null),
+                "vkGetPhysicalDeviceSurfacePresentModesKHR"
+        );
+        IntBuffer modes = stack.mallocInt(count.get(0));
+        VkUtil.check(
+                vkGetPhysicalDeviceSurfacePresentModesKHR(context.physicalDevice(), surface, count, modes),
+                "vkGetPhysicalDeviceSurfacePresentModesKHR"
+        );
+
+        boolean immediate = false;
+        boolean mailbox = false;
+        for (int i = 0; i < modes.capacity(); i++) {
+            int mode = modes.get(i);
+            immediate |= mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
+            mailbox |= mode == VK_PRESENT_MODE_MAILBOX_KHR;
+        }
+        // Immediate is preferred over mailbox with vsync off: mailbox still paces to the
+        // refresh rate, which would silently discard the extra frames this mod exists to
+        // produce.
+        if (immediate) {
+            return VK_PRESENT_MODE_IMMEDIATE_KHR;
+        }
+        return mailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;
+    }
+
+    private static int chooseCompositeAlpha(VkSurfaceCapabilitiesKHR capabilities) {
+        int supported = capabilities.supportedCompositeAlpha();
+        int opaque = org.lwjgl.vulkan.KHRSurface.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        if ((supported & opaque) != 0) {
+            return opaque;
+        }
+        // Fall back to the lowest set bit; the surface must support at least one.
+        return Integer.lowestOneBit(supported);
+    }
+
+    private static String presentModeName(int mode) {
+        return switch (mode) {
+            case VK_PRESENT_MODE_FIFO_KHR -> "FIFO";
+            case VK_PRESENT_MODE_IMMEDIATE_KHR -> "IMMEDIATE";
+            case VK_PRESENT_MODE_MAILBOX_KHR -> "MAILBOX";
+            default -> "mode " + mode;
+        };
+    }
+
+    /**
+     * Acquires the next image.
+     *
+     * @return the image index, or {@link #OUT_OF_DATE} when the chain must be rebuilt
+     */
+    public int acquire(long imageAvailableSemaphore) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            IntBuffer pIndex = stack.mallocInt(1);
+            int result = vkAcquireNextImageKHR(
+                    context.device(),
+                    swapchain,
+                    Long.MAX_VALUE,
+                    imageAvailableSemaphore,
+                    0L,
+                    pIndex
+            );
+            if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+                return OUT_OF_DATE;
+            }
+            if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
+                VkUtil.check(result, "vkAcquireNextImageKHR");
+            }
+            return pIndex.get(0);
+        }
+    }
+
+    /**
+     * Queues the image for display.
+     *
+     * @return {@code false} when the chain must be rebuilt
+     */
+    public boolean present(int imageIndex, long waitSemaphore) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkPresentInfoKHR presentInfo = VkPresentInfoKHR.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR)
+                    .pWaitSemaphores(stack.longs(waitSemaphore))
+                    .swapchainCount(1)
+                    .pSwapchains(stack.longs(swapchain))
+                    .pImageIndices(stack.ints(imageIndex));
+
+            int result = vkQueuePresentKHR(context.queue(), presentInfo);
+            if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) {
+                return false;
+            }
+            VkUtil.check(result, "vkQueuePresentKHR");
+            return true;
+        }
+    }
+
+    public long image(int index) {
+        return images[index];
+    }
+
+    public int imageCount() {
+        return images.length;
+    }
+
+    public int width() {
+        return width;
+    }
+
+    public int height() {
+        return height;
+    }
+
+    public int format() {
+        return format;
+    }
+
+    public boolean vsync() {
+        return vsync;
+    }
+
+    public long surface() {
+        return surface;
+    }
+
+    @Override
+    public void close() {
+        vkDestroySwapchainKHR(context.device(), swapchain, null);
+    }
+}

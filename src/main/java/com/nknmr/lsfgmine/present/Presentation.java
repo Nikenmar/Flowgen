@@ -1,0 +1,359 @@
+/*
+ * LSFGMine - Lossless Scaling frame generation inside Minecraft.
+ * Copyright (C) 2026 nknmr
+ *
+ * This program is free software: you can redistribute it and/or modify it under
+ * the terms of the GNU General Public License as published by the Free Software
+ * Foundation, either version 3 of the License, or (at your option) any later
+ * version.
+ */
+package com.nknmr.lsfgmine.present;
+
+import com.mojang.blaze3d.pipeline.RenderTarget;
+import com.nknmr.lsfgmine.LSFGMine;
+import com.nknmr.lsfgmine.config.LsfgConfig;
+import com.nknmr.lsfgmine.vulkan.LargeStack;
+import com.nknmr.lsfgmine.vulkan.VkContext;
+import com.nknmr.lsfgmine.vulkan.VkUtil;
+import net.minecraft.client.Minecraft;
+import org.lwjgl.glfw.GLFWNativeWin32;
+import org.lwjgl.glfw.GLFWVulkan;
+import org.lwjgl.opengl.EXTMemoryObject;
+import org.lwjgl.opengl.GL;
+import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL15;
+import org.lwjgl.opengl.GL21;
+import org.lwjgl.opengl.GL30;
+import org.lwjgl.opengl.GLCapabilities;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.windows.User32;
+import org.lwjgl.vulkan.KHRSurface;
+import org.lwjgl.vulkan.KHRWin32Surface;
+import org.lwjgl.vulkan.VkWin32SurfaceCreateInfoKHR;
+import org.lwjgl.vulkan.VkInstance;
+
+import java.nio.ByteBuffer;
+import java.nio.LongBuffer;
+
+/**
+ * Owns the presentation takeover, which can be engaged and dropped at any point in a
+ * session.
+ * <p>
+ * Nothing is decided at startup. Minecraft keeps the window and the OpenGL context exactly
+ * as it made them; the takeover consists only of replacing the final blit with a Vulkan
+ * present on that same window, and suppressing the buffer swap that would have followed.
+ * Both are per-frame decisions, so switching on means building a swapchain and switching
+ * off means tearing one down. Nothing outlives the choice and nothing needs a restart.
+ * <p>
+ * The two halves are coupled through {@link #consumeFramePresented()} rather than through
+ * the enabled flag. The swap must be suppressed on exactly the frames a Vulkan present
+ * replaced it — not whenever the mod happens to be on — or a skipped frame, a failure, or a
+ * missing injection turns into a black window.
+ * <p>
+ * Every method runs on the render thread with Minecraft's OpenGL context current.
+ */
+public final class Presentation {
+    private static VkInstance instance;
+    private static long surface;
+    private static VkContext context;
+    private static VulkanPresenter presenter;
+
+    private static boolean started;
+
+    /** True between a successful present and the buffer swap it replaces. */
+    private static boolean framePresented;
+
+    /** Set after a failure, so a setup known to be broken is not retried every frame. */
+    private static boolean unavailable;
+    private static String unavailableReason;
+
+    private Presentation() {
+    }
+
+    /**
+     * Engages the takeover if configuration asks for it. Called at the top of every frame
+     * and does its work once: there is no earlier point at which both a window and an
+     * OpenGL context are guaranteed to exist.
+     */
+    public static void ensureStarted() {
+        if (started) {
+            return;
+        }
+        started = true;
+        setEnabled(LsfgConfig.enabled());
+    }
+
+    /** Whether frames are currently going through Vulkan. */
+    public static boolean engaged() {
+        return presenter != null;
+    }
+
+    /** Why the takeover is unavailable, or {@code null} while it is fine. */
+    public static String unavailableReason() {
+        return unavailable ? unavailableReason : null;
+    }
+
+    /**
+     * Reports whether this frame was presented by Vulkan, and clears the flag.
+     * <p>
+     * Read once per frame by the buffer-swap hook. A false answer means Minecraft's own
+     * presentation must go ahead, which is what makes every failure path here degrade to
+     * an unmodified game rather than to a blank screen.
+     */
+    public static boolean consumeFramePresented() {
+        boolean presented = framePresented;
+        framePresented = false;
+        return presented;
+    }
+
+    /**
+     * Turns the takeover on or off. Safe to call at any time from the render thread,
+     * including from a settings screen with the game running behind it.
+     */
+    public static void setEnabled(boolean enabled) {
+        if (enabled == engaged()) {
+            return;
+        }
+        if (enabled) {
+            engage();
+        } else {
+            teardown();
+            LSFGMine.LOGGER.info("Presentation handed back to OpenGL");
+        }
+    }
+
+    private static void engage() {
+        if (unavailable) {
+            return;
+        }
+        try {
+            requireOpenGlSupport();
+            if (!GLFWVulkan.glfwVulkanSupported()) {
+                throw new VkUtil.VulkanException("GLFW reports no Vulkan loader on this system");
+            }
+
+            long window = Minecraft.getInstance().getWindow().getWindow();
+            byte[] deviceUuid = openGlDeviceUuid();
+
+            // Instance and device creation both enumerate driver extensions, which needs
+            // more off-heap stack than the render thread has left. The surface stays here
+            // between them because it belongs to the window, and it has to exist before a
+            // device can be checked for the ability to present to it.
+            instance = LargeStack.call("creating the Vulkan instance", VkContext::createInstance);
+            surface = createSurface(instance, window);
+            VkInstance createdInstance = instance;
+            long createdSurface = surface;
+            context = LargeStack.call(
+                    "selecting the Vulkan device",
+                    () -> VkContext.create(createdInstance, createdSurface, deviceUuid)
+            );
+
+            VulkanPresenter created = new VulkanPresenter(context, surface);
+
+            // Published last: this field is what every other entry point reads, so it must
+            // not become visible until everything behind it exists.
+            presenter = created;
+            LSFGMine.LOGGER.info(
+                    "Presenting through Vulkan on {} (OpenGL context: {})",
+                    context.deviceName(),
+                    GL11.glGetString(GL11.GL_VERSION)
+            );
+        } catch (Throwable throwable) {
+            // Throwable rather than RuntimeException: LWJGL reports an exhausted off-heap
+            // stack as OutOfMemoryError, which is mod-local and recoverable despite the
+            // type. Letting one escape turns a feature that could simply switch itself off
+            // into a dead game, which is the one outcome this mod must never produce.
+            unavailable = true;
+            unavailableReason = String.valueOf(throwable.getMessage());
+            LSFGMine.LOGGER.error("Could not take over presentation; Minecraft keeps presenting", throwable);
+            teardown();
+        }
+    }
+
+    /**
+     * Puts the frame Minecraft just finished on screen — through Vulkan when the takeover
+     * is engaged and the frame can be presented, and through Minecraft's own blit
+     * otherwise.
+     */
+    public static void presentOrBlit(RenderTarget target, int windowWidth, int windowHeight) {
+        if (!present(target)) {
+            target.blitToScreen(windowWidth, windowHeight);
+        }
+    }
+
+    private static boolean present(RenderTarget target) {
+        VulkanPresenter active = presenter;
+        if (active == null) {
+            return false;
+        }
+        try {
+            if ("clear".equals(LsfgConfig.presentTest())) {
+                boolean presented = active.presentSolidColour();
+                framePresented = presented;
+                return presented;
+            }
+
+            // Vsync is read here rather than hooked: redirecting glfwSwapInterval collides
+            // with mods that manage adaptive sync, and the option is the authority anyway.
+            active.setVsync(Minecraft.getInstance().options.enableVsync().get());
+
+            int width = target.width;
+            int height = target.height;
+
+            // Everything able to decline this frame happens inside beginFrame, before any
+            // OpenGL work is committed, so a refusal here costs nothing but a fallback.
+            int sharedBuffer = active.beginFrame(width, height);
+            if (sharedBuffer == 0) {
+                return false;
+            }
+
+            readIntoSharedBuffer(target.frameBufferId, sharedBuffer, width, height);
+
+            active.endFrame();
+            framePresented = true;
+            return true;
+        } catch (Throwable throwable) {
+            // Throwable rather than RuntimeException: LWJGL reports an exhausted off-heap
+            // stack as OutOfMemoryError, which is mod-local and recoverable despite the
+            // type. Letting one escape turns a feature that could simply switch itself off
+            // into a dead game, which is the one outcome this mod must never produce.
+            unavailable = true;
+            unavailableReason = String.valueOf(throwable.getMessage());
+            LSFGMine.LOGGER.error("Presentation failed mid-frame; handing back to OpenGL", throwable);
+            teardown();
+            return false;
+        }
+    }
+
+    /**
+     * Reads Minecraft's finished frame into the memory Vulkan shares.
+     * <p>
+     * The destination is a pixel-pack buffer whose storage belongs to Vulkan, so this is a
+     * copy within the GPU rather than a readback to the host - nothing here waits on the
+     * CPU. The pack state is set rather than assumed: every one of these parameters can
+     * silently change the row layout, and the whole reason the frame travels as a buffer
+     * is that both sides can be certain of exactly how the rows are arranged.
+     * <p>
+     * Written against OpenGL 3.0 entry points, because Minecraft's context is 3.2 core and
+     * the direct-state-access versions of these calls are not in it. Every binding is put
+     * back before returning: this runs in the middle of Minecraft's frame, and its state
+     * tracker assumes nothing else touched them.
+     */
+    private static void readIntoSharedBuffer(int sourceFramebuffer, int sharedBuffer, int width, int height) {
+        int previousRead = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
+        int previousPackBuffer = GL11.glGetInteger(GL21.GL_PIXEL_PACK_BUFFER_BINDING);
+        int previousAlignment = GL11.glGetInteger(GL11.GL_PACK_ALIGNMENT);
+        int previousRowLength = GL11.glGetInteger(GL11.GL_PACK_ROW_LENGTH);
+        int previousSkipPixels = GL11.glGetInteger(GL11.GL_PACK_SKIP_PIXELS);
+        int previousSkipRows = GL11.glGetInteger(GL11.GL_PACK_SKIP_ROWS);
+        try {
+            GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, sourceFramebuffer);
+            GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, sharedBuffer);
+            GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, 4);
+            GL11.glPixelStorei(GL11.GL_PACK_ROW_LENGTH, 0);
+            GL11.glPixelStorei(GL11.GL_PACK_SKIP_PIXELS, 0);
+            GL11.glPixelStorei(GL11.GL_PACK_SKIP_ROWS, 0);
+            GL11.glReadPixels(0, 0, width, height, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, 0L);
+        } finally {
+            GL11.glPixelStorei(GL11.GL_PACK_SKIP_ROWS, previousSkipRows);
+            GL11.glPixelStorei(GL11.GL_PACK_SKIP_PIXELS, previousSkipPixels);
+            GL11.glPixelStorei(GL11.GL_PACK_ROW_LENGTH, previousRowLength);
+            GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, previousAlignment);
+            GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, previousPackBuffer);
+            GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, previousRead);
+        }
+    }
+
+    public static void shutdown() {
+        teardown();
+    }
+
+    private static void teardown() {
+        VulkanPresenter active = presenter;
+        presenter = null;
+        framePresented = false;
+        if (active != null) {
+            active.close();
+        }
+        // Ordered: the device has to be gone before the surface, and the surface before the
+        // instance it was created from.
+        if (context != null) {
+            context.close();
+            context = null;
+        }
+        if (surface != 0L && instance != null) {
+            KHRSurface.vkDestroySurfaceKHR(instance, surface, null);
+        }
+        surface = 0L;
+        if (instance != null) {
+            VkContext.destroyInstance(instance);
+            instance = null;
+        }
+    }
+
+    /**
+     * Creates the presentation surface from the window handle directly.
+     * <p>
+     * {@code glfwCreateWindowSurface} would be the obvious call and cannot be used: LWJGL's
+     * GLFW bindings are loaded in Minecraft's module, which has no visibility of the Vulkan
+     * bindings this mod carries, so that method fails to resolve {@code VkInstance} at the
+     * call site. Only the raw window handle crosses the boundary here, and it is a
+     * primitive.
+     */
+    private static long createSurface(VkInstance instance, long window) {
+        long hwnd = GLFWNativeWin32.glfwGetWin32Window(window);
+        if (hwnd == 0L) {
+            throw new VkUtil.VulkanException("The game window has no Win32 handle");
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkWin32SurfaceCreateInfoKHR createInfo = VkWin32SurfaceCreateInfoKHR.calloc(stack)
+                    .sType(KHRWin32Surface.VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR)
+                    .hinstance(User32.GetWindowLongPtr(hwnd, User32.GWL_HINSTANCE))
+                    .hwnd(hwnd);
+            LongBuffer pSurface = stack.mallocLong(1);
+            VkUtil.check(
+                    KHRWin32Surface.vkCreateWin32SurfaceKHR(instance, createInfo, null, pSurface),
+                    "vkCreateWin32SurfaceKHR"
+            );
+            return pSurface.get(0);
+        }
+    }
+
+    /**
+     * Checks the OpenGL side of the bargain up front, so a missing piece is reported once,
+     * by name, instead of as a failure somewhere inside the first frame.
+     */
+    private static void requireOpenGlSupport() {
+        GLCapabilities capabilities = GL.getCapabilities();
+        if (capabilities == null) {
+            throw new VkUtil.VulkanException("No OpenGL context is current");
+        }
+        if (!capabilities.OpenGL30) {
+            throw new VkUtil.VulkanException("OpenGL 3.0 is required for framebuffer blitting");
+        }
+        if (!capabilities.GL_EXT_memory_object || !capabilities.GL_EXT_memory_object_win32) {
+            throw new VkUtil.VulkanException("EXT_memory_object_win32 is missing; images cannot be shared");
+        }
+        if (!capabilities.GL_EXT_semaphore || !capabilities.GL_EXT_semaphore_win32) {
+            throw new VkUtil.VulkanException(
+                    "EXT_semaphore_win32 is missing; the two APIs cannot be synchronised"
+            );
+        }
+    }
+
+    /**
+     * The device UUID OpenGL renders on, used to pick the matching Vulkan device, or
+     * {@code null} when the driver will not report one.
+     */
+    private static byte[] openGlDeviceUuid() {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            ByteBuffer buffer = stack.malloc(16);
+            EXTMemoryObject.glGetUnsignedBytei_vEXT(EXTMemoryObject.GL_DEVICE_UUID_EXT, 0, buffer);
+            byte[] uuid = new byte[16];
+            buffer.get(uuid);
+            return uuid;
+        } catch (RuntimeException exception) {
+            return null;
+        }
+    }
+}
