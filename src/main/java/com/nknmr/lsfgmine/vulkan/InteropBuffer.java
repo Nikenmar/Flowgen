@@ -218,9 +218,14 @@ public final class InteropBuffer implements AutoCloseable {
             // so this copy is ours to release.
             Win32Handles.close(handle);
 
-            LSFGMine.LOGGER.info(
-                    "Shared frame buffer {}x{}: {} bytes ({} needed), glBufferStorageMem error=0x{}",
-                    width, height, size, pixelBytes, Integer.toHexString(glError)
+            if (glError != GL11.GL_NO_ERROR) {
+                throw new VkUtil.VulkanException(
+                        "OpenGL refused the shared frame buffer: error 0x" + Integer.toHexString(glError)
+                );
+            }
+            LSFGMine.LOGGER.debug(
+                    "Shared frame buffer {}x{}: {} bytes ({} needed)",
+                    width, height, size, pixelBytes
             );
 
             return new InteropBuffer(context, width, height, buffer, memory, size, glMemoryObject, glBuffer);

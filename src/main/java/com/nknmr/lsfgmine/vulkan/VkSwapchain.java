@@ -61,6 +61,9 @@ public final class VkSwapchain implements AutoCloseable {
     /** Returned by {@link #acquire} when the chain no longer matches the surface. */
     public static final int OUT_OF_DATE = -1;
 
+    /** Whether the details have already reached the log once this session. */
+    private static boolean reported;
+
     private final VkContext context;
     private final long surface;
     private final long swapchain;
@@ -164,10 +167,18 @@ public final class VkSwapchain implements AutoCloseable {
             long[] images = new long[count.get(0)];
             pImages.get(images);
 
-            LSFGMine.LOGGER.info(
-                    "Vulkan swapchain: {}x{}, images={}, presentMode={}, vsync={}",
-                    width, height, images.length, presentModeName(presentMode), vsync
-            );
+            if (reported) {
+                LSFGMine.LOGGER.debug(
+                        "Vulkan swapchain: {}x{}, images={}, presentMode={}, vsync={}",
+                        width, height, images.length, presentModeName(presentMode), vsync
+                );
+            } else {
+                reported = true;
+                LSFGMine.LOGGER.info(
+                        "Vulkan swapchain: {}x{}, images={}, presentMode={}, vsync={}",
+                        width, height, images.length, presentModeName(presentMode), vsync
+                );
+            }
             return new VkSwapchain(context, surface, swapchain, images, surfaceFormat, width, height, vsync);
         }
     }
