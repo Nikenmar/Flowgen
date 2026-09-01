@@ -26,13 +26,18 @@ import java.nio.ByteBuffer;
  * motion search has no reason to believe a hotbar is pinned in place, so it drags it along
  * with whatever is moving behind it.
  * <p>
- * The interface is restored by difference. A real frame is the world with the interface
- * drawn over it, so subtracting the world from it leaves exactly the interface's
- * contribution, and adding that to a generated world puts it back. Where nothing was drawn
- * the difference is zero and the generated frame passes through untouched; where something
- * opaque was drawn the result is the real frame's pixel. Semi-transparent elements land
- * between the two, which is an approximation, and a good one while the generated world
- * stays close to the real one.
+ * Where the interface is, is found by difference: a real frame is the world with the
+ * interface drawn over it, so any pixel the two disagree on is one the interface touched.
+ * Those pixels are taken from the real frame and the rest from the generated world.
+ * <p>
+ * Adding the difference back instead — {@code generated + real - world} — is the obvious
+ * thing and is wrong wherever the interface is translucent. Half of a hotbar slot's pixel
+ * is world, so half the disagreement between the generated world and the real one survives
+ * into the result and reads as coloured fringing that follows the motion. The same leak
+ * puts the world's lighting through the pause menu's dimming. Choosing per pixel instead of
+ * blending costs the world behind a translucent element its interpolation, which is a
+ * stutter confined to exactly the pixels an interface is drawn on, and invisible next to
+ * the fringing it replaces.
  * <p>
  * This is the one shader the mod writes itself, so it is compiled at runtime — Vulkan
  * accepts only SPIR-V, and the LSFG passes arrive already in that form with no compiler
@@ -62,7 +67,14 @@ public final class CompositePass implements AutoCloseable {
                 vec3 generated = imageLoad(generatedWorld, at).rgb;
                 vec3 real = imageLoad(realFrame, at).rgb;
                 vec3 world = imageLoad(realWorld, at).rgb;
-                imageStore(result, at, vec4(clamp(generated + real - world, 0.0, 1.0), 1.0));
+
+                // A pixel the finished frame and the world disagree on is one the interface
+                // touched. The threshold is above eight-bit rounding and below anything an
+                // interface actually draws.
+                float drawn = max(max(abs(real.r - world.r), abs(real.g - world.g)),
+                                  abs(real.b - world.b));
+                vec3 composed = drawn > (2.0 / 255.0) ? real : generated;
+                imageStore(result, at, vec4(composed, 1.0));
             }
             """;
 
