@@ -392,57 +392,7 @@ public final class VulkanPresenter implements AutoCloseable {
             // mod owns lives in VK_IMAGE_LAYOUT_GENERAL, which both a buffer copy and a
             // blit accept as-is, so nothing is transitioned between stages.
             VkImage2D current = history[realFrames % 2];
-
-            VkBufferImageCopy.Buffer copy = VkBufferImageCopy.calloc(1, stack);
-            copy.get(0)
-                    .bufferOffset(0L)
-                    // Zero means tightly packed, which is exactly what glReadPixels wrote.
-                    .bufferRowLength(0)
-                    .bufferImageHeight(0);
-            copy.get(0).imageSubresource(it -> it
-                    .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
-                    .mipLevel(0)
-                    .baseArrayLayer(0)
-                    .layerCount(1));
-            copy.get(0).imageOffset().set(0, 0, 0);
-            copy.get(0).imageExtent().set(current.width(), current.height(), 1);
-            if (worldCaptured) {
-                vkCmdCopyBufferToImage(
-                        frame.commandBuffer(),
-                        worldCapture.buffer(),
-                        current.image(),
-                        VK_IMAGE_LAYOUT_GENERAL,
-                        copy
-                );
-            }
-            vkCmdCopyBufferToImage(
-                    frame.commandBuffer(),
-                    finalCapture.buffer(),
-                    realFrame.image(),
-                    VK_IMAGE_LAYOUT_GENERAL,
-                    copy
-            );
-            generalBarrier(
-                    stack,
-                    frame.commandBuffer(),
-                    realFrame.image(),
-                    VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT
-            );
-
-            // The interpolation samples what was just written, and the blit below reads it
-            // too, so the copy has to be finished before either.
-            generalBarrier(
-                    stack,
-                    frame.commandBuffer(),
-                    current.image(),
-                    VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT
-            );
+            recordCaptureCopies(stack, frame.commandBuffer(), current);
 
             // Interpolation needs a pair, so the first frame after a resize only fills
             // history and is shown as it is.
@@ -501,46 +451,6 @@ public final class VulkanPresenter implements AutoCloseable {
                 }
             }
 
-            long swapchainImage = swapchain.image(pendingImageIndex);
-            transition(
-                    stack,
-                    frame.commandBuffer(),
-                    swapchainImage,
-                    VK_IMAGE_LAYOUT_UNDEFINED,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    0,
-                    VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT
-            );
-
-            VkImageBlit.Buffer blit = VkImageBlit.calloc(1, stack);
-            blit.get(0).srcSubresource(it -> it
-                    .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
-                    .mipLevel(0)
-                    .baseArrayLayer(0)
-                    .layerCount(1));
-            blit.get(0).dstSubresource(it -> it
-                    .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
-                    .mipLevel(0)
-                    .baseArrayLayer(0)
-                    .layerCount(1));
-            // OpenGL reads pixels bottom-up and Vulkan images are top-down, so the source
-            // rectangle is inverted rather than the rows being reordered anywhere else.
-            blit.get(0).srcOffsets(0).set(0, presented.height(), 0);
-            blit.get(0).srcOffsets(1).set(presented.width(), 0, 1);
-            blit.get(0).dstOffsets(0).set(0, 0, 0);
-            blit.get(0).dstOffsets(1).set(swapchain.width(), swapchain.height(), 1);
-
-            vkCmdBlitImage(
-                    frame.commandBuffer(),
-                    presented.image(),
-                    VK_IMAGE_LAYOUT_GENERAL,
-                    swapchainImage,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    blit,
-                    VK_FILTER_LINEAR
-            );
             realFrames++;
             worldCaptured = false;
 
@@ -551,17 +461,7 @@ public final class VulkanPresenter implements AutoCloseable {
                 needsProbeReport = true;
             }
 
-            transition(
-                    stack,
-                    frame.commandBuffer(),
-                    swapchainImage,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                    VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_ACCESS_MEMORY_READ_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
-            );
+            recordPresentBlit(stack, frame.commandBuffer(), presented, pendingImageIndex);
 
             VkUtil.check(vkEndCommandBuffer(frame.commandBuffer()), "vkEndCommandBuffer");
 
@@ -588,6 +488,116 @@ public final class VulkanPresenter implements AutoCloseable {
             needsProbeReport = false;
             ChainProbe.report(context, lsfgGraph, generatedOutputs.get(0));
         }
+    }
+
+    /**
+     * Moves both captures into images: the world into this frame's history slot, and the
+     * finished frame into the image a real frame is shown from.
+     * <p>
+     * The world copy is skipped on frames where no world was drawn, which leaves the
+     * history holding the last frame that had one.
+     */
+    private void recordCaptureCopies(MemoryStack stack, VkCommandBuffer commandBuffer, VkImage2D world) {
+        VkBufferImageCopy.Buffer copy = VkBufferImageCopy.calloc(1, stack);
+        copy.get(0)
+                .bufferOffset(0L)
+                // Zero means tightly packed, which is exactly what glReadPixels wrote.
+                .bufferRowLength(0)
+                .bufferImageHeight(0);
+        copy.get(0).imageSubresource(it -> it
+                .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
+                .mipLevel(0)
+                .baseArrayLayer(0)
+                .layerCount(1));
+        copy.get(0).imageOffset().set(0, 0, 0);
+        copy.get(0).imageExtent().set(world.width(), world.height(), 1);
+
+        if (worldCaptured) {
+            vkCmdCopyBufferToImage(
+                    commandBuffer, worldCapture.buffer(), world.image(), VK_IMAGE_LAYOUT_GENERAL, copy);
+        }
+        vkCmdCopyBufferToImage(
+                commandBuffer, finalCapture.buffer(), realFrame.image(), VK_IMAGE_LAYOUT_GENERAL, copy);
+
+        // Both are read by the interpolation and by the blit that follows it, so the copies
+        // have to be finished before either starts.
+        for (long image : new long[]{world.image(), realFrame.image()}) {
+            generalBarrier(
+                    stack,
+                    commandBuffer,
+                    image,
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT
+            );
+        }
+    }
+
+    /**
+     * Puts one image on a swapchain image and leaves it ready to present.
+     * <p>
+     * Separate from the rest because pacing will call it several times per rendered frame,
+     * once per frame that reaches the screen, while everything above it happens once.
+     */
+    private void recordPresentBlit(
+            MemoryStack stack,
+            VkCommandBuffer commandBuffer,
+            VkImage2D source,
+            int imageIndex
+    ) {
+        long swapchainImage = swapchain.image(imageIndex);
+        transition(
+                stack,
+                commandBuffer,
+                swapchainImage,
+                VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                0,
+                VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT
+        );
+
+        VkImageBlit.Buffer blit = VkImageBlit.calloc(1, stack);
+        blit.get(0).srcSubresource(it -> it
+                .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
+                .mipLevel(0)
+                .baseArrayLayer(0)
+                .layerCount(1));
+        blit.get(0).dstSubresource(it -> it
+                .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
+                .mipLevel(0)
+                .baseArrayLayer(0)
+                .layerCount(1));
+        // OpenGL reads pixels bottom-up and Vulkan images are top-down, so the source
+        // rectangle is inverted rather than the rows being reordered anywhere else.
+        blit.get(0).srcOffsets(0).set(0, source.height(), 0);
+        blit.get(0).srcOffsets(1).set(source.width(), 0, 1);
+        blit.get(0).dstOffsets(0).set(0, 0, 0);
+        blit.get(0).dstOffsets(1).set(swapchain.width(), swapchain.height(), 1);
+
+        vkCmdBlitImage(
+                commandBuffer,
+                source.image(),
+                VK_IMAGE_LAYOUT_GENERAL,
+                swapchainImage,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                blit,
+                VK_FILTER_LINEAR
+        );
+
+        transition(
+                stack,
+                commandBuffer,
+                swapchainImage,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_MEMORY_READ_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
+        );
     }
 
     private void recreateCapture(int width, int height) {
