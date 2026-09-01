@@ -47,7 +47,10 @@ import static org.lwjgl.vulkan.VK10.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 import static org.lwjgl.vulkan.VK10.VK_FENCE_CREATE_SIGNALED_BIT;
 import static org.lwjgl.vulkan.VK10.VK_FILTER_LINEAR;
 import static org.lwjgl.vulkan.VK10.VK_IMAGE_ASPECT_COLOR_BIT;
+import static org.lwjgl.vulkan.VK10.VK_ACCESS_SHADER_READ_BIT;
+import static org.lwjgl.vulkan.VK10.VK_ACCESS_SHADER_WRITE_BIT;
 import static org.lwjgl.vulkan.VK10.VK_IMAGE_LAYOUT_GENERAL;
+import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 import static org.lwjgl.vulkan.VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 import static org.lwjgl.vulkan.VK10.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 import static org.lwjgl.vulkan.VK10.VK_IMAGE_LAYOUT_UNDEFINED;
@@ -106,7 +109,13 @@ public final class VulkanPresenter implements AutoCloseable {
 
     private VkSwapchain swapchain;
     private InteropBuffer captured;
-    private FrameImage frameImage;
+
+    /**
+     * The two most recent frames. Interpolation needs a pair, and the newer of them is
+     * also what the real frame is presented from, so no separate staging image exists.
+     */
+    private VkImage2D[] history;
+    private int realFrames;
 
     /** Built beside the frame image, and only when there are passes to build it from. */
     private LsfgPipelines lsfgPipelines;
@@ -213,7 +222,7 @@ public final class VulkanPresenter implements AutoCloseable {
         if (captured == null || !captured.matches(width, height)) {
             recreateCapture(width, height);
         }
-        if (captured == null || frameImage == null) {
+        if (captured == null || history == null) {
             return 0;
         }
 
@@ -350,20 +359,10 @@ public final class VulkanPresenter implements AutoCloseable {
                     .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
             VkUtil.check(vkBeginCommandBuffer(frame.commandBuffer(), beginInfo), "vkBeginCommandBuffer");
 
-            // The captured rows land in an image first: a buffer copy can neither flip
-            // nor scale, and both stand between what OpenGL produced and what the swapchain
-            // expects.
-            transition(
-                    stack,
-                    frame.commandBuffer(),
-                    frameImage.image(),
-                    VK_IMAGE_LAYOUT_UNDEFINED,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    0,
-                    VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT
-            );
+            // The captured rows land in the history slot for this frame. Every image this
+            // mod owns lives in VK_IMAGE_LAYOUT_GENERAL, which both a buffer copy and a
+            // blit accept as-is, so nothing is transitioned between stages.
+            VkImage2D current = history[realFrames % 2];
 
             VkBufferImageCopy.Buffer copy = VkBufferImageCopy.calloc(1, stack);
             copy.get(0)
@@ -377,26 +376,53 @@ public final class VulkanPresenter implements AutoCloseable {
                     .baseArrayLayer(0)
                     .layerCount(1));
             copy.get(0).imageOffset().set(0, 0, 0);
-            copy.get(0).imageExtent().set(frameImage.width(), frameImage.height(), 1);
+            copy.get(0).imageExtent().set(current.width(), current.height(), 1);
             vkCmdCopyBufferToImage(
                     frame.commandBuffer(),
                     captured.buffer(),
-                    frameImage.image(),
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    current.image(),
+                    VK_IMAGE_LAYOUT_GENERAL,
                     copy
             );
 
-            transition(
+            // The interpolation samples what was just written, and the blit below reads it
+            // too, so the copy has to be finished before either.
+            generalBarrier(
                     stack,
                     frame.commandBuffer(),
-                    frameImage.image(),
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    current.image(),
                     VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_ACCESS_TRANSFER_READ_BIT,
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT
             );
+
+            // Interpolation needs a pair, so the first frame after a resize only fills
+            // history and is shown as it is.
+            VkImage2D presented = current;
+            // Diagnostic: show the interpolated frame in place of the real one. A frame
+            // that is merely half a step behind proves the whole chain, where showing both
+            // would need pacing to be in place first.
+            boolean showGenerated = "generated".equals(LsfgConfig.presentTest());
+            boolean interpolate = lsfgGraph != null && realFrames > 0;
+            if (interpolate) {
+                lsfgGraph.recordShared(frame.commandBuffer(), realFrames);
+                lsfgGraph.recordGenerated(frame.commandBuffer(), realFrames, 0);
+
+                VkImage2D output = generatedOutputs.get(0);
+                generalBarrier(
+                        stack,
+                        frame.commandBuffer(),
+                        output.image(),
+                        VK_ACCESS_SHADER_WRITE_BIT,
+                        VK_ACCESS_TRANSFER_READ_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT
+                );
+                if (showGenerated) {
+                    presented = output;
+                }
+            }
 
             long swapchainImage = swapchain.image(pendingImageIndex);
             transition(
@@ -424,20 +450,21 @@ public final class VulkanPresenter implements AutoCloseable {
                     .layerCount(1));
             // OpenGL reads pixels bottom-up and Vulkan images are top-down, so the source
             // rectangle is inverted rather than the rows being reordered anywhere else.
-            blit.get(0).srcOffsets(0).set(0, frameImage.height(), 0);
-            blit.get(0).srcOffsets(1).set(frameImage.width(), 0, 1);
+            blit.get(0).srcOffsets(0).set(0, presented.height(), 0);
+            blit.get(0).srcOffsets(1).set(presented.width(), 0, 1);
             blit.get(0).dstOffsets(0).set(0, 0, 0);
             blit.get(0).dstOffsets(1).set(swapchain.width(), swapchain.height(), 1);
 
             vkCmdBlitImage(
                     frame.commandBuffer(),
-                    frameImage.image(),
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    presented.image(),
+                    VK_IMAGE_LAYOUT_GENERAL,
                     swapchainImage,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     blit,
                     VK_FILTER_LINEAR
             );
+            realFrames++;
 
             transition(
                     stack,
@@ -483,9 +510,11 @@ public final class VulkanPresenter implements AutoCloseable {
             captured.close();
             captured = null;
         }
-        if (frameImage != null) {
-            frameImage.close();
-            frameImage = null;
+        if (history != null) {
+            for (VkImage2D image : history) {
+                image.close();
+            }
+            history = null;
         }
         destroyFrameGeneration();
         if (glFinished == null) {
@@ -494,12 +523,17 @@ public final class VulkanPresenter implements AutoCloseable {
         }
         try {
             captured = InteropBuffer.create(context, width, height);
-            frameImage = FrameImage.create(context, width, height);
+            history = new VkImage2D[]{
+                    VkImage2D.create(context, width, height, FrameImage.FORMAT),
+                    VkImage2D.create(context, width, height, FrameImage.FORMAT)
+            };
+            realFrames = 0;
             buildFrameGeneration(width, height);
+            moveEverythingToGeneral();
         } catch (RuntimeException exception) {
             LSFGMine.LOGGER.error("Could not allocate the {}x{} frame transport", width, height, exception);
             captured = null;
-            frameImage = null;
+            history = null;
         }
     }
 
@@ -541,6 +575,67 @@ public final class VulkanPresenter implements AutoCloseable {
         }
     }
 
+    /**
+     * Moves every image this mod owns into {@code VK_IMAGE_LAYOUT_GENERAL}, once.
+     * <p>
+     * They are created undefined and the passes expect general; since nothing ever moves
+     * them out again, one submission at setup replaces a transition per image per frame.
+     * The wait is acceptable here because this only happens when the frame size changes.
+     */
+    private void moveEverythingToGeneral() {
+        List<Long> all = new ArrayList<>();
+        for (VkImage2D image : history) {
+            all.add(image.image());
+        }
+        for (VkImage2D output : generatedOutputs) {
+            all.add(output.image());
+        }
+        if (lsfgGraph != null) {
+            for (long image : lsfgGraph.imageHandles()) {
+                all.add(image);
+            }
+        }
+
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkCommandBufferAllocateInfo allocateInfo = VkCommandBufferAllocateInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
+                    .commandPool(context.commandPool())
+                    .level(VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+                    .commandBufferCount(1);
+            PointerBuffer pCommandBuffer = stack.mallocPointer(1);
+            VkUtil.check(
+                    vkAllocateCommandBuffers(context.device(), allocateInfo, pCommandBuffer),
+                    "vkAllocateCommandBuffers"
+            );
+            VkCommandBuffer commandBuffer = new VkCommandBuffer(pCommandBuffer.get(0), context.device());
+
+            try {
+                VkCommandBufferBeginInfo beginInfo = VkCommandBufferBeginInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
+                        .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+                VkUtil.check(vkBeginCommandBuffer(commandBuffer, beginInfo), "vkBeginCommandBuffer");
+                for (long image : all) {
+                    transition(
+                            stack, commandBuffer, image,
+                            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                            0, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                    );
+                }
+                VkUtil.check(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer");
+
+                VkSubmitInfo submitInfo = VkSubmitInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
+                        .pCommandBuffers(stack.pointers(commandBuffer));
+                VkUtil.check(vkQueueSubmit(context.queue(), submitInfo, 0L), "vkQueueSubmit");
+                vkDeviceWaitIdle(context.device());
+            } finally {
+                vkFreeCommandBuffers(context.device(), context.commandPool(), commandBuffer);
+            }
+        }
+        LSFGMine.LOGGER.debug("Moved {} images into the general layout", all.size());
+    }
+
     private void destroyFrameGeneration() {
         if (lsfgGraph != null) {
             lsfgGraph.close();
@@ -568,6 +663,27 @@ public final class VulkanPresenter implements AutoCloseable {
         }
         swapchain = VkSwapchain.create(context, surface, vsync, 0);
         swapchainOutOfDate = swapchain == null;
+    }
+
+    /**
+     * Orders access to an image without moving it out of {@code VK_IMAGE_LAYOUT_GENERAL}.
+     * <p>
+     * Every image this mod owns stays in that layout for its whole life, so what has to be
+     * expressed between a copy, a dispatch and a blit is only which access finishes before
+     * which begins.
+     */
+    private static void generalBarrier(
+            MemoryStack stack,
+            VkCommandBuffer commandBuffer,
+            long image,
+            int srcAccess,
+            int dstAccess,
+            int srcStage,
+            int dstStage
+    ) {
+        transition(stack, commandBuffer, image,
+                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                srcAccess, dstAccess, srcStage, dstStage);
     }
 
     private static void transition(
@@ -612,9 +728,11 @@ public final class VulkanPresenter implements AutoCloseable {
             captured.close();
             captured = null;
         }
-        if (frameImage != null) {
-            frameImage.close();
-            frameImage = null;
+        if (history != null) {
+            for (VkImage2D image : history) {
+                image.close();
+            }
+            history = null;
         }
         destroyFrameGeneration();
         if (glFinished != null) {

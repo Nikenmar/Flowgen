@@ -157,6 +157,21 @@ public final class LsfgGraph implements AutoCloseable {
         return generatedCount;
     }
 
+    /**
+     * Every image the graph owns.
+     * <p>
+     * They are created in the undefined layout and the passes expect them in
+     * {@code VK_IMAGE_LAYOUT_GENERAL}, so the caller moves the whole set there once before
+     * the first dispatch rather than transitioning anything per frame.
+     */
+    public long[] imageHandles() {
+        long[] handles = new long[images.size()];
+        for (int i = 0; i < images.size(); i++) {
+            handles[i] = images.get(i).image();
+        }
+        return handles;
+    }
+
     @Override
     public void close() {
         closeResources();
