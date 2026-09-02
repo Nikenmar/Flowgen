@@ -275,7 +275,7 @@ public final class VulkanPresenter implements AutoCloseable {
             long now = System.nanoTime();
             if (now >= stateReportAt) {
                 stateReportAt = now + 1_000_000_000L;
-                LSFGMine.LOGGER.debug(
+                LSFGMine.LOGGER.info(
                         "Not interpolating: level={}, paused={}, screen={}, graph={}, "
                                 + "realFrames={}, worldCaptured={}, multiplier={}, "
                                 + "period={} ms, refresh={} ms, overrun={} ms, generating={}",

@@ -91,6 +91,8 @@ final class PresentThread implements AutoCloseable {
     private int lastPlannedGenerated;
     private long lastOutputStep;
     private long lastPeriod;
+    private boolean lastInterpolate;
+    private boolean lastPaced;
 
     PresentThread(
             VulkanPresenter owner,
@@ -240,6 +242,8 @@ final class PresentThread implements AutoCloseable {
         lastPlannedGenerated = job.generatedCount();
         lastOutputStep = job.stepNanos();
         lastPeriod = job.periodNanos();
+        lastInterpolate = job.interpolate();
+        lastPaced = requestPacing && swapchain.paced();
         boolean submitted = false;
         try {
             long value = submitCompute(job);
@@ -328,9 +332,11 @@ final class PresentThread implements AutoCloseable {
     private void presentOutputs(PresentJob job, long value) {
         boolean paced = requestPacing && swapchain.paced() && job.interpolate();
         int outputs = paced ? Math.max(1, Math.min(effectiveMultiplier, job.generatedCount() + 1)) : 1;
-        long stepNanos = paced
-                ? Math.max(1L, job.stepNanos() * job.multiplier() / outputs)
-                : job.stepNanos();
+        // The output interval as the clock planned it. Rescaling it by the multiplier and
+        // the number of outputs is a leftover from when the ratio was a whole number: with
+        // one output it doubles the interval, and it disagrees with the clock the offsets
+        // were computed against.
+        long stepNanos = job.stepNanos();
         // Anchored where the schedule can actually start, not at the capture. The compute
         // for this batch cannot be recorded until the previous one has finished on the GPU,
         // and at a real resolution that wait alone is longer than a step - so deadlines
@@ -382,7 +388,15 @@ final class PresentThread implements AutoCloseable {
             }
         }
         if (paced) {
-            previousRealTarget = base + (long) outputs * stepNanos;
+            // A pair lasts one rendered period, whatever the output interval is and however
+            // many frames were shown in it. Advancing this anchor by the outputs instead
+            // was the fault behind every reading of one: at a fractional rate those two
+            // quantities differ, the anchor gained a little lag on every pair, and by the
+            // time the worker reached the first deadline the next rendered frame was
+            // already waiting - which cancels the generated frames by design. At a whole
+            // multiple they happen to be equal, which is why only the fractional rate ever
+            // showed it.
+            previousRealTarget = base + job.periodNanos();
         }
     }
 
@@ -608,11 +622,12 @@ final class PresentThread implements AutoCloseable {
         LSFGMine.LOGGER.info(
                 "Present pacing: shown={}, rendered={}, multiplier={}, step={} ms, jitter={} ms, "
                         + "dropped={}, swapchain rebuilds={}, planned={} gen, outputStep={} ms, "
-                        + "period={} ms",
+                        + "period={} ms, interpolate={}, paced={}",
                 shown - shownAtReport, rendered - renderedAtReport, effectiveMultiplier,
                 stepNanos / 1_000_000.0d, jitterMs, dropped - droppedAtReport,
                 rebuilds - rebuildsAtReport, lastPlannedGenerated,
-                lastOutputStep / 1_000_000.0d, lastPeriod / 1_000_000.0d
+                lastOutputStep / 1_000_000.0d, lastPeriod / 1_000_000.0d,
+                lastInterpolate, lastPaced
         );
         shownAtReport = shown;
         renderedAtReport = rendered;
