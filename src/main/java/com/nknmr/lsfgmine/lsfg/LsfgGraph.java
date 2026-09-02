@@ -115,8 +115,9 @@ public final class LsfgGraph implements AutoCloseable {
             mipmaps = new Mipmaps(build, sourceA, sourceB);
             for (int level = 0; level < LEVELS; level++) {
                 alpha0[level] = new Alpha0(build, mipmaps.levels.get(level));
-                // The coarsest level keeps three frames of history rather than two: the
-                // search starts there with nothing to fall back on.
+                // Level zero is the finest, and it alone keeps three frames of history
+                // rather than two: it is the level beta reads, and the one that has to
+                // resolve the search rather than merely seed it.
                 alpha1[level] = new Alpha1(build, level == 0 ? 3 : 2, alpha0[level].images);
             }
             beta0 = new Beta0(build, alpha1[0].images);

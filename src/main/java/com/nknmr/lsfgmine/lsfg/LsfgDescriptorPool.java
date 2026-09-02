@@ -31,11 +31,13 @@ import static org.lwjgl.vulkan.VK10.vkDestroyDescriptorPool;
 /**
  * The pool every descriptor set for the interpolation comes from.
  * <p>
- * Vulkan wants the exact number of descriptors of each kind stated before the first set is
- * allocated, and the chains build hundreds of them. The figures below are what the passes
- * add up to: a fixed cost for the parts built once, plus a block for each frame generated
- * between a pair of real ones. Both halves shrink in performance mode, where the passes
- * bind fewer images.
+ * Vulkan wants the number of descriptors of each kind stated before the first set is
+ * allocated, and the chains build hundreds of them. The figures below are the capacities
+ * lsfg-vk reserves: a fixed cost for the parts built once, plus a block for each frame
+ * generated between a pair of real ones. Both halves shrink in performance mode, where the
+ * passes bind fewer images. They are deliberately a little larger than what the chains
+ * actually allocate, so a pass gained or lost does not have to be counted again — but the
+ * slack is small, and anything new sharing this pool has to be added to them.
  * <p>
  * Sets are never freed individually — the whole pool goes when the interpolation is torn
  * down — so the pool is created without that capability.
