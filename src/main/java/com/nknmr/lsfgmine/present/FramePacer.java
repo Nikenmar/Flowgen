@@ -92,7 +92,6 @@ final class FramePacer {
     record Plan(int generated, float[] timesteps, long[] offsets, long realOffset) {
     }
 
-    private long phaseNanos;
 
     /**
      * Plans one pair. {@code outputStep} is the interval the output should run at, and
@@ -107,46 +106,39 @@ final class FramePacer {
      */
     Plan plan(long outputStep, int maxGenerated) {
         long period = periodNanos;
-        if (outputStep <= 0L || period <= 0L || maxGenerated < 1) {
+        if (period <= 0L || maxGenerated < 1) {
             return new Plan(0, new float[0], new long[0], period);
         }
-        long[] ticks = new long[maxGenerated + 2];
-        int found = 0;
-        // Up to and including the end of the pair. A tick landing exactly there is the
-        // real frame of this pair, and dropping it left a whole multiple with no ticks at
-        // all to give: at twice the rate the only tick in the pair is that one, so the pair
-        // showed a single frame and the ratio came out at one.
-        for (long at = phaseNanos; at <= period && found < ticks.length; at += outputStep) {
-            if (at > 0L) {
-                ticks[found++] = at;
-            }
-        }
-        // Advance the clock past this pair from where the ticks are, not from how many were
-        // used: the two differ whenever the ceiling clamped the count.
-        long next = phaseNanos;
-        while (next < period) {
-            next += outputStep;
-        }
-        phaseNanos = next - period;
-
-        if (found == 0) {
-            // No tick landed inside; the pair carries only its own frame.
-            return new Plan(0, new float[0], new long[0], period);
-        }
-        long realOffset = ticks[found - 1];
-        int generated = Math.min(found - 1, maxGenerated);
+        // Exact fractions of the pair, computed fresh each time. A whole multiplier puts
+        // one generated frame halfway along and the real one at the end, and that answer
+        // does not depend on anything carried from the pair before.
+        //
+        // Carrying a phase was what an adaptive rate needed, and it drifts: the rendered
+        // period wobbles by a fraction of a millisecond from frame to frame and the
+        // division leaves a remainder, so the phase creeps positive and stays there. A
+        // phase of a few tens of microseconds puts the first tick at the very start of the
+        // pair instead of its middle, which makes the generated frame all but a copy of the
+        // real one before it. The interpolation is unharmed - it is asked for a frame at
+        // that instant and returns one - but the composite weighs how far the generated
+        // pixel is from the world beneath it, so a frame in the wrong place moves the
+        // interface alpha with it. That is the colour fringing that appears after a few
+        // seconds and never goes: the phase, once slipped, does not come back.
+        int generated = Math.min(maxGenerated, Math.max(0, generatedFor(period, outputStep)));
         float[] timesteps = new float[generated];
         long[] offsets = new long[generated];
         for (int i = 0; i < generated; i++) {
-            offsets[i] = ticks[i];
-            timesteps[i] = (float) ticks[i] / (float) period;
+            timesteps[i] = (float) (i + 1) / (float) (generated + 1);
+            offsets[i] = period * (i + 1) / (generated + 1);
         }
-        return new Plan(generated, timesteps, offsets, realOffset);
+        return new Plan(generated, timesteps, offsets, period);
     }
 
-    /** Nudges the clock toward where the game actually is, a tenth of the error at a time. */
-    void alignPhase(long errorNanos) {
-        phaseNanos = Math.max(0L, phaseNanos + errorNanos / 10L);
+    /** How many frames fit between a pair at this output interval, one of them being real. */
+    private static int generatedFor(long period, long outputStep) {
+        if (outputStep <= 0L) {
+            return 0;
+        }
+        return (int) (period / outputStep) - 1;
     }
 
     /** Returns the spacing between generated outputs for the requested multiplier. */
@@ -155,7 +147,6 @@ final class FramePacer {
     }
 
     void reset() {
-        phaseNanos = 0L;
         periodNanos = DEFAULT_PERIOD_NANOS;
         resetSamples(0L);
     }
