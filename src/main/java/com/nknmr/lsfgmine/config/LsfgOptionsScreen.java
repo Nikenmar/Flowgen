@@ -41,7 +41,6 @@ public final class LsfgOptionsScreen extends OptionsSubScreen {
             return;
         }
         this.list.addBig(enabledOption());
-        this.list.addSmall(adaptiveOption(), desiredFpsOption());
         this.list.addSmall(multiplierOption(), flowScaleOption());
         this.list.addSmall(performanceOption(), hdrOption());
     }
@@ -57,40 +56,6 @@ public final class LsfgOptionsScreen extends OptionsSubScreen {
                     LsfgConfig.setEnabled(value);
                     LsfgConfig.save();
                     Presentation.setEnabled(value);
-                }
-        );
-    }
-
-    private static OptionInstance<Boolean> adaptiveOption() {
-        return OptionInstance.createBoolean(
-                "lsfgmine.options.adaptive",
-                OptionInstance.cachedConstantTooltip(
-                        Component.translatable("lsfgmine.options.adaptive.tooltip")
-                ),
-                LsfgConfig.adaptive(),
-                value -> {
-                    LsfgConfig.setAdaptive(value);
-                    LsfgConfig.save();
-                }
-        );
-    }
-
-    private static OptionInstance<Integer> desiredFpsOption() {
-        // Zero is the bottom of the slider and means "as many as the display can show",
-        // which is what most people want and what nobody wants to have to look up.
-        return new OptionInstance<>(
-                "lsfgmine.options.desired_fps",
-                OptionInstance.cachedConstantTooltip(
-                        Component.translatable("lsfgmine.options.desired_fps.tooltip")
-                ),
-                (caption, value) -> value == 0
-                        ? Component.translatable("lsfgmine.options.desired_fps.display")
-                        : Component.literal(value + " fps"),
-                new OptionInstance.IntRange(0, 480, false),
-                LsfgConfig.desiredFps(),
-                value -> {
-                    LsfgConfig.setDesiredFps(value < 30 ? 0 : value);
-                    LsfgConfig.save();
                 }
         );
     }

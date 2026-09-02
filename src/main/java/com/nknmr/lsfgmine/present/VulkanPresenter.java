@@ -275,7 +275,7 @@ public final class VulkanPresenter implements AutoCloseable {
             long now = System.nanoTime();
             if (now >= stateReportAt) {
                 stateReportAt = now + 1_000_000_000L;
-                LSFGMine.LOGGER.info(
+                LSFGMine.LOGGER.debug(
                         "Not interpolating: level={}, paused={}, screen={}, graph={}, "
                                 + "realFrames={}, worldCaptured={}, multiplier={}, "
                                 + "period={} ms, refresh={} ms, overrun={} ms, generating={}",
@@ -326,12 +326,6 @@ public final class VulkanPresenter implements AutoCloseable {
         // rarely a whole multiple of the game's; the multiplier then bounds how far it may
         // fill rather than dictating the ratio.
         long outputStep = pacer.outputStepNanos(multiplier);
-        long wanted = LsfgConfig.adaptive() ? desiredStepNanos() : 0L;
-        if (wanted > 0L) {
-            // The ceiling is a floor on the interval: filling faster than the multiplier
-            // allows would want more generated frames than the graph was built to hold.
-            outputStep = Math.max(wanted, pacer.periodNanos() / multiplier);
-        }
         // Planned every frame, whether or not this pair will interpolate. The clock belongs
         // to time rather than to a pair, and a pair that skips it still consumes its share
         // of it - stopping the clock on those frames walks the output out of step with the
@@ -890,9 +884,9 @@ public final class VulkanPresenter implements AutoCloseable {
         // is, when the worker did not have to wait for it. A tenth of a period of slack
         // allows for the measurement's own jitter without letting a real overrun pass.
         boolean fits = overrunSamples < 8 || overrun < period / 10L;
-        // Room to fill is measured against what was asked for, which defaults to what the
-        // display can show. Within a twentieth of it there is nothing worth filling.
-        long target = desiredStepNanos();
+        // A frame shown above the refresh rate is never scanned out, so within a
+        // twentieth of it there is nothing left to gain.
+        long target = refreshPeriodNanos();
         boolean roomToShow = target == 0L || period > target * 21L / 20L;
         // An unmeasured cost is a reason to try, not a reason to refuse: the only way to
         // learn it is to interpolate once. The refresh test has already excluded the case
@@ -933,18 +927,6 @@ public final class VulkanPresenter implements AutoCloseable {
      */
     public boolean wantsWorld() {
         return lsfgGraph != null && !stoodDown;
-    }
-
-    /**
-     * The interval the output should run at: the wanted rate, or the display's if none was
-     * asked for. Zero when neither is known, which leaves the whole-multiple behaviour.
-     */
-    private long desiredStepNanos() {
-        int wanted = LsfgConfig.desiredFps();
-        if (wanted > 0) {
-            return 1_000_000_000L / wanted;
-        }
-        return refreshPeriodNanos();
     }
 
     /** The display's refresh period, or zero when it cannot be read. */

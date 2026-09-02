@@ -15,10 +15,5 @@
   "lsfgmine.options.unavailable": "Unavailable on this system: %s",
   "lsfgmine.options.group": "Frame Generation",
   "lsfgmine.options.multiplier.tooltip": "How many frames are presented per frame the game renders. Higher multipliers need more headroom and add more interpolation artifacts.",
-  "lsfgmine.options.hdr.tooltip": "Shares frames as 16-bit floating point instead of 8-bit. Only useful on an HDR display.",
-  "lsfgmine.options.adaptive": "Adaptive",
-  "lsfgmine.options.adaptive.tooltip": "Fills toward the frame rate you want instead of a whole multiple. A whole multiple lands on a useful rate only by luck: 120 rendered frames doubled is 240, and a 180 Hz display never shows 60 of them. The game is never slowed down to reach the target.",
-  "lsfgmine.options.desired_fps": "Desired Frame Rate",
-  "lsfgmine.options.desired_fps.tooltip": "The rate to fill toward, not a limit. The game is never capped to reach it, and going a little past it is allowed where that spaces the frames more evenly. Multiplier stays the ceiling on how far it may fill.",
-  "lsfgmine.options.desired_fps.display": "Display refresh"
+  "lsfgmine.options.hdr.tooltip": "Shares frames as 16-bit floating point instead of 8-bit. Only useful on an HDR display."
 }
