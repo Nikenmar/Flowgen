@@ -263,7 +263,8 @@ public final class VulkanPresenter implements AutoCloseable {
         // while a large opaque panel sits over it - and that is where the composite has the
         // hardest time telling a panel from a tint. It uses a stricter classifier there.
         boolean screenOpen = client.screen != null;
-        boolean interpolate = lsfgGraph != null && realFrames > 0 && inWorld && worldCaptured;
+        boolean interpolate = lsfgGraph != null && realFrames > 0 && inWorld && worldCaptured
+                && !generationPaused();
         if (!interpolate) {
             // Every reason looks the same from outside: no interpolation. Naming the one
             // that actually refused is the difference between a minute and an afternoon,
@@ -778,6 +779,37 @@ public final class VulkanPresenter implements AutoCloseable {
         LSFGMine.LOGGER.info(
                 "Interpolation refused in a world: noGraph={}, worldNotCaptured={}",
                 noGraph, !worldWasCaptured);
+    }
+
+    /**
+     * Whether interpolating is currently buying anything, and until when to stop trying.
+     * <p>
+     * The graph costs the GPU milliseconds a frame. When the game draws faster than that,
+     * every generated frame is recorded and then dropped because a newer rendered frame is
+     * already waiting, and the only thing the mod achieves is holding the game down to the
+     * rate its own interpolation can sustain. Standing down gives those frames back.
+     */
+    private volatile long generationPausedUntil;
+    private int uselessWindows;
+
+    void noteGenerationNotWorthIt() {
+        if (++uselessWindows < 2) {
+            return;
+        }
+        uselessWindows = 0;
+        generationPausedUntil = System.nanoTime() + 10_000_000_000L;
+        LSFGMine.LOGGER.info(
+                "Frame generation is not gaining anything at this frame rate and costs more "
+                        + "than it returns; standing down for ten seconds");
+    }
+
+    void noteGenerationWorthIt() {
+        uselessWindows = 0;
+    }
+
+    private boolean generationPaused() {
+        long until = generationPausedUntil;
+        return until != 0L && System.nanoTime() < until;
     }
 
     void noteVulkanSubmission() {

@@ -580,6 +580,19 @@ final class PresentThread implements AutoCloseable {
         }
         long shown = owner.shownTotal();
         long rendered = owner.renderedTotal();
+        // Whether any of this is buying anything. Interpolating costs the GPU several
+        // milliseconds a frame, and when the game itself draws faster than that, the extra
+        // frames are recorded, paid for, and then dropped because a newer rendered frame is
+        // already waiting - so the player trades a great many real frames for none at all.
+        // A window that shows almost no gain is that state, and the mod stands down until
+        // it is worth trying again.
+        long gainShown = shown - shownAtReport;
+        long gainRendered = rendered - renderedAtReport;
+        if (effectiveMultiplier > 1 && gainRendered > 30 && gainShown * 4L < gainRendered * 5L) {
+            owner.noteGenerationNotWorthIt();
+        } else if (gainRendered > 0) {
+            owner.noteGenerationWorthIt();
+        }
         long dropped = owner.droppedTotal();
         long rebuilds = owner.rebuildTotal();
         double jitterMs = jitterMin == Long.MAX_VALUE ? 0.0d : (jitterMax - jitterMin) / 1_000_000.0d;
