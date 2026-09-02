@@ -279,10 +279,7 @@ final class PresentThread implements AutoCloseable {
                 // Bounded so teardown cannot strand this daemon in a driver wait.
             }
             owner.noteInterpolationOverrun(System.nanoTime() - waitedFrom);
-            // The previous interpolation has finished, so its parameter blocks are nobody's
-            // and this pair's phases can be written into them. Anywhere else would be a
-            // write to a buffer a dispatch is still reading.
-            owner.applyTimesteps(job);
+
             // The wait is bounded so a stop can interrupt it, which means reaching here
             // does not prove the previous submission finished. Recording over a command
             // buffer the GPU is still executing is undefined and loses the device, so

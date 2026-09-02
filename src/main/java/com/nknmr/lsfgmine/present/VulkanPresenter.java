@@ -846,18 +846,6 @@ public final class VulkanPresenter implements AutoCloseable {
     /** Set once the policy has decided against generating, which also stops the capture. */
     private boolean stoodDown;
 
-    /** Moves each generated frame of this pair to where the output clock wants it. */
-    void applyTimesteps(PresentJob job) {
-        if (lsfgGraph == null) {
-            return;
-        }
-        float[] timesteps = job.timesteps();
-        int wanted = Math.min(job.generatedCount(), Math.min(timesteps.length, generatedOutputs.size()));
-        for (int i = 0; i < wanted; i++) {
-            lsfgGraph.setTimestep(i, timesteps[i]);
-        }
-    }
-
     void noteInterpolationOverrun(long nanos) {
         if (nanos < 0L || nanos > 500_000_000L) {
             return;
