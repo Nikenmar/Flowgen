@@ -261,6 +261,16 @@ final class PresentThread implements AutoCloseable {
             while (!stopping && !timeline.await(timelineValue, POLL_NANOS)) {
                 // Bounded so teardown cannot strand this daemon in a driver wait.
             }
+            // The wait is bounded so a stop can interrupt it, which means reaching here
+            // does not prove the previous submission finished. Recording over a command
+            // buffer the GPU is still executing is undefined and loses the device, so
+            // stop instead: the caller has not marked the job submitted, so it drains the
+            // handover semaphore, and teardown waits the device idle before anything is
+            // destroyed. Giving up a frame during shutdown costs nothing.
+            if (!timeline.await(timelineValue, 0L)) {
+                throw new VkUtil.VulkanException(
+                        "Stopped while the previous interpolation was still running");
+            }
         }
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkUtil.check(vkResetCommandBuffer(computeCommandBuffer, 0), "vkResetCommandBuffer");

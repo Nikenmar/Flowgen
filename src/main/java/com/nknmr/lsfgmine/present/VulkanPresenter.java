@@ -278,13 +278,22 @@ public final class VulkanPresenter implements AutoCloseable {
             commitInteropJob(thread, claim, job);
         } catch (Throwable throwable) {
             if (signalled) {
+                // The handover has begun and cannot be taken back, so the job must reach
+                // the worker if it possibly can: only the worker can consume that signal.
+                boolean committed = false;
                 try {
                     commitInteropJob(thread, claim, job);
+                    committed = true;
                 } catch (Throwable commitFailure) {
                     throwable.addSuppressed(commitFailure);
                 }
                 publishFailure(throwable);
-                return true;
+                // If it could not, nothing will ever present this frame, and claiming
+                // otherwise would suppress the OpenGL swap and leave the window showing
+                // the frame before it. Hand it back instead. The outstanding signal dies
+                // with the semaphore when the failure the render thread has just been
+                // told about tears the takeover down.
+                return committed;
             }
             thread.cancel(claim);
             throw throwable;
