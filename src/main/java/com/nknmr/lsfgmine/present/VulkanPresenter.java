@@ -79,7 +79,9 @@ import static org.lwjgl.vulkan.VK10.vkQueueSubmit;
  */
 public final class VulkanPresenter implements AutoCloseable {
     private static final long SUBMISSION_WAIT_TIMEOUT_NANOS = 4_000_000L;
-    private static final long SUBMISSION_WAIT_PARK_NANOS = 100_000L;
+    private static final long SUBMISSION_WAIT_PARK_NANOS = 1_000_000L;
+    /** Below this much of the budget left, spin rather than pay a timer tick to sleep. */
+    private static final long SPIN_BEFORE_PARK_NANOS = 2_000_000L;
 
     private final VkContext context;
     private final long surface;
@@ -379,7 +381,18 @@ public final class VulkanPresenter implements AutoCloseable {
             if (remaining <= 0L) {
                 return false;
             }
-            LockSupport.parkNanos(Math.min(remaining, SUBMISSION_WAIT_PARK_NANOS));
+            // Spin first. What is being waited for is a vkQueueSubmit call on another
+            // thread, which is microseconds away, and a park on Windows cannot be shorter
+            // than a tick of the system timer - a hundred microseconds asked for costs
+            // 1.24 ms in practice. At a thousand frames a second the game draws a frame in
+            // 0.95 ms, so parking here cost more than the entire frame it was waiting for,
+            // every time the worker was a hair behind. Only a wait long enough to be worth
+            // a context switch gets one.
+            if (deadline - System.nanoTime() > SPIN_BEFORE_PARK_NANOS) {
+                LockSupport.parkNanos(Math.min(remaining, SUBMISSION_WAIT_PARK_NANOS));
+            } else {
+                Thread.onSpinWait();
+            }
         }
     }
 
