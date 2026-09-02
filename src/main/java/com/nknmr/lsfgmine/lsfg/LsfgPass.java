@@ -128,6 +128,8 @@ public final class LsfgPass {
     public static final class Builder {
         private final List<VkImage2D> sampled = new ArrayList<>();
         private final List<VkImage2D> storage = new ArrayList<>();
+        /** Storage-bound images this pass only reads; see {@link #storageRead}. */
+        private final List<VkImage2D> storageReadOnly = new ArrayList<>();
         private final List<VkSampler> samplers = new ArrayList<>();
         private final List<VkUniformBuffer> buffers = new ArrayList<>();
 
@@ -148,6 +150,22 @@ public final class LsfgPass {
 
         public Builder storage(VkImage2D image) {
             storage.add(image);
+            return this;
+        }
+
+        /**
+         * A storage image this pass reads rather than writes.
+         * <p>
+         * The distinction is not cosmetic. {@link #dispatch} barriers a written image for
+         * being written to, which does nothing to make an earlier pass's writes visible to
+         * a read - and because visibility in Vulkan does not accumulate, that barrier also
+         * cancels any correct one placed before it. A pass that declared an input as
+         * storage would therefore read whatever had landed so far, a workgroup at a time,
+         * with no error anywhere.
+         */
+        public Builder storageRead(VkImage2D image) {
+            storage.add(image);
+            storageReadOnly.add(image);
             return this;
         }
 
@@ -234,7 +252,11 @@ public final class LsfgPass {
                 vkUpdateDescriptorSets(context.device(), writes, null);
             }
 
-            return new LsfgPass(pipeline, descriptorSet, handles(sampled), handles(storage));
+            List<VkImage2D> read = new ArrayList<>(sampled);
+            read.addAll(storageReadOnly);
+            List<VkImage2D> written = new ArrayList<>(storage);
+            written.removeAll(storageReadOnly);
+            return new LsfgPass(pipeline, descriptorSet, handles(read), handles(written));
         }
 
         private static void expect(int actual, int expected, String what) {
