@@ -339,7 +339,13 @@ public final class VulkanPresenter implements AutoCloseable {
         FramePacer.Plan plan = pacer.plan(outputStep, Math.max(1, multiplier - 1));
         PresentJob job = new PresentJob(
                 epoch, capturedAt, sequence % 2, sequence, worldCaptured,
-                interpolate && plan.generated() > 0,
+                // Eligible, not "has something to generate". A fractional rate leaves some
+                // pairs with nothing to generate, and skipping the graph on those breaks
+                // the temporal history the pyramid and the alpha chains carry: the next
+                // generated frame is then computed between two frames that are no longer
+                // adjacent, which is seen as a trail. The shared part runs on every pair
+                // that could interpolate; only the per-frame part follows the count.
+                interpolate,
                 multiplier, outputStep, pacer.periodNanos(),
                 plan.timesteps(), plan.offsets(), plan.generated(), plan.realOffset(),
                 generatedDiagnostic, probeDiagnostic, rawDiagnostic,
