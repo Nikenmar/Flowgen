@@ -115,6 +115,12 @@ public final class Presentation {
             return original;
         }
         int presented = active.getAndResetShownFrames();
+        if (presented == 0) {
+            // Nothing of ours reached the screen this second - the mod is stood down, or
+            // between engagements - so the counter is the game's own and is left alone.
+            // Rewriting it to read zero says the opposite of what is happening.
+            return original;
+        }
         int space = original.indexOf(' ');
         if (space <= 0) {
             return original;
