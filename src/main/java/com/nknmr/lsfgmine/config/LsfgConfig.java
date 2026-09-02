@@ -51,7 +51,7 @@ public final class LsfgConfig {
 
     private static boolean enabled;
     private static int multiplier = 2;
-    private static boolean adaptive = true;
+    private static boolean adaptive;
     private static int desiredFps;
     private static double flowScale = 1.0D;
     private static boolean performance;
@@ -80,7 +80,10 @@ public final class LsfgConfig {
         }
         enabled = readBoolean(properties, KEY_ENABLED, false);
         multiplier = clamp(readInt(properties, KEY_MULTIPLIER, 2), MIN_MULTIPLIER, MAX_MULTIPLIER);
-        adaptive = readBoolean(properties, KEY_ADAPTIVE, true);
+        // Off until the cadence arithmetic has been proven on numbers rather than by
+        // looking at the game. The whole-multiple path is the one that has been confirmed
+        // working, and it stays the default while the other is still being settled.
+        adaptive = readBoolean(properties, KEY_ADAPTIVE, false);
         // Zero means "as many as the display can show". A rate below thirty is not a rate
         // anyone wants filled toward, and above the ceiling nothing could show it anyway.
         int wanted = readInt(properties, KEY_DESIRED_FPS, 0);
