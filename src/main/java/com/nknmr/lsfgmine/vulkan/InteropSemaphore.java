@@ -118,31 +118,41 @@ public final class InteropSemaphore implements AutoCloseable {
 
     /**
      * Signals from the OpenGL queue once everything already submitted that writes
-     * {@code buffer} has finished.
+     * {@code buffers} has finished.
+     * <p>
+     * Every buffer the frame was read into belongs in one call. This is a binary semaphore:
+     * calling it twice leaves a signal outstanding that no wait ever consumes, and from then
+     * on every wait is satisfied by the previous frame's signal instead of this one - which
+     * is not an error anywhere, and is exactly the kind of fault that shows up as a picture
+     * one frame stale rather than as a message.
      * <p>
      * No layouts accompany a buffer - they exist only for images, and avoiding them is part
      * of why the frame crosses as a buffer at all.
      */
-    public void signalFromGl(int buffer) {
+    public void signalFromGl(int... buffers) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             // Empty buffers rather than null: LWJGL reads the count off each array before
             // the call reaches the driver, so null is a NullPointerException here rather
             // than "none of these".
             EXTSemaphore.glSignalSemaphoreEXT(
                     glSemaphore,
-                    stack.ints(buffer),
+                    stack.ints(buffers),
                     stack.mallocInt(0),
                     stack.mallocInt(0)
             );
         }
     }
 
-    /** Blocks the OpenGL queue until Vulkan has finished reading {@code buffer}. */
-    public void waitOnGl(int buffer) {
+    /**
+     * Blocks the OpenGL queue until Vulkan has finished reading {@code buffers}.
+     * <p>
+     * One call per signal, for the reason given above.
+     */
+    public void waitOnGl(int... buffers) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             EXTSemaphore.glWaitSemaphoreEXT(
                     glSemaphore,
-                    stack.ints(buffer),
+                    stack.ints(buffers),
                     stack.mallocInt(0),
                     stack.mallocInt(0)
             );
