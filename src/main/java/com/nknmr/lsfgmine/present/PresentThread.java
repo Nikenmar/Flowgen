@@ -541,6 +541,11 @@ final class PresentThread implements AutoCloseable {
             accepting = false;
             return false;
         }
+        if (swapchain.suboptimal()) {
+            // Shown, but the chain no longer fits the surface. Rebuild after this batch
+            // rather than abandoning it: the frames of this pair are already correct.
+            outOfDate = true;
+        }
         long now = System.nanoTime();
         if (lastPresentNanos != 0L) {
             long interval = now - lastPresentNanos;

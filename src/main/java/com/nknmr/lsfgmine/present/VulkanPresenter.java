@@ -649,7 +649,10 @@ public final class VulkanPresenter implements AutoCloseable {
         transition(
                 stack, commandBuffer, swapchainImage,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
+                // Nothing is made available to the bottom of the pipe, because nothing
+                // reads memory there. Naming an access mask against it is not a stricter
+                // barrier, it is a malformed one.
+                VK_ACCESS_TRANSFER_WRITE_BIT, 0,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     }
 
@@ -730,7 +733,10 @@ public final class VulkanPresenter implements AutoCloseable {
         transition(
                 stack, commandBuffer, image,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
+                // Nothing is made available to the bottom of the pipe, because nothing
+                // reads memory there. Naming an access mask against it is not a stricter
+                // barrier, it is a malformed one.
+                VK_ACCESS_TRANSFER_WRITE_BIT, 0,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     }
 
