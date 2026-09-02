@@ -89,7 +89,7 @@ final class FramePacer {
      * generated frame two thirds of the way along and the next puts it one third, and every
      * interval in the output - and every step of motion in it - is the same 5.56 ms.
      */
-    record Plan(int generated, float[] timesteps, long[] offsets) {
+    record Plan(int generated, float[] timesteps, long[] offsets, long realOffset) {
     }
 
     private long phaseNanos;
@@ -97,36 +97,47 @@ final class FramePacer {
     /**
      * Plans one pair. {@code outputStep} is the interval the output should run at, and
      * {@code maxGenerated} the most the graph was built to hold.
+     * <p>
+     * The last tick inside the pair is the real frame; the ones before it are generated.
+     * The real frame has to occupy a tick rather than be added to them, or the output runs
+     * at one more frame per pair than was asked for - which is how a hundred and eighteen
+     * rendered frames filled toward a hundred and eighty came out at 1.2 times rather than
+     * 1.5. Taking the last tick also puts the real frame short of the pair's end, which is
+     * where the next rendered frame arrives, so nothing has to be cancelled to make room.
      */
     Plan plan(long outputStep, int maxGenerated) {
         long period = periodNanos;
-        if (outputStep <= 0L || outputStep >= period || maxGenerated < 1) {
-            phaseNanos = 0L;
-            return new Plan(0, new float[0], new long[0]);
+        if (outputStep <= 0L || period <= 0L || maxGenerated < 1) {
+            return new Plan(0, new float[0], new long[0], period);
         }
-        float[] timesteps = new float[maxGenerated];
-        long[] offsets = new long[maxGenerated];
-        int count = 0;
-        // Ticks fall at phase, phase + step, phase + 2*step ... within this pair. One that
-        // lands on or past the end of the pair is the next real frame, not a generated one.
-        for (long at = phaseNanos; at < period && count < maxGenerated; at += outputStep) {
-            if (at <= 0L) {
-                continue;
+        long[] ticks = new long[maxGenerated + 2];
+        int found = 0;
+        for (long at = phaseNanos; at < period && found < ticks.length; at += outputStep) {
+            if (at > 0L) {
+                ticks[found++] = at;
             }
-            timesteps[count] = (float) at / (float) period;
-            offsets[count] = at;
-            count++;
         }
-        // Carry what is left into the next pair from where the ticks actually are, not
-        // from how many were emitted. The two differ whenever the ceiling clamped the
-        // count, and taking the emitted number then walks the clock out of step with the
-        // game by a little on every pair.
+        // Advance the clock past this pair from where the ticks are, not from how many were
+        // used: the two differ whenever the ceiling clamped the count.
         long next = phaseNanos;
         while (next < period) {
             next += outputStep;
         }
         phaseNanos = next - period;
-        return new Plan(count, timesteps, offsets);
+
+        if (found == 0) {
+            // No tick landed inside; the pair carries only its own frame.
+            return new Plan(0, new float[0], new long[0], period);
+        }
+        long realOffset = ticks[found - 1];
+        int generated = Math.min(found - 1, maxGenerated);
+        float[] timesteps = new float[generated];
+        long[] offsets = new long[generated];
+        for (int i = 0; i < generated; i++) {
+            offsets[i] = ticks[i];
+            timesteps[i] = (float) ticks[i] / (float) period;
+        }
+        return new Plan(generated, timesteps, offsets, realOffset);
     }
 
     /** Nudges the clock toward where the game actually is, a tenth of the error at a time. */

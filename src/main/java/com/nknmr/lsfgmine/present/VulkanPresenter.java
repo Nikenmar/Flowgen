@@ -327,12 +327,12 @@ public final class VulkanPresenter implements AutoCloseable {
         }
         FramePacer.Plan plan = interpolate
                 ? pacer.plan(outputStep, Math.max(1, multiplier - 1))
-                : new FramePacer.Plan(0, new float[0], new long[0]);
+                : new FramePacer.Plan(0, new float[0], new long[0], pacer.periodNanos());
         PresentJob job = new PresentJob(
                 epoch, capturedAt, sequence % 2, sequence, worldCaptured,
                 interpolate && plan.generated() > 0,
                 multiplier, outputStep, pacer.periodNanos(),
-                plan.timesteps(), plan.offsets(), plan.generated(),
+                plan.timesteps(), plan.offsets(), plan.generated(), plan.realOffset(),
                 generatedDiagnostic, probeDiagnostic, rawDiagnostic,
                 "real".equals(diagnostic), "mask".equals(diagnostic), screenOpen, reportProbe, false);
 

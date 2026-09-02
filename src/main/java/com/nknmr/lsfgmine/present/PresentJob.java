@@ -25,6 +25,8 @@ record PresentJob(
         float[] timesteps,
         long[] offsets,
         int generatedCount,
+        /** Where in the pair the real frame is due, which is the last tick inside it. */
+        long realOffset,
         int generatedDiagnostic,
         int probeDiagnostic,
         int rawDiagnostic,
@@ -37,7 +39,7 @@ record PresentJob(
     static PresentJob solid(long epoch, long capturedAtNanos) {
         return new PresentJob(
                 epoch, capturedAtNanos, 0, 0, false, false, 1,
-                FramePacer.DEFAULT_PERIOD_NANOS, FramePacer.DEFAULT_PERIOD_NANOS, new float[0], new long[0], 0, -1, -1, -1, false, false, false, false, true
+                FramePacer.DEFAULT_PERIOD_NANOS, FramePacer.DEFAULT_PERIOD_NANOS, new float[0], new long[0], 0, FramePacer.DEFAULT_PERIOD_NANOS, -1, -1, -1, false, false, false, false, true
         );
     }
 }
