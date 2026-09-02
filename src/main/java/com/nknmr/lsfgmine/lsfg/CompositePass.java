@@ -59,6 +59,26 @@ public final class CompositePass implements AutoCloseable {
             layout(binding = 50, rgba8) uniform readonly image2D realWorld;
             layout(binding = 51, rgba8) uniform writeonly image2D result;
 
+            // Above every full-screen tint measured in game and below the faintest thing
+            // the interface actually draws. Chosen from the classifier itself: Minecraft's
+            // vignette reaches roughly a sixteenth at the corners of a bright scene.
+            // Departures of the interface's gain from one. A vignette reaches roughly a
+            // third at the corners; anything drawn departs by far more than a whole.
+            // How far the interface's gain may tilt between channels, or brighten, before
+            // it stops being a tint. A vignette scores zero on both however dark it makes
+            // the corner, which is the entire point of measuring it this way.
+            // How far the finished frame may sit from a pure tint of the same strength
+            // before it counts as something drawn. Below the first it is a tint whatever
+            // its strength; above the second it owes nothing to the world beneath it.
+            const float TINT_RESIDUAL = 32.0 / 255.0;
+            const float DRAWN_RESIDUAL = 96.0 / 255.0;
+            // Only enough to keep the division defined. A larger floor pulls the estimated
+            // gain towards one on dark pixels, and the prediction then misses the finished
+            // frame by more the stronger the tint is - which fired the drawn branch on
+            // ordinary blocks at the edge of the screen, where the vignette is deepest.
+            const float FLOOR = 2.0 / 255.0;
+            const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
             void main() {
                 ivec2 at = ivec2(gl_GlobalInvocationID.xy);
                 if (any(greaterThanEqual(at, imageSize(result)))) {
@@ -68,12 +88,76 @@ public final class CompositePass implements AutoCloseable {
                 vec3 real = imageLoad(realFrame, at).rgb;
                 vec3 world = imageLoad(realWorld, at).rgb;
 
-                // A pixel the finished frame and the world disagree on is one the interface
-                // touched. The threshold is above eight-bit rounding and below anything an
-                // interface actually draws.
-                float drawn = max(max(abs(real.r - world.r), abs(real.g - world.g)),
-                                  abs(real.b - world.b));
-                vec3 composed = drawn > (2.0 / 255.0) ? real : generated;
+                // The interface does two different things to a frame and they need
+                // different answers. Most of it is drawn: a hotbar, text, an inventory,
+                // pixels that owe nothing to the world underneath and must be taken from
+                // the finished frame exactly as they are. But Minecraft also tints the
+                // whole picture from the same layer - the vignette darkens every frame,
+                // more towards the edges, and overlays and fades work the same way.
+                //
+                // A tint multiplies. Measured as a difference it is proportional to how
+                // bright the pixel was, so a lit cave wall and the shadow beside it
+                // disagree by wildly different amounts under one and the same vignette,
+                // and no threshold on that difference can tell a bright tinted pixel from
+                // something drawn. Measured as a ratio it is the same number everywhere,
+                // which is what makes it separable at all.
+                //
+                // So both the test and the reconstruction are multiplicative: the gain the
+                // interface applied is carried onto the generated world, and only a gain
+                // too large to be a tint counts as drawn. A pixel nothing touched has a
+                // gain of one and comes through untouched by the same arithmetic.
+                // Offset before dividing. A ratio carries no information when the pixel
+                // it is measured against is black: one step of eight-bit rounding on a
+                // channel that reads zero turns its gain into zero or into anything at
+                // all, and multiplying the generated world by a gain like that paints a
+                // saturated primary. The dark seams between blocks and the shade under a
+                // trunk are exactly where that happens, which is why it is seen as
+                // coloured fringing along edges rather than as a wrong tint. Adding a few
+                // levels to both sides costs nothing where the picture is bright and
+                // leaves the gain at one where it is black.
+                // One factor, not three. A tint scales the whole pixel by the same
+                // number, so ask what that number is, then ask how much of the change it
+                // fails to explain. Anything left over is something drawn.
+                //
+                // Judging it per channel cannot work on a saturated colour. A leaf is
+                // (0, 200, 0); darken it neutrally and the two channels sitting at zero do
+                // not move while the green one does, so the three gains come out far apart
+                // and the pixel is taken for interface - on the most saturated and most
+                // detailed thing in the scene, which is foliage. That is why the trees went
+                // dark: the finished frame at one instant was punched through an
+                // interpolated world half a step behind it.
+                //
+                // A scalar gain also removes colour fringing by construction: the generated
+                // pixel keeps its own hue and only changes brightness.
+                float worldLuma = dot(world, LUMA) + FLOOR;
+                float realLuma = dot(real, LUMA) + FLOOR;
+                // The measured factor, then two reasons to disbelieve it.
+                float measured = realLuma / worldLuma;
+                // A ratio taken against a dark pixel is mostly noise: the divisor is small,
+                // so a single level of rounding moves it a long way. Foliage is dark and
+                // finely detailed, and multiplying an interpolated leaf by a gain estimated
+                // from almost nothing is what turned the trees black.
+                float trust = smoothstep(0.0, 24.0 / 255.0, worldLuma);
+                // And a factor within rounding of one means the interface did nothing here.
+                // Without this, eight-bit rounding alone makes every generated frame a
+                // shade darker than every real one, which alternates at the presented rate
+                // and is seen as a flat surface breathing while you walk over it.
+                float believable = smoothstep(1.0 / 255.0, 6.0 / 255.0, abs(measured - 1.0));
+                // An overlay drawn over the world can only take light away, never add it,
+                // so the tint branch is physically unable to brighten a pixel and no noise
+                // in the estimate can produce a white flash. Anything that genuinely
+                // brightens has a large residual and is taken from the finished frame.
+                float gain = clamp(mix(1.0, measured, trust * believable), 0.0, 1.0);
+                // What a pure tint of that strength would have produced, and how far the
+                // finished frame actually is from it.
+                vec3 predicted = world * gain;
+                float residual = max(max(abs(real.r - predicted.r), abs(real.g - predicted.g)),
+                                     abs(real.b - predicted.b));
+                // Blended, not switched: a hard decision per pixel puts neighbouring pixels
+                // at different instants, and the mosaic reshuffles every frame.
+                float drawnWeight = smoothstep(TINT_RESIDUAL, DRAWN_RESIDUAL, residual);
+                vec3 tinted = clamp(generated * gain, 0.0, 1.0);
+                vec3 composed = mix(tinted, real, drawnWeight);
                 imageStore(result, at, vec4(composed, 1.0));
             }
             """;
@@ -96,6 +180,49 @@ public final class CompositePass implements AutoCloseable {
      * @param realWorld      that same frame's world, captured before the interface
      * @param result         where the composed frame is written
      */
+    /**
+     * The classifier on its own: white where the composite believes the interface is.
+     * <p>
+     * Diagnostic. The finished frame and the world under it are two reads of one
+     * framebuffer, so outside the interface they should agree exactly and this should show
+     * nothing but the interface. Anything white out in the scene is the composite taking
+     * moving world for interface, which is a fault that looks like doubling rather than
+     * like a wrong colour, and is otherwise almost impossible to see.
+     */
+    private static final String MASK_SOURCE = """
+            #version 450
+            layout(local_size_x = 8, local_size_y = 8) in;
+            layout(binding = 48, rgba8) uniform readonly image2D generatedWorld;
+            layout(binding = 49, rgba8) uniform readonly image2D realFrame;
+            layout(binding = 50, rgba8) uniform readonly image2D realWorld;
+            layout(binding = 51, rgba8) uniform writeonly image2D result;
+
+            void main() {
+                ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+                if (any(greaterThanEqual(at, imageSize(result)))) {
+                    return;
+                }
+                vec3 real = imageLoad(realFrame, at).rgb;
+                vec3 world = imageLoad(realWorld, at).rgb;
+                const vec3 L = vec3(0.2126, 0.7152, 0.0722);
+                float gain = clamp((dot(real, L) + 2.0 / 255.0)
+                        / (dot(world, L) + 2.0 / 255.0), 0.0, 1.0);
+                vec3 predicted = world * gain;
+                float residual = max(max(abs(real.r - predicted.r), abs(real.g - predicted.g)),
+                                     abs(real.b - predicted.b));
+                // White is taken from the finished frame, green is a tint carried onto the
+                // generated world, black is untouched. Green over the whole scene is the
+                // vignette and is correct; white anywhere but on the interface is the fault.
+                vec3 shown = vec3(0.0);
+                if (residual > 96.0 / 255.0) {
+                    shown = vec3(1.0);
+                } else if (residual > 32.0 / 255.0 || abs(gain - 1.0) > 0.02) {
+                    shown = vec3(0.0, 1.0, 0.0);
+                }
+                imageStore(result, at, vec4(shown, 1.0));
+            }
+            """;
+
     public static CompositePass create(
             VkContext context,
             LsfgDescriptorPool pool,
@@ -104,13 +231,41 @@ public final class CompositePass implements AutoCloseable {
             VkImage2D realWorld,
             VkImage2D result
     ) {
+        return build(context, pool, generatedWorld, realFrame, realWorld, result, SOURCE);
+    }
+
+    /** As {@link #create}, but writes the classifier itself instead of the picture. */
+    public static CompositePass createMask(
+            VkContext context,
+            LsfgDescriptorPool pool,
+            VkImage2D generatedWorld,
+            VkImage2D realFrame,
+            VkImage2D realWorld,
+            VkImage2D result
+    ) {
+        return build(context, pool, generatedWorld, realFrame, realWorld, result, MASK_SOURCE);
+    }
+
+    private static CompositePass build(
+            VkContext context,
+            LsfgDescriptorPool pool,
+            VkImage2D generatedWorld,
+            VkImage2D realFrame,
+            VkImage2D realWorld,
+            VkImage2D result,
+            String source
+    ) {
         LsfgPipeline pipeline = LsfgPipeline.create(
-                context, compile(), new LsfgPipeline.Layout(0, 4, 0, 0));
+                context, compile(source), new LsfgPipeline.Layout(0, 4, 0, 0));
         try {
             LsfgPass pass = new LsfgPass.Builder()
-                    .storage(generatedWorld)
-                    .storage(realFrame)
-                    .storage(realWorld)
+                    // The first three are inputs. Declaring them as plain storage images
+                    // made this pass barrier them for writing, which is the wrong direction
+                    // for the generated world it has just been handed and cancels a correct
+                    // barrier placed before it.
+                    .storageRead(generatedWorld)
+                    .storageRead(realFrame)
+                    .storageRead(realWorld)
                     .storage(result)
                     .build(context, pool, pipeline);
             return new CompositePass(
@@ -125,7 +280,7 @@ public final class CompositePass implements AutoCloseable {
         }
     }
 
-    private static byte[] compile() {
+    private static byte[] compile(String source) {
         long compiler = Shaderc.shaderc_compiler_initialize();
         if (compiler == 0L) {
             throw new VkUtil.VulkanException("Could not start the shader compiler");
@@ -137,7 +292,7 @@ public final class CompositePass implements AutoCloseable {
             Shaderc.shaderc_compile_options_set_optimization_level(
                     options, Shaderc.shaderc_optimization_level_performance);
             result = Shaderc.shaderc_compile_into_spv(
-                    compiler, SOURCE, Shaderc.shaderc_compute_shader, "composite.comp", "main", options);
+                    compiler, source, Shaderc.shaderc_compute_shader, "composite.comp", "main", options);
 
             if (Shaderc.shaderc_result_get_compilation_status(result)
                     != Shaderc.shaderc_compilation_status_success) {
