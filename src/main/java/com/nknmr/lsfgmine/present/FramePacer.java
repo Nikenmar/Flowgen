@@ -75,12 +75,70 @@ final class FramePacer {
         return periodNanos;
     }
 
+    /**
+     * What to show between this pair of rendered frames, and when.
+     * <p>
+     * The output runs at its own even rate rather than at a whole multiple of the game's.
+     * A fraction cannot be had by generating on some pairs and not others - that gives
+     * intervals of half a step, half a step, then a whole one, and an uneven cadence is
+     * more visible than a lower rate. It has to live in where the generated frame sits
+     * between the pair, which can be anywhere at all, so the ticks stay evenly spaced and
+     * the phase moves instead.
+     * <p>
+     * At a hundred and twenty rendered and a hundred and eighty wanted, one pair puts its
+     * generated frame two thirds of the way along and the next puts it one third, and every
+     * interval in the output - and every step of motion in it - is the same 5.56 ms.
+     */
+    record Plan(int generated, float[] timesteps, long[] offsets) {
+    }
+
+    private long phaseNanos;
+
+    /**
+     * Plans one pair. {@code outputStep} is the interval the output should run at, and
+     * {@code maxGenerated} the most the graph was built to hold.
+     */
+    Plan plan(long outputStep, int maxGenerated) {
+        long period = periodNanos;
+        if (outputStep <= 0L || outputStep >= period || maxGenerated < 1) {
+            phaseNanos = 0L;
+            return new Plan(0, new float[0], new long[0]);
+        }
+        float[] timesteps = new float[maxGenerated];
+        long[] offsets = new long[maxGenerated];
+        int count = 0;
+        // Ticks fall at phase, phase + step, phase + 2*step ... within this pair. One that
+        // lands on or past the end of the pair is the next real frame, not a generated one.
+        for (long at = phaseNanos; at < period && count < maxGenerated; at += outputStep) {
+            if (at <= 0L) {
+                continue;
+            }
+            timesteps[count] = (float) at / (float) period;
+            offsets[count] = at;
+            count++;
+        }
+        // Carry what is left of the last tick into the next pair, so the output rate is
+        // held over time rather than restarted at every rendered frame.
+        long consumed = phaseNanos + (long) (count + 1) * outputStep;
+        phaseNanos = Math.max(0L, consumed - period);
+        if (phaseNanos >= outputStep) {
+            phaseNanos %= outputStep;
+        }
+        return new Plan(count, timesteps, offsets);
+    }
+
+    /** Nudges the clock toward where the game actually is, a tenth of the error at a time. */
+    void alignPhase(long errorNanos) {
+        phaseNanos = Math.max(0L, phaseNanos + errorNanos / 10L);
+    }
+
     /** Returns the spacing between generated outputs for the requested multiplier. */
     long outputStepNanos(int multiplier) {
         return Math.max(1L, periodNanos / Math.max(1, multiplier));
     }
 
     void reset() {
+        phaseNanos = 0L;
         periodNanos = DEFAULT_PERIOD_NANOS;
         resetSamples(0L);
     }

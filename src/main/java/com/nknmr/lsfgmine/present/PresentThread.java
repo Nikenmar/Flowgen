@@ -269,6 +269,10 @@ final class PresentThread implements AutoCloseable {
                 // Bounded so teardown cannot strand this daemon in a driver wait.
             }
             owner.noteInterpolationOverrun(System.nanoTime() - waitedFrom);
+            // The previous interpolation has finished, so its parameter blocks are nobody's
+            // and this pair's phases can be written into them. Anywhere else would be a
+            // write to a buffer a dispatch is still reading.
+            owner.applyTimesteps(job);
             // The wait is bounded so a stop can interrupt it, which means reaching here
             // does not prove the previous submission finished. Recording over a command
             // buffer the GPU is still executing is undefined and loses the device, so
@@ -317,7 +321,7 @@ final class PresentThread implements AutoCloseable {
 
     private void presentOutputs(PresentJob job, long value) {
         boolean paced = requestPacing && swapchain.paced() && job.interpolate();
-        int outputs = paced ? Math.max(1, effectiveMultiplier) : 1;
+        int outputs = paced ? Math.max(1, Math.min(effectiveMultiplier, job.generatedCount() + 1)) : 1;
         long stepNanos = paced
                 ? Math.max(1L, job.stepNanos() * job.multiplier() / outputs)
                 : job.stepNanos();
@@ -347,11 +351,15 @@ final class PresentThread implements AutoCloseable {
                 owner.noteDroppedFrames(last - step);
                 step = last;
             }
-            long deadline = paced && step < last
-                    ? base + (long) step * stepNanos
-                    : (step == last && cell.get() == null
-                            ? base + (long) step * stepNanos
-                            : System.nanoTime());
+            // Generated frames are due where the output clock put them, which under an
+            // adaptive rate is not a whole multiple of anything. The real frame closes the
+            // pair a period after it began.
+            long offset = step < last && step < job.offsets().length
+                    ? job.offsets()[step]
+                    : (long) step * stepNanos;
+            long deadline = paced && cell.get() == null
+                    ? base + offset
+                    : System.nanoTime();
             waitUntil(deadline, stepNanos);
             long now = System.nanoTime();
             // Lateness may drop a generated frame; it may not drop the real one.

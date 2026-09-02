@@ -29,6 +29,9 @@ public final class LsfgConstants {
     /** Bytes. Fixed by the shaders, padding included. */
     public static final int SIZE = 48;
 
+    /** Where the timestep sits in the block. It is the one field that changes per frame. */
+    public static final int TIMESTEP_OFFSET = 28;
+
     private LsfgConstants() {
     }
 
@@ -45,7 +48,7 @@ public final class LsfgConstants {
         // inputOffset[2], firstIter, firstIterS, advancedColorKind, hdrSupport all stay
         // zero; they belong to paths this mod does not take.
         buffer.putFloat(24, invScale);
-        buffer.putFloat(28, (float) (index + 1) / (total + 1));
+        buffer.putFloat(TIMESTEP_OFFSET, (float) (index + 1) / (total + 1));
         buffer.putFloat(32, 0.5f);
         return buffer;
     }

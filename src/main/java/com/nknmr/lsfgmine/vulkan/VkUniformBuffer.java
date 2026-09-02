@@ -120,6 +120,11 @@ public final class VkUniformBuffer implements AutoCloseable {
         mapped.clear();
     }
 
+    /** Overwrites one float in place, for a parameter that changes every frame. */
+    public void writeFloat(int offset, float value) {
+        mapped.putFloat(offset, value);
+    }
+
     public long handle() {
         return buffer;
     }

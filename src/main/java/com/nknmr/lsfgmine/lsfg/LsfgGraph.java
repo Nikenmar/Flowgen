@@ -60,6 +60,16 @@ public final class LsfgGraph implements AutoCloseable {
     private final GeneratedFrame[] generated;
 
     private final int generatedCount;
+    /**
+     * The parameter block of each generated frame, kept so its timestep can be rewritten.
+     * <p>
+     * Where a generated frame sits between the two real ones is the only thing telling one
+     * apart from another, and under an adaptive rate that place moves from pair to pair
+     * rather than being fixed when the graph is built. The buffers are host mapped, so a
+     * write is a memcpy; it is safe only while nothing is reading them, which is why it
+     * belongs where the worker has just waited for the previous interpolation to finish.
+     */
+    private VkUniformBuffer[] perFrameConstants;
 
     /**
      * Assembles the whole graph.
@@ -109,6 +119,7 @@ public final class LsfgGraph implements AutoCloseable {
                     (int) (sourceA.height() / invScale)
             );
 
+            this.perFrameConstants = perFrame;
             Build build = new Build(pipelines, borderBlack, borderWhite, edge, shared, perFrame,
                     performance, hdr, source, flow, black);
 
@@ -157,6 +168,18 @@ public final class LsfgGraph implements AutoCloseable {
     /** The pool the graph's descriptor sets come from, sized for the composite too. */
     public LsfgDescriptorPool pool() {
         return pool;
+    }
+
+    /**
+     * Moves generated frame {@code index} to {@code timestep} of the way between the pair.
+     * <p>
+     * Must not be called while an interpolation using these buffers is still running.
+     */
+    public void setTimestep(int index, float timestep) {
+        if (perFrameConstants == null || index < 0 || index >= perFrameConstants.length) {
+            return;
+        }
+        perFrameConstants[index].writeFloat(LsfgConstants.TIMESTEP_OFFSET, timestep);
     }
 
     public int generatedCount() {

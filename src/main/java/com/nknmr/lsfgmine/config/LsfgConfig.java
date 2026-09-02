@@ -33,6 +33,8 @@ public final class LsfgConfig {
 
     private static final String KEY_ENABLED = "enabled";
     private static final String KEY_MULTIPLIER = "multiplier";
+    private static final String KEY_ADAPTIVE = "adaptive";
+    private static final String KEY_DESIRED_FPS = "desired_fps";
     private static final String KEY_FLOW_SCALE = "flow_scale";
     private static final String KEY_PERFORMANCE = "performance";
     private static final String KEY_HDR = "hdr";
@@ -49,6 +51,8 @@ public final class LsfgConfig {
 
     private static boolean enabled;
     private static int multiplier = 2;
+    private static boolean adaptive = true;
+    private static int desiredFps;
     private static double flowScale = 1.0D;
     private static boolean performance;
     private static boolean hdr;
@@ -76,6 +80,11 @@ public final class LsfgConfig {
         }
         enabled = readBoolean(properties, KEY_ENABLED, false);
         multiplier = clamp(readInt(properties, KEY_MULTIPLIER, 2), MIN_MULTIPLIER, MAX_MULTIPLIER);
+        adaptive = readBoolean(properties, KEY_ADAPTIVE, true);
+        // Zero means "as many as the display can show". A rate below thirty is not a rate
+        // anyone wants filled toward, and above the ceiling nothing could show it anyway.
+        int wanted = readInt(properties, KEY_DESIRED_FPS, 0);
+        desiredFps = wanted <= 0 ? 0 : clamp(wanted, 30, 480);
         flowScale = clamp(readDouble(properties, KEY_FLOW_SCALE, 1.0D), MIN_FLOW_SCALE, MAX_FLOW_SCALE);
         performance = readBoolean(properties, KEY_PERFORMANCE, false);
         hdr = readBoolean(properties, KEY_HDR, false);
@@ -88,6 +97,8 @@ public final class LsfgConfig {
         Properties properties = new Properties();
         properties.setProperty(KEY_ENABLED, Boolean.toString(enabled));
         properties.setProperty(KEY_MULTIPLIER, Integer.toString(multiplier));
+        properties.setProperty(KEY_ADAPTIVE, Boolean.toString(adaptive));
+        properties.setProperty(KEY_DESIRED_FPS, Integer.toString(desiredFps));
         properties.setProperty(KEY_FLOW_SCALE, Double.toString(flowScale));
         properties.setProperty(KEY_PERFORMANCE, Boolean.toString(performance));
         properties.setProperty(KEY_HDR, Boolean.toString(hdr));
@@ -121,6 +132,41 @@ public final class LsfgConfig {
     public static synchronized int multiplier() {
         load();
         return multiplier;
+    }
+
+    /**
+     * Whether to fill toward a wanted rate rather than at a whole multiple.
+     * <p>
+     * The multiplier then becomes a ceiling on how far it may fill rather than the exact
+     * ratio, because a whole multiple lands on the wanted rate only by luck: a hundred and
+     * twenty rendered frames doubled is two hundred and forty, and a display that shows a
+     * hundred and eighty will never present sixty of them.
+     */
+    public static synchronized boolean adaptive() {
+        load();
+        return adaptive;
+    }
+
+    public static synchronized void setAdaptive(boolean value) {
+        load();
+        adaptive = value;
+    }
+
+    /**
+     * The rate to fill toward, or zero to fill toward whatever the display can show.
+     * <p>
+     * It is a target and not a limit. The game is never held back to reach it, and going
+     * past it is allowed where that lands the cadence more evenly - overshooting a hundred
+     * and eighty to two hundred costs nothing, while stopping short of it is visible.
+     */
+    public static synchronized int desiredFps() {
+        load();
+        return desiredFps;
+    }
+
+    public static synchronized void setDesiredFps(int value) {
+        load();
+        desiredFps = value <= 0 ? 0 : clamp(value, 30, 480);
     }
 
     public static synchronized void setMultiplier(int value) {

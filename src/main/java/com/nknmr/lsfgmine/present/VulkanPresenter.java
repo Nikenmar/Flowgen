@@ -315,9 +315,23 @@ public final class VulkanPresenter implements AutoCloseable {
         } else {
             pacer.reset();
         }
+        // What the output should run at. Adaptive fills toward a wanted rate, which is
+        // rarely a whole multiple of the game's; the multiplier then bounds how far it may
+        // fill rather than dictating the ratio.
+        long outputStep = pacer.outputStepNanos(multiplier);
+        if (interpolate && LsfgConfig.adaptive()) {
+            long wanted = desiredStepNanos();
+            if (wanted > 0L) {
+                outputStep = Math.max(wanted, pacer.periodNanos() / multiplier);
+            }
+        }
+        FramePacer.Plan plan = interpolate
+                ? pacer.plan(outputStep, Math.max(1, multiplier - 1))
+                : new FramePacer.Plan(0, new float[0], new long[0]);
         PresentJob job = new PresentJob(
-                epoch, capturedAt, sequence % 2, sequence, worldCaptured, interpolate,
-                multiplier, pacer.outputStepNanos(multiplier),
+                epoch, capturedAt, sequence % 2, sequence, worldCaptured,
+                interpolate && plan.generated() > 0,
+                multiplier, outputStep, plan.timesteps(), plan.offsets(), plan.generated(),
                 generatedDiagnostic, probeDiagnostic, rawDiagnostic,
                 "real".equals(diagnostic), "mask".equals(diagnostic), screenOpen, reportProbe, false);
 
@@ -550,7 +564,8 @@ public final class VulkanPresenter implements AutoCloseable {
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             return;
         }
-        for (int i = 0; i < generatedOutputs.size(); i++) {
+        int wanted = Math.min(job.generatedCount(), generatedOutputs.size());
+        for (int i = 0; i < wanted; i++) {
             lsfgGraph.recordGenerated(commandBuffer, job.frameSequence(), i);
             // The composite reads what the generate pass has just written and declares it
             // with storageRead, so the pass emits that visibility barrier itself before it
@@ -820,6 +835,18 @@ public final class VulkanPresenter implements AutoCloseable {
     /** Set once the policy has decided against generating, which also stops the capture. */
     private boolean stoodDown;
 
+    /** Moves each generated frame of this pair to where the output clock wants it. */
+    void applyTimesteps(PresentJob job) {
+        if (lsfgGraph == null) {
+            return;
+        }
+        float[] timesteps = job.timesteps();
+        int wanted = Math.min(job.generatedCount(), Math.min(timesteps.length, generatedOutputs.size()));
+        for (int i = 0; i < wanted; i++) {
+            lsfgGraph.setTimestep(i, timesteps[i]);
+        }
+    }
+
     void noteInterpolationOverrun(long nanos) {
         if (nanos < 0L || nanos > 500_000_000L) {
             return;
@@ -847,7 +874,10 @@ public final class VulkanPresenter implements AutoCloseable {
         // is, when the worker did not have to wait for it. A tenth of a period of slack
         // allows for the measurement's own jitter without letting a real overrun pass.
         boolean fits = overrunSamples < 8 || overrun < period / 10L;
-        boolean roomToShow = refresh == 0L || period > refresh * 11L / 10L;
+        // Room to fill is measured against what was asked for, which defaults to what the
+        // display can show. Within a twentieth of it there is nothing worth filling.
+        long target = desiredStepNanos();
+        boolean roomToShow = target == 0L || period > target * 21L / 20L;
         // An unmeasured cost is a reason to try, not a reason to refuse: the only way to
         // learn it is to interpolate once. The refresh test has already excluded the case
         // where trying is pointless, so the trial can only happen where it might pay.
@@ -870,10 +900,10 @@ public final class VulkanPresenter implements AutoCloseable {
         generating = wanted;
         stoodDown = !wanted;
         LSFGMine.LOGGER.info(
-                "Frame generation {}: rendered period {} ms, refresh period {} ms, "
+                "Frame generation {}: rendered period {} ms, wanted period {} ms, "
                         + "interpolation overran by {} ms",
                 wanted ? "engaged" : "stood down",
-                period / 1.0e6, refresh / 1.0e6, overrun / 1.0e6);
+                period / 1.0e6, target / 1.0e6, overrun / 1.0e6);
         return generating;
     }
 
@@ -887,6 +917,18 @@ public final class VulkanPresenter implements AutoCloseable {
      */
     public boolean wantsWorld() {
         return lsfgGraph != null && !stoodDown;
+    }
+
+    /**
+     * The interval the output should run at: the wanted rate, or the display's if none was
+     * asked for. Zero when neither is known, which leaves the whole-multiple behaviour.
+     */
+    private long desiredStepNanos() {
+        int wanted = LsfgConfig.desiredFps();
+        if (wanted > 0) {
+            return 1_000_000_000L / wanted;
+        }
+        return refreshPeriodNanos();
     }
 
     /** The display's refresh period, or zero when it cannot be read. */
