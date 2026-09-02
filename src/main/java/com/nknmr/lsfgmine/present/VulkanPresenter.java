@@ -80,8 +80,8 @@ import static org.lwjgl.vulkan.VK10.vkQueueSubmit;
 public final class VulkanPresenter implements AutoCloseable {
     private static final long SUBMISSION_WAIT_TIMEOUT_NANOS = 4_000_000L;
     private static final long SUBMISSION_WAIT_PARK_NANOS = 1_000_000L;
-    /** Below this much of the budget left, spin rather than pay a timer tick to sleep. */
-    private static final long SPIN_BEFORE_PARK_NANOS = 2_000_000L;
+    /** How long to spin before a wait is long enough to be worth a context switch. */
+    private static final long SPIN_BEFORE_PARK_NANOS = 300_000L;
 
     private final VkContext context;
     private final long surface;
@@ -396,7 +396,8 @@ public final class VulkanPresenter implements AutoCloseable {
      * costs at most four milliseconds here and leaves the frame with ordinary OpenGL.
      */
     private boolean awaitVulkanSubmission(PresentThread thread, long committed) {
-        long deadline = System.nanoTime() + SUBMISSION_WAIT_TIMEOUT_NANOS;
+        long started = System.nanoTime();
+        long deadline = started + SUBMISSION_WAIT_TIMEOUT_NANOS;
         for (;;) {
             if (thread != presentThread || !thread.alive() || thread.failure() != null
                     || presentFailure.get() != null) {
@@ -409,17 +410,20 @@ public final class VulkanPresenter implements AutoCloseable {
             if (remaining <= 0L) {
                 return false;
             }
-            // Spin first. What is being waited for is a vkQueueSubmit call on another
-            // thread, which is microseconds away, and a park on Windows cannot be shorter
-            // than a tick of the system timer - a hundred microseconds asked for costs
-            // 1.24 ms in practice. At a thousand frames a second the game draws a frame in
-            // 0.95 ms, so parking here cost more than the entire frame it was waiting for,
-            // every time the worker was a hair behind. Only a wait long enough to be worth
-            // a context switch gets one.
-            if (deadline - System.nanoTime() > SPIN_BEFORE_PARK_NANOS) {
-                LockSupport.parkNanos(Math.min(remaining, SUBMISSION_WAIT_PARK_NANOS));
-            } else {
+            // Spin first, then park - measured from when the wait began, not from what is
+            // left of its budget. Written the other way round it did the opposite of what
+            // it says: with four milliseconds of budget and a two millisecond threshold the
+            // remainder starts above the threshold, so it parked immediately and only
+            // reached the spin in the last stretch. What is being waited for is a
+            // vkQueueSubmit call on another thread, microseconds away, and a park on
+            // Windows cannot be shorter than a tick of the system timer - a hundred
+            // microseconds asked for costs 1.24 ms in practice. So the render thread slept
+            // for longer than the frame it was waiting on, every time the worker was a hair
+            // behind, which is most frames.
+            if (System.nanoTime() - started < SPIN_BEFORE_PARK_NANOS) {
                 Thread.onSpinWait();
+            } else {
+                LockSupport.parkNanos(Math.min(remaining, SUBMISSION_WAIT_PARK_NANOS));
             }
         }
     }
