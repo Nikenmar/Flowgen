@@ -101,6 +101,7 @@ public final class VkContext implements AutoCloseable {
     private final VkPhysicalDeviceMemoryProperties memoryProperties;
     private final String deviceName;
     private final boolean float16;
+    private final boolean timelineSemaphores;
 
     private VkContext(
             VkInstance instance,
@@ -111,7 +112,8 @@ public final class VkContext implements AutoCloseable {
             long commandPool,
             VkPhysicalDeviceMemoryProperties memoryProperties,
             String deviceName,
-            boolean float16
+            boolean float16,
+            boolean timelineSemaphores
     ) {
         this.instance = instance;
         this.physicalDevice = physicalDevice;
@@ -122,6 +124,7 @@ public final class VkContext implements AutoCloseable {
         this.memoryProperties = memoryProperties;
         this.deviceName = deviceName;
         this.float16 = float16;
+        this.timelineSemaphores = timelineSemaphores;
     }
 
     /**
@@ -422,6 +425,19 @@ public final class VkContext implements AutoCloseable {
             features11.storageBuffer16BitAccess(float16);
             features11.uniformAndStorageBuffer16BitAccess(float16);
 
+            // The query chain is reused as the device-create chain, which accidentally
+            // enables every reported feature today. State this dependency explicitly so
+            // narrowing feature enablement later cannot silently remove frame pacing.
+            boolean timelineSemaphores = features12.timelineSemaphore();
+            features12.timelineSemaphore(timelineSemaphores);
+            if (!timelineSemaphores) {
+                LSFGMine.LOGGER.warn(
+                        "Vulkan device {} does not report timeline semaphore support; "
+                                + "frame pacing will be unavailable",
+                        nameOf(physicalDevice)
+                );
+            }
+
             VkDeviceCreateInfo createInfo = VkDeviceCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO)
                     .pNext(features.address())
@@ -458,7 +474,8 @@ public final class VkContext implements AutoCloseable {
                     pPool.get(0),
                     memoryProperties,
                     nameOf(physicalDevice),
-                    float16
+                    float16,
+                    timelineSemaphores
             );
         }
     }
@@ -506,6 +523,11 @@ public final class VkContext implements AutoCloseable {
     /** Whether half-precision shader arithmetic and 16-bit storage were enabled. */
     public boolean float16() {
         return float16;
+    }
+
+    /** Whether timeline semaphores were reported and enabled for this device. */
+    public boolean timelineSemaphores() {
+        return timelineSemaphores;
     }
 
     /** Destroys the device; the instance belongs to the caller. */

@@ -41,8 +41,10 @@ import static org.lwjgl.vulkan.VK10.VK_FORMAT_B8G8R8A8_UNORM;
 import static org.lwjgl.vulkan.VK10.VK_FORMAT_R8G8B8A8_UNORM;
 import static org.lwjgl.vulkan.VK10.VK_FORMAT_UNDEFINED;
 import static org.lwjgl.vulkan.VK10.VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+import static org.lwjgl.vulkan.VK10.VK_NOT_READY;
 import static org.lwjgl.vulkan.VK10.VK_SHARING_MODE_EXCLUSIVE;
 import static org.lwjgl.vulkan.VK10.VK_SUCCESS;
+import static org.lwjgl.vulkan.VK10.VK_TIMEOUT;
 
 /**
  * The Vulkan swapchain that replaces {@code glfwSwapBuffers} as the way frames reach the
@@ -61,6 +63,9 @@ public final class VkSwapchain implements AutoCloseable {
     /** Returned by {@link #acquire} when the chain no longer matches the surface. */
     public static final int OUT_OF_DATE = -1;
 
+    /** Returned when a bounded acquire found no image in time, which is not a fault. */
+    public static final int TIMEOUT = -2;
+
     /** Whether the details have already reached the log once this session. */
     private static boolean reported;
 
@@ -72,6 +77,8 @@ public final class VkSwapchain implements AutoCloseable {
     private final int width;
     private final int height;
     private final boolean vsync;
+    private final boolean paced;
+    private final int surfaceMinImageCount;
 
     private VkSwapchain(
             VkContext context,
@@ -81,7 +88,9 @@ public final class VkSwapchain implements AutoCloseable {
             int format,
             int width,
             int height,
-            boolean vsync
+            boolean vsync,
+            boolean paced,
+            int surfaceMinImageCount
     ) {
         this.context = context;
         this.surface = surface;
@@ -91,6 +100,8 @@ public final class VkSwapchain implements AutoCloseable {
         this.width = width;
         this.height = height;
         this.vsync = vsync;
+        this.paced = paced;
+        this.surfaceMinImageCount = surfaceMinImageCount;
     }
 
     /**
@@ -107,6 +118,23 @@ public final class VkSwapchain implements AutoCloseable {
             boolean vsync,
             int extraImages
     ) {
+        return create(context, surface, vsync, extraImages, false);
+    }
+
+    /**
+     * As above, but says whether presents are being metered by the mod itself.
+     * <p>
+     * A paced chain requires MAILBOX when vsync is on and IMMEDIATE when it is off. If the
+     * required mode is unavailable, the returned chain remains usable for one-for-one
+     * presentation but {@link #paced()} reports that the pacing request was refused.
+     */
+    public static VkSwapchain create(
+            VkContext context,
+            long surface,
+            boolean vsync,
+            int extraImages,
+            boolean paced
+    ) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkSurfaceCapabilitiesKHR capabilities = VkSurfaceCapabilitiesKHR.malloc(stack);
             VkUtil.check(
@@ -122,11 +150,16 @@ public final class VkSwapchain implements AutoCloseable {
             }
 
             int surfaceFormat = chooseFormat(context, surface, stack);
-            int presentMode = choosePresentMode(context, surface, vsync, stack);
+            int presentMode = choosePresentMode(context, surface, vsync, paced, stack);
+            boolean pacingAvailable = paced && presentMode == pacedPresentMode(vsync);
 
-            int minImages = capabilities.minImageCount() + 1 + Math.max(0, extraImages);
+            int surfaceMinImageCount = capabilities.minImageCount();
+            int requestedImages = surfaceMinImageCount + 1 + Math.max(0, extraImages);
+            int minImages = requestedImages;
+            boolean imageCountClamped = capabilities.maxImageCount() > 0
+                    && requestedImages > capabilities.maxImageCount();
             if (capabilities.maxImageCount() > 0) {
-                minImages = Math.min(minImages, capabilities.maxImageCount());
+                minImages = Math.min(requestedImages, capabilities.maxImageCount());
             }
 
             VkSwapchainCreateInfoKHR createInfo = VkSwapchainCreateInfoKHR.calloc(stack)
@@ -169,17 +202,46 @@ public final class VkSwapchain implements AutoCloseable {
 
             if (reported) {
                 LSFGMine.LOGGER.debug(
-                        "Vulkan swapchain: {}x{}, images={}, presentMode={}, vsync={}",
-                        width, height, images.length, presentModeName(presentMode), vsync
+                        "Vulkan swapchain: {}x{}, images={}, presentMode={}, vsync={}, "
+                                + "pacedRequested={}, paced={}",
+                        width, height, images.length, presentModeName(presentMode), vsync,
+                        paced, pacingAvailable
                 );
             } else {
                 reported = true;
                 LSFGMine.LOGGER.info(
-                        "Vulkan swapchain: {}x{}, images={}, presentMode={}, vsync={}",
-                        width, height, images.length, presentModeName(presentMode), vsync
+                        "Vulkan swapchain: {}x{}, images={}, presentMode={}, vsync={}, "
+                                + "pacedRequested={}, paced={}",
+                        width, height, images.length, presentModeName(presentMode), vsync,
+                        paced, pacingAvailable
                 );
             }
-            return new VkSwapchain(context, surface, swapchain, images, surfaceFormat, width, height, vsync);
+            if (paced && !pacingAvailable) {
+                LSFGMine.LOGGER.warn(
+                        "Vulkan frame pacing was requested but {} is unavailable for vsync={}; "
+                                + "this swapchain is unpaced with {}",
+                        presentModeName(pacedPresentMode(vsync)), vsync, presentModeName(presentMode)
+                );
+            }
+            if (imageCountClamped) {
+                LSFGMine.LOGGER.warn(
+                        "Vulkan swapchain image request was clamped: requested={}, maximum={}, actual={}; "
+                                + "the caller must reduce the effective frame multiplier if needed",
+                        requestedImages, capabilities.maxImageCount(), images.length
+                );
+            }
+            return new VkSwapchain(
+                    context,
+                    surface,
+                    swapchain,
+                    images,
+                    surfaceFormat,
+                    width,
+                    height,
+                    vsync,
+                    pacingAvailable,
+                    surfaceMinImageCount
+            );
         }
     }
 
@@ -217,9 +279,10 @@ public final class VkSwapchain implements AutoCloseable {
             VkContext context,
             long surface,
             boolean vsync,
+            boolean paced,
             MemoryStack stack
     ) {
-        if (vsync) {
+        if (vsync && !paced) {
             // FIFO is the only mode guaranteed to exist, and it is what vsync means.
             return VK_PRESENT_MODE_FIFO_KHR;
         }
@@ -242,6 +305,19 @@ public final class VkSwapchain implements AutoCloseable {
             immediate |= mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
             mailbox |= mode == VK_PRESENT_MODE_MAILBOX_KHR;
         }
+        if (paced) {
+            int required = pacedPresentMode(vsync);
+            if ((required == VK_PRESENT_MODE_MAILBOX_KHR && mailbox)
+                    || (required == VK_PRESENT_MODE_IMMEDIATE_KHR && immediate)) {
+                return required;
+            }
+            // The chain remains usable for one-for-one fallback, but the constructor marks
+            // it unpaced so the caller cannot accidentally schedule extra presents on it.
+            if (vsync) {
+                return VK_PRESENT_MODE_FIFO_KHR;
+            }
+        }
+
         // Immediate is preferred over mailbox with vsync off: mailbox still paces to the
         // refresh rate, which would silently discard the extra frames this mod exists to
         // produce.
@@ -249,6 +325,10 @@ public final class VkSwapchain implements AutoCloseable {
             return VK_PRESENT_MODE_IMMEDIATE_KHR;
         }
         return mailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;
+    }
+
+    private static int pacedPresentMode(boolean vsync) {
+        return vsync ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
     }
 
     private static int chooseCompositeAlpha(VkSurfaceCapabilitiesKHR capabilities) {
@@ -276,16 +356,30 @@ public final class VkSwapchain implements AutoCloseable {
      * @return the image index, or {@link #OUT_OF_DATE} when the chain must be rebuilt
      */
     public int acquire(long imageAvailableSemaphore) {
+        return acquire(imageAvailableSemaphore, Long.MAX_VALUE);
+    }
+
+    /**
+     * As above, but gives up after {@code timeoutNanos} instead of blocking indefinitely.
+     * <p>
+     * A thread that owns the queue cannot afford an unbounded wait here: a minimised window
+     * or a chain being replaced would park it where nothing can reach it, including the
+     * request to shut down.
+     */
+    public int acquire(long imageAvailableSemaphore, long timeoutNanos) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             IntBuffer pIndex = stack.mallocInt(1);
             int result = vkAcquireNextImageKHR(
                     context.device(),
                     swapchain,
-                    Long.MAX_VALUE,
+                    timeoutNanos,
                     imageAvailableSemaphore,
                     0L,
                     pIndex
             );
+            if (result == VK_TIMEOUT || result == VK_NOT_READY) {
+                return TIMEOUT;
+            }
             if (result == VK_ERROR_OUT_OF_DATE_KHR) {
                 return OUT_OF_DATE;
             }
@@ -323,8 +417,20 @@ public final class VkSwapchain implements AutoCloseable {
         return images[index];
     }
 
+    /**
+     * The actual number of images supplied by the implementation.
+     * <p>
+     * A caller requesting multiplier {@code M} passes {@code extraImages = M - 1} and must
+     * compare this value with {@code surfaceMinImageCount() + M}. If it is smaller, the
+     * maximum safe effective multiplier is {@code imageCount() - surfaceMinImageCount()}.
+     */
     public int imageCount() {
         return images.length;
+    }
+
+    /** The surface minimum used to derive the requested and effective multiplier. */
+    public int surfaceMinImageCount() {
+        return surfaceMinImageCount;
     }
 
     public int width() {
@@ -341,6 +447,11 @@ public final class VkSwapchain implements AutoCloseable {
 
     public boolean vsync() {
         return vsync;
+    }
+
+    /** Whether this chain accepted the requested host-paced present mode. */
+    public boolean paced() {
+        return paced;
     }
 
     public long surface() {
