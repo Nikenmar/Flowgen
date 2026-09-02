@@ -269,12 +269,13 @@ public final class VulkanPresenter implements AutoCloseable {
                 && generationWorthwhile(multiplier);
         if (!interpolate) {
             // Every reason looks the same from outside: no interpolation. Naming the one
-            // that actually refused is the difference between a minute and an afternoon,
-            // and this line has already paid for itself twice today.
+            // that refused is the difference between a minute and an afternoon, and this
+            // line has already paid for itself twice. At debug, because standing down is a
+            // normal state now and the engaged and stood-down lines carry that story.
             long now = System.nanoTime();
             if (now >= stateReportAt) {
                 stateReportAt = now + 1_000_000_000L;
-                LSFGMine.LOGGER.info(
+                LSFGMine.LOGGER.debug(
                         "Not interpolating: level={}, paused={}, screen={}, graph={}, "
                                 + "realFrames={}, worldCaptured={}, multiplier={}, "
                                 + "period={} ms, refresh={} ms, overrun={} ms, generating={}",
