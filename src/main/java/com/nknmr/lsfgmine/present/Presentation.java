@@ -285,7 +285,7 @@ public final class Presentation {
 
             // Everything able to decline this frame happens inside beginFrame, before any
             // OpenGL work is committed, so a refusal here costs nothing but a fallback.
-            if (active.beginFrame(width, height) == 0) {
+            if (active.beginFrame(width, height, false) == 0) {
                 return false;
             }
 
@@ -323,7 +323,7 @@ public final class Presentation {
             RenderTarget target = Minecraft.getInstance().getMainRenderTarget();
             int width = target.width;
             int height = target.height;
-            int worldBuffer = active.beginFrame(width, height);
+            int worldBuffer = active.beginFrame(width, height, true);
             if (worldBuffer == 0) {
                 return;
             }

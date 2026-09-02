@@ -175,13 +175,26 @@ public final class VulkanPresenter implements AutoCloseable {
         }
     }
 
-    public int beginFrame(int width, int height) {
+    public int beginFrame(int width, int height, boolean forWorldCapture) {
         if (presentFailure.get() != null) {
             cancelPendingClaim();
             return 0;
         }
         if (pendingClaim != null) {
             return worldGlBuffer();
+        }
+        // A frame is claimed once, where the world is captured. If that did not happen -
+        // the worker was still busy with the last batch when the world was drawn - then
+        // there is nothing to interpolate this frame, and taking the slot now would put an
+        // uninterpolated frame through Vulkan while still holding the game to the worker's
+        // pace. All cost, no feature. The whole frame goes back to OpenGL instead.
+        //
+        // This is what a very high frame rate looked like: at nine hundred rendered frames
+        // a second the slot was almost never free at the capture point and almost always
+        // free a moment later, so the mod presented every frame and generated none of them,
+        // and said 1.0x while doing it.
+        if (!forWorldCapture && Minecraft.getInstance().level != null && !worldCaptured) {
+            return 0;
         }
         if (width <= 0 || height <= 0) {
             return 0;
