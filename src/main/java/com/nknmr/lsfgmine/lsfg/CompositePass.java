@@ -142,7 +142,7 @@ public final class CompositePass implements AutoCloseable {
                 // so a single level of rounding moves it a long way. Foliage is dark and
                 // finely detailed, and multiplying an interpolated leaf by a gain estimated
                 // from almost nothing is what turned the trees black.
-                float trust = smoothstep(0.0, 24.0 / 255.0, worldLuma);
+                float trust = smoothstep(8.0 / 255.0, 32.0 / 255.0, worldLuma);
                 // And a factor within rounding of one means the interface did nothing here.
                 // Without this, eight-bit rounding alone makes every generated frame a
                 // shade darker than every real one, which alternates at the presented rate
@@ -152,7 +152,20 @@ public final class CompositePass implements AutoCloseable {
                 // so the tint branch is physically unable to brighten a pixel and no noise
                 // in the estimate can produce a white flash. Anything that genuinely
                 // brightens has a large residual and is taken from the finished frame.
-                float gain = clamp(mix(1.0, measured, trust * believable), 0.0, 1.0);
+                // And a third reason, which is the one that mattered. The factor is true
+                // for the pixel it was measured on, but it is being applied to a pixel the
+                // interpolation put there, and at a low frame rate those are not the same
+                // surface: a leaf warped across a tenth of a second lands where the sky
+                // used to be, and multiplying it by that pixel's vignette - a real,
+                // well-measured, small factor near the corner of the screen - crushes it to
+                // black. Where the generated pixel and the world it is being tinted by
+                // disagree this much, the factor does not belong to it, and one is the
+                // honest answer: the frame then matches what the interpolation produced,
+                // which is the picture that was proven clean. At a working frame rate the
+                // two are within a few levels of each other and this changes nothing.
+                float match = 1.0 - smoothstep(8.0 / 255.0, 40.0 / 255.0,
+                        abs(dot(generated, LUMA) - dot(world, LUMA)));
+                float gain = clamp(mix(1.0, measured, trust * believable * match), 0.0, 1.0);
                 // What a pure tint of that strength would have produced, and how far the
                 // finished frame actually is from it.
                 vec3 predicted = world * gain;
