@@ -319,6 +319,11 @@ public final class Presentation {
         if (active == null) {
             return;
         }
+        if (!active.wantsWorld()) {
+            // Nothing will interpolate it, so reading it back is a full frame of bandwidth
+            // spent on an image that is thrown away.
+            return;
+        }
         try {
             RenderTarget target = Minecraft.getInstance().getMainRenderTarget();
             int width = target.width;

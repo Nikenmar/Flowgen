@@ -807,6 +807,17 @@ public final class VulkanPresenter implements AutoCloseable {
         uselessWindows = 0;
     }
 
+    /**
+     * Whether the world is worth reading back this frame.
+     * <p>
+     * The world capture exists only to be interpolated. Reading it costs a full frame of
+     * bandwidth across the bus - nineteen megabytes at this resolution - and when nothing
+     * will interpolate it, that is paid for nothing at all.
+     */
+    public boolean wantsWorld() {
+        return lsfgGraph != null && !generationPaused();
+    }
+
     private boolean generationPaused() {
         long until = generationPausedUntil;
         return until != 0L && System.nanoTime() < until;
