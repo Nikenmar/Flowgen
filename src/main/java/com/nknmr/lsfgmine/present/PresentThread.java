@@ -79,7 +79,6 @@ final class PresentThread implements AutoCloseable {
     private VkCommandBuffer computeCommandBuffer;
     private int effectiveMultiplier;
     private long timelineValue;
-    private long computeSubmittedAt;
     private long previousRealTarget;
     private long lastPresentNanos;
     private long reportAtNanos;
@@ -259,16 +258,17 @@ final class PresentThread implements AutoCloseable {
 
     private long submitCompute(PresentJob job) {
         if (timeline != null && timelineValue > 0L) {
+            // How long this blocks is the number the engagement rule needs. Not how long an
+            // interpolation takes - that cannot be had from here, because by the time the
+            // next job arrives the GPU has usually long finished - but whether it finished
+            // before the game had drawn the next frame. If it did, this returns at once and
+            // the graph fits inside a rendered frame. If it did not, the wait is exactly
+            // the amount by which it overran.
+            long waitedFrom = System.nanoTime();
             while (!stopping && !timeline.await(timelineValue, POLL_NANOS)) {
                 // Bounded so teardown cannot strand this daemon in a driver wait.
             }
-            if (computeSubmittedAt != 0L) {
-                // How long the last interpolation actually took, measured from submitting
-                // it to the timeline reaching its value. This is the number the engagement
-                // rule needs: whether one of these fits inside a rendered frame.
-                owner.noteInterpolationCost(System.nanoTime() - computeSubmittedAt);
-                computeSubmittedAt = 0L;
-            }
+            owner.noteInterpolationOverrun(System.nanoTime() - waitedFrom);
             // The wait is bounded so a stop can interrupt it, which means reaching here
             // does not prove the previous submission finished. Recording over a command
             // buffer the GPU is still executing is undefined and loses the device, so
@@ -310,7 +310,6 @@ final class PresentThread implements AutoCloseable {
                 submit.pSignalSemaphores(stack.longs(owner.vulkanFinishedHandle()));
             }
             VkUtil.check(vkQueueSubmit(context.queue(), submit, 0L), "vkQueueSubmit (frame compute)");
-            computeSubmittedAt = System.nanoTime();
             owner.noteVulkanSubmission();
             return value;
         }

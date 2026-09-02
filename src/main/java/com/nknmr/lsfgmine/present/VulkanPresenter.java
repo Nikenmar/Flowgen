@@ -276,10 +276,13 @@ public final class VulkanPresenter implements AutoCloseable {
                 stateReportAt = now + 1_000_000_000L;
                 LSFGMine.LOGGER.info(
                         "Not interpolating: level={}, paused={}, screen={}, graph={}, "
-                                + "realFrames={}, worldCaptured={}",
+                                + "realFrames={}, worldCaptured={}, multiplier={}, "
+                                + "period={} ms, refresh={} ms, overrun={} ms, generating={}",
                         client.level != null, client.isPaused(),
                         client.screen == null ? "none" : client.screen.getClass().getSimpleName(),
-                        lsfgGraph != null, realFrames, worldCaptured);
+                        lsfgGraph != null, realFrames, worldCaptured, multiplier,
+                        pacer.periodNanos() / 1.0e6, refreshPeriodNanos() / 1.0e6,
+                        interpolationOverrunNanos / 1.0e6, generating);
             }
         }
         if (inWorld && !interpolate) {
@@ -809,20 +812,22 @@ public final class VulkanPresenter implements AutoCloseable {
      * the symptom meant reacting two seconds late and reacting to load spikes as well; the
      * cost and the period say the same thing immediately.
      */
-    private long interpolationCostNanos;
+    private long interpolationOverrunNanos;
+    private int overrunSamples;
     private long conditionsHeldSince;
     private boolean generating;
     /** Set once the policy has decided against generating, which also stops the capture. */
     private boolean stoodDown;
 
-    void noteInterpolationCost(long nanos) {
-        if (nanos <= 0L || nanos > 500_000_000L) {
+    void noteInterpolationOverrun(long nanos) {
+        if (nanos < 0L || nanos > 500_000_000L) {
             return;
         }
         // Slow to rise and quick to fall would understate a scene getting heavier, so it
         // moves a fifth of the way each time in both directions.
-        long previous = interpolationCostNanos;
-        interpolationCostNanos = previous == 0L ? nanos : previous + (nanos - previous) / 5L;
+        long previous = interpolationOverrunNanos;
+        interpolationOverrunNanos = previous + (nanos - previous) / 5L;
+        overrunSamples = Math.min(overrunSamples + 1, 16);
     }
 
     /**
@@ -832,12 +837,15 @@ public final class VulkanPresenter implements AutoCloseable {
     private boolean generationWorthwhile(int multiplier) {
         long period = pacer.periodNanos();
         long refresh = refreshPeriodNanos();
-        long cost = interpolationCostNanos;
+        long overrun = interpolationOverrunNanos;
         // Above refresh, nothing generated can be shown. Below it, one interpolation has to
         // leave room for the presents of its own batch. An unmeasured cost fails closed:
         // in an empty world it would be measured against a period too short to fit it
         // anyway, and a loaded world produces a sample within a frame.
-        boolean fits = cost == 0L || cost < period * 7L / 10L;
+        // It fits when the graph had finished before the game drew the next frame - that
+        // is, when the worker did not have to wait for it. A tenth of a period of slack
+        // allows for the measurement's own jitter without letting a real overrun pass.
+        boolean fits = overrunSamples < 8 || overrun < period / 10L;
         boolean roomToShow = refresh == 0L || period > refresh * 11L / 10L;
         // An unmeasured cost is a reason to try, not a reason to refuse: the only way to
         // learn it is to interpolate once. The refresh test has already excluded the case
@@ -862,9 +870,9 @@ public final class VulkanPresenter implements AutoCloseable {
         stoodDown = !wanted;
         LSFGMine.LOGGER.info(
                 "Frame generation {}: rendered period {} ms, refresh period {} ms, "
-                        + "one interpolation {} ms",
+                        + "interpolation overran by {} ms",
                 wanted ? "engaged" : "stood down",
-                period / 1.0e6, refresh / 1.0e6, cost / 1.0e6);
+                period / 1.0e6, refresh / 1.0e6, overrun / 1.0e6);
         return generating;
     }
 
