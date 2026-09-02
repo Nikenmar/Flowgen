@@ -79,6 +79,7 @@ final class PresentThread implements AutoCloseable {
     private VkCommandBuffer computeCommandBuffer;
     private int effectiveMultiplier;
     private long timelineValue;
+    private long computeSubmittedAt;
     private long previousRealTarget;
     private long lastPresentNanos;
     private long reportAtNanos;
@@ -261,6 +262,13 @@ final class PresentThread implements AutoCloseable {
             while (!stopping && !timeline.await(timelineValue, POLL_NANOS)) {
                 // Bounded so teardown cannot strand this daemon in a driver wait.
             }
+            if (computeSubmittedAt != 0L) {
+                // How long the last interpolation actually took, measured from submitting
+                // it to the timeline reaching its value. This is the number the engagement
+                // rule needs: whether one of these fits inside a rendered frame.
+                owner.noteInterpolationCost(System.nanoTime() - computeSubmittedAt);
+                computeSubmittedAt = 0L;
+            }
             // The wait is bounded so a stop can interrupt it, which means reaching here
             // does not prove the previous submission finished. Recording over a command
             // buffer the GPU is still executing is undefined and loses the device, so
@@ -302,6 +310,7 @@ final class PresentThread implements AutoCloseable {
                 submit.pSignalSemaphores(stack.longs(owner.vulkanFinishedHandle()));
             }
             VkUtil.check(vkQueueSubmit(context.queue(), submit, 0L), "vkQueueSubmit (frame compute)");
+            computeSubmittedAt = System.nanoTime();
             owner.noteVulkanSubmission();
             return value;
         }
@@ -580,19 +589,6 @@ final class PresentThread implements AutoCloseable {
         }
         long shown = owner.shownTotal();
         long rendered = owner.renderedTotal();
-        // Whether any of this is buying anything. Interpolating costs the GPU several
-        // milliseconds a frame, and when the game itself draws faster than that, the extra
-        // frames are recorded, paid for, and then dropped because a newer rendered frame is
-        // already waiting - so the player trades a great many real frames for none at all.
-        // A window that shows almost no gain is that state, and the mod stands down until
-        // it is worth trying again.
-        long gainShown = shown - shownAtReport;
-        long gainRendered = rendered - renderedAtReport;
-        if (effectiveMultiplier > 1 && gainRendered > 30 && gainShown * 4L < gainRendered * 5L) {
-            owner.noteGenerationNotWorthIt();
-        } else if (gainRendered > 0) {
-            owner.noteGenerationWorthIt();
-        }
         long dropped = owner.droppedTotal();
         long rebuilds = owner.rebuildTotal();
         double jitterMs = jitterMin == Long.MAX_VALUE ? 0.0d : (jitterMax - jitterMin) / 1_000_000.0d;

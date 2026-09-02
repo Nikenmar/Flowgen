@@ -266,7 +266,7 @@ public final class VulkanPresenter implements AutoCloseable {
         // hardest time telling a panel from a tint. It uses a stricter classifier there.
         boolean screenOpen = client.screen != null;
         boolean interpolate = lsfgGraph != null && realFrames > 0 && inWorld && worldCaptured
-                && !generationPaused();
+                && generationWorthwhile(multiplier);
         if (!interpolate) {
             // Every reason looks the same from outside: no interpolation. Naming the one
             // that actually refused is the difference between a minute and an afternoon,
@@ -795,45 +795,106 @@ public final class VulkanPresenter implements AutoCloseable {
     }
 
     /**
-     * Whether interpolating is currently buying anything, and until when to stop trying.
+     * Whether interpolating is worth doing at the rate the game is currently running.
      * <p>
-     * The graph costs the GPU milliseconds a frame. When the game draws faster than that,
-     * every generated frame is recorded and then dropped because a newer rendered frame is
-     * already waiting, and the only thing the mod achieves is holding the game down to the
-     * rate its own interpolation can sustain. Standing down gives those frames back.
+     * Two things decide it, and neither is a guess. A frame shown above the display's
+     * refresh rate is never scanned out, so when the game already draws faster than the
+     * screen can show, a generated frame cannot reach anyone's eye however well it is
+     * paced. And the graph costs the GPU real time, so if one interpolation does not fit
+     * inside a rendered frame with room for the presents, the extras are recorded and then
+     * dropped - and the only thing achieved is holding the game down to the rate its own
+     * interpolation can sustain.
+     * <p>
+     * Dropped frames are the symptom of the second of those, not the sensor for it. Reading
+     * the symptom meant reacting two seconds late and reacting to load spikes as well; the
+     * cost and the period say the same thing immediately.
      */
-    private volatile long generationPausedUntil;
-    private int uselessWindows;
+    private long interpolationCostNanos;
+    private long conditionsHeldSince;
+    private boolean generating;
+    /** Set once the policy has decided against generating, which also stops the capture. */
+    private boolean stoodDown;
 
-    void noteGenerationNotWorthIt() {
-        if (++uselessWindows < 2) {
+    void noteInterpolationCost(long nanos) {
+        if (nanos <= 0L || nanos > 500_000_000L) {
             return;
         }
-        uselessWindows = 0;
-        generationPausedUntil = System.nanoTime() + 10_000_000_000L;
-        LSFGMine.LOGGER.info(
-                "Frame generation is not gaining anything at this frame rate and costs more "
-                        + "than it returns; standing down for ten seconds");
+        // Slow to rise and quick to fall would understate a scene getting heavier, so it
+        // moves a fifth of the way each time in both directions.
+        long previous = interpolationCostNanos;
+        interpolationCostNanos = previous == 0L ? nanos : previous + (nanos - previous) / 5L;
     }
 
-    void noteGenerationWorthIt() {
-        uselessWindows = 0;
+    /**
+     * Decides whether to interpolate this frame, with the decision held for a moment so a
+     * scene that wanders across the line does not switch back and forth.
+     */
+    private boolean generationWorthwhile(int multiplier) {
+        long period = pacer.periodNanos();
+        long refresh = refreshPeriodNanos();
+        long cost = interpolationCostNanos;
+        // Above refresh, nothing generated can be shown. Below it, one interpolation has to
+        // leave room for the presents of its own batch. An unmeasured cost fails closed:
+        // in an empty world it would be measured against a period too short to fit it
+        // anyway, and a loaded world produces a sample within a frame.
+        boolean fits = cost == 0L || cost < period * 7L / 10L;
+        boolean roomToShow = refresh == 0L || period > refresh * 11L / 10L;
+        // An unmeasured cost is a reason to try, not a reason to refuse: the only way to
+        // learn it is to interpolate once. The refresh test has already excluded the case
+        // where trying is pointless, so the trial can only happen where it might pay.
+        boolean wanted = multiplier > 1 && roomToShow && fits;
+        long now = System.nanoTime();
+        if (wanted == generating) {
+            conditionsHeldSince = 0L;
+            return generating;
+        }
+        if (conditionsHeldSince == 0L) {
+            conditionsHeldSince = now;
+            return generating;
+        }
+        // Half a second to start, a full second to stop: quicker to give up than to commit.
+        long hold = wanted ? 500_000_000L : 1_000_000_000L;
+        if (now - conditionsHeldSince < hold) {
+            return generating;
+        }
+        conditionsHeldSince = 0L;
+        generating = wanted;
+        stoodDown = !wanted;
+        LSFGMine.LOGGER.info(
+                "Frame generation {}: rendered period {} ms, refresh period {} ms, "
+                        + "one interpolation {} ms",
+                wanted ? "engaged" : "stood down",
+                period / 1.0e6, refresh / 1.0e6, cost / 1.0e6);
+        return generating;
     }
 
     /**
      * Whether the world is worth reading back this frame.
      * <p>
-     * The world capture exists only to be interpolated. Reading it costs a full frame of
-     * bandwidth across the bus - nineteen megabytes at this resolution - and when nothing
-     * will interpolate it, that is paid for nothing at all.
+     * The world capture exists only to be interpolated, and reading it costs a full frame
+     * of bandwidth across the bus. While the mod is stood down nothing will interpolate it,
+     * so it is not read - which is what lets standing down give the frames back in full
+     * rather than merely stop generating.
      */
     public boolean wantsWorld() {
-        return lsfgGraph != null && !generationPaused();
+        return lsfgGraph != null && !stoodDown;
     }
 
-    private boolean generationPaused() {
-        long until = generationPausedUntil;
-        return until != 0L && System.nanoTime() < until;
+    /** The display's refresh period, or zero when it cannot be read. */
+    private long refreshPeriodNanos() {
+        try {
+            long monitor = org.lwjgl.glfw.GLFW.glfwGetPrimaryMonitor();
+            if (monitor == 0L) {
+                return 0L;
+            }
+            org.lwjgl.glfw.GLFWVidMode mode = org.lwjgl.glfw.GLFW.glfwGetVideoMode(monitor);
+            if (mode == null || mode.refreshRate() <= 0) {
+                return 0L;
+            }
+            return 1_000_000_000L / mode.refreshRate();
+        } catch (Throwable throwable) {
+            return 0L;
+        }
     }
 
     void noteVulkanSubmission() {

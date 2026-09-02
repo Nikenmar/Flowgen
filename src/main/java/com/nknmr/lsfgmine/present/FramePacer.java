@@ -70,6 +70,11 @@ final class FramePacer {
         return periodNanos;
     }
 
+    /** The current estimate of how long the game takes to draw one frame. */
+    long periodNanos() {
+        return periodNanos;
+    }
+
     /** Returns the spacing between generated outputs for the requested multiplier. */
     long outputStepNanos(int multiplier) {
         return Math.max(1L, periodNanos / Math.max(1, multiplier));
