@@ -78,7 +78,6 @@ public final class VkSwapchain implements AutoCloseable {
     private final int height;
     private final boolean vsync;
     private final boolean paced;
-    private volatile boolean suboptimal;
     private final int surfaceMinImageCount;
 
     private VkSwapchain(
@@ -406,19 +405,8 @@ public final class VkSwapchain implements AutoCloseable {
                     .pImageIndices(stack.ints(imageIndex));
 
             int result = vkQueuePresentKHR(context.queue(), presentInfo);
-            if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+            if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) {
                 return false;
-            }
-            if (result == VK_SUBOPTIMAL_KHR) {
-                // The image was presented. Suboptimal says the chain no longer matches the
-                // surface well - a resize that has not been rebuilt for yet - and the right
-                // answer is to rebuild soon, not to call this present a failure. Treating it
-                // as one abandoned the rest of the batch and left the acquire semaphore of
-                // the frames it dropped signalled with nothing waiting on them, which the
-                // validation layer then reported one frame later as an acquire on a
-                // semaphore that was still signalled.
-                suboptimal = true;
-                return true;
             }
             VkUtil.check(result, "vkQueuePresentKHR");
             return true;
@@ -436,11 +424,6 @@ public final class VkSwapchain implements AutoCloseable {
      * compare this value with {@code surfaceMinImageCount() + M}. If it is smaller, the
      * maximum safe effective multiplier is {@code imageCount() - surfaceMinImageCount()}.
      */
-    /** Whether the surface has outgrown this chain and it should be rebuilt when convenient. */
-    public boolean suboptimal() {
-        return suboptimal;
-    }
-
     public int imageCount() {
         return images.length;
     }

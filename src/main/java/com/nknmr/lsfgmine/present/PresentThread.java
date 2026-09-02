@@ -450,29 +450,23 @@ final class PresentThread implements AutoCloseable {
                     stack, frame.commandBuffer(), swapchain, job, step, totalSteps, imageIndex);
             VkUtil.check(vkEndCommandBuffer(frame.commandBuffer()), "vkEndCommandBuffer");
 
-            // Only the acquire semaphore, and nothing else in the wait list. Mixing a
-            // timeline wait and a binary one in a single submission means passing a value
-            // for the binary too; the specification says that value is ignored, but if
-            // anything treats it as a timeline wait of zero then it is satisfied before it
-            // is made and the binary is never consumed - which is exactly the shape of the
-            // four complaints the layer keeps making, and it would happen on every blit of
-            // every interpolated frame. The solid-colour path, which waits one binary and
-            // nothing else, has never been among them.
-            //
-            // The interpolation is waited for on the host instead. By the time a display
-            // deadline arrives it has almost always finished, so this costs nothing; when
-            // it has not, waiting here is what the blit would have done anyway.
-            if (timeline != null && value > 0L) {
-                while (!stopping && !timeline.await(value, POLL_NANOS)) {
-                    // Bounded so a stop is not slept through.
-                }
-            }
             VkSubmitInfo submit = VkSubmitInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
                     .pCommandBuffers(stack.pointers(frame.commandBuffer()))
-                    .pSignalSemaphores(stack.longs(frame.renderFinished()))
-                    .pWaitSemaphores(stack.longs(frame.imageAvailable()))
-                    .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_TRANSFER_BIT));
+                    .pSignalSemaphores(stack.longs(frame.renderFinished()));
+            if (timeline != null) {
+                VkTimelineSemaphoreSubmitInfo timelineInfo = VkTimelineSemaphoreSubmitInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO)
+                        .pWaitSemaphoreValues(stack.longs(value, 0L))
+                        .pSignalSemaphoreValues(stack.longs(0L));
+                submit.pNext(timelineInfo.address())
+                        .pWaitSemaphores(stack.longs(timeline.handle(), frame.imageAvailable()))
+                        .pWaitDstStageMask(stack.ints(
+                                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT));
+            } else {
+                submit.pWaitSemaphores(stack.longs(frame.imageAvailable()))
+                        .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_TRANSFER_BIT));
+            }
             VkUtil.check(vkResetFences(context.device(), frame.fence()), "vkResetFences");
             VkUtil.check(vkQueueSubmit(context.queue(), submit, frame.fence()), "vkQueueSubmit (present blit)");
         }
@@ -546,11 +540,6 @@ final class PresentThread implements AutoCloseable {
             outOfDate = true;
             accepting = false;
             return false;
-        }
-        if (swapchain.suboptimal()) {
-            // Shown, but the chain no longer fits the surface. Rebuild after this batch
-            // rather than abandoning it: the frames of this pair are already correct.
-            outOfDate = true;
         }
         long now = System.nanoTime();
         if (lastPresentNanos != 0L) {

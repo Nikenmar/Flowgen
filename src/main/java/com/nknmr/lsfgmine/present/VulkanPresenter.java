@@ -80,8 +80,8 @@ import static org.lwjgl.vulkan.VK10.vkQueueSubmit;
 public final class VulkanPresenter implements AutoCloseable {
     private static final long SUBMISSION_WAIT_TIMEOUT_NANOS = 4_000_000L;
     private static final long SUBMISSION_WAIT_PARK_NANOS = 1_000_000L;
-    /** How long to spin before a wait is long enough to be worth a context switch. */
-    private static final long SPIN_BEFORE_PARK_NANOS = 300_000L;
+    /** Below this much of the budget left, spin rather than pay a timer tick to sleep. */
+    private static final long SPIN_BEFORE_PARK_NANOS = 2_000_000L;
 
     private final VkContext context;
     private final long surface;
@@ -396,8 +396,7 @@ public final class VulkanPresenter implements AutoCloseable {
      * costs at most four milliseconds here and leaves the frame with ordinary OpenGL.
      */
     private boolean awaitVulkanSubmission(PresentThread thread, long committed) {
-        long started = System.nanoTime();
-        long deadline = started + SUBMISSION_WAIT_TIMEOUT_NANOS;
+        long deadline = System.nanoTime() + SUBMISSION_WAIT_TIMEOUT_NANOS;
         for (;;) {
             if (thread != presentThread || !thread.alive() || thread.failure() != null
                     || presentFailure.get() != null) {
@@ -410,20 +409,17 @@ public final class VulkanPresenter implements AutoCloseable {
             if (remaining <= 0L) {
                 return false;
             }
-            // Spin first, then park - measured from when the wait began, not from what is
-            // left of its budget. Written the other way round it did the opposite of what
-            // it says: with four milliseconds of budget and a two millisecond threshold the
-            // remainder starts above the threshold, so it parked immediately and only
-            // reached the spin in the last stretch. What is being waited for is a
-            // vkQueueSubmit call on another thread, microseconds away, and a park on
-            // Windows cannot be shorter than a tick of the system timer - a hundred
-            // microseconds asked for costs 1.24 ms in practice. So the render thread slept
-            // for longer than the frame it was waiting on, every time the worker was a hair
-            // behind, which is most frames.
-            if (System.nanoTime() - started < SPIN_BEFORE_PARK_NANOS) {
-                Thread.onSpinWait();
-            } else {
+            // Spin first. What is being waited for is a vkQueueSubmit call on another
+            // thread, which is microseconds away, and a park on Windows cannot be shorter
+            // than a tick of the system timer - a hundred microseconds asked for costs
+            // 1.24 ms in practice. At a thousand frames a second the game draws a frame in
+            // 0.95 ms, so parking here cost more than the entire frame it was waiting for,
+            // every time the worker was a hair behind. Only a wait long enough to be worth
+            // a context switch gets one.
+            if (deadline - System.nanoTime() > SPIN_BEFORE_PARK_NANOS) {
                 LockSupport.parkNanos(Math.min(remaining, SUBMISSION_WAIT_PARK_NANOS));
+            } else {
+                Thread.onSpinWait();
             }
         }
     }
@@ -653,10 +649,7 @@ public final class VulkanPresenter implements AutoCloseable {
         transition(
                 stack, commandBuffer, swapchainImage,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                // Nothing is made available to the bottom of the pipe, because nothing
-                // reads memory there. Naming an access mask against it is not a stricter
-                // barrier, it is a malformed one.
-                VK_ACCESS_TRANSFER_WRITE_BIT, 0,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     }
 
@@ -737,10 +730,7 @@ public final class VulkanPresenter implements AutoCloseable {
         transition(
                 stack, commandBuffer, image,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                // Nothing is made available to the bottom of the pipe, because nothing
-                // reads memory there. Naming an access mask against it is not a stricter
-                // barrier, it is a malformed one.
-                VK_ACCESS_TRANSFER_WRITE_BIT, 0,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     }
 
