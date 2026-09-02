@@ -264,6 +264,21 @@ public final class VulkanPresenter implements AutoCloseable {
         // hardest time telling a panel from a tint. It uses a stricter classifier there.
         boolean screenOpen = client.screen != null;
         boolean interpolate = lsfgGraph != null && realFrames > 0 && inWorld && worldCaptured;
+        if (!interpolate) {
+            // Every reason looks the same from outside: no interpolation. Naming the one
+            // that actually refused is the difference between a minute and an afternoon,
+            // and this line has already paid for itself twice today.
+            long now = System.nanoTime();
+            if (now >= stateReportAt) {
+                stateReportAt = now + 1_000_000_000L;
+                LSFGMine.LOGGER.info(
+                        "Not interpolating: level={}, paused={}, screen={}, graph={}, "
+                                + "realFrames={}, worldCaptured={}",
+                        client.level != null, client.isPaused(),
+                        client.screen == null ? "none" : client.screen.getClass().getSimpleName(),
+                        lsfgGraph != null, realFrames, worldCaptured);
+            }
+        }
         if (inWorld && !interpolate) {
             // Naming which condition refused is the difference between a minute and an
             // afternoon: from the outside every one of them looks like "no interpolation".
@@ -746,6 +761,7 @@ public final class VulkanPresenter implements AutoCloseable {
     }
 
     private boolean refusalReported;
+    private long stateReportAt;
 
     /**
      * Says once why a world frame was not interpolated.

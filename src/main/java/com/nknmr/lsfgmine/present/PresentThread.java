@@ -321,29 +321,33 @@ final class PresentThread implements AutoCloseable {
         // the spacing between the presents and the length of the batch, not an alignment to
         // a moment that has gone. previousRealTarget still stops two batches overlapping.
         long base = Math.max(System.nanoTime(), previousRealTarget);
+        int last = outputs - 1;
         for (int step = 0; step < outputs; step++) {
-            if (cell.get() != null) {
-                owner.noteDroppedFrames(outputs - step);
-                return;
+            // A newer rendered frame cancels the rest of this batch - but never the real
+            // frame. The generated ones are the extra; the real one is the picture the game
+            // drew, and dropping it shows an interpolated frame in its place and nothing
+            // else. That is what was happening: the worker cannot record an interpolation
+            // of a full-screen frame faster than the game can draw the next one, so a new
+            // job was always waiting by the second step, and the real frame was cancelled
+            // on every batch. The counters said as much - one shown and one dropped per
+            // rendered frame - while F3 reported no gain at all.
+            //
+            // So when a newer frame arrives, skip straight to the real one and show it now.
+            // Pacing degrades to one present per rendered frame, which is what the machine
+            // can do; it does not degrade to showing the wrong frame.
+            if (cell.get() != null && step < last) {
+                owner.noteDroppedFrames(last - step);
+                step = last;
             }
-            // The batch spans base .. base + (outputs - 1) * step, not base + outputs * step.
-            // Ending it a whole period after it began puts the last present - the real
-            // frame - at exactly the moment the next rendered frame is handed over, and the
-            // arrival of that job cancels the remainder of this one. The real frame was
-            // therefore dropped on almost every batch, which is why twice as many frames
-            // were counted as reached the screen. A step of headroom removes the collision,
-            // and showing the first generated frame straight away costs nothing: both real
-            // frames it sits between were captured before this batch started.
-            long deadline = paced
+            long deadline = paced && step < last
                     ? base + (long) step * stepNanos
-                    : System.nanoTime();
+                    : (step == last && cell.get() == null
+                            ? base + (long) step * stepNanos
+                            : System.nanoTime());
             waitUntil(deadline, stepNanos);
             long now = System.nanoTime();
-            if (cell.get() != null) {
-                owner.noteDroppedFrames(outputs - step);
-                return;
-            }
-            if (paced && now - deadline > stepNanos / 2L) {
+            // Lateness may drop a generated frame; it may not drop the real one.
+            if (paced && step < last && now - deadline > stepNanos / 2L) {
                 owner.noteDroppedFrames(1);
                 if (now - deadline > stepNanos * 4L) {
                     base = now - (long) (step + 1) * stepNanos;
