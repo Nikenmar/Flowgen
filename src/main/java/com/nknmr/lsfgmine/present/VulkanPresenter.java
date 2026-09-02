@@ -326,15 +326,17 @@ public final class VulkanPresenter implements AutoCloseable {
         // rarely a whole multiple of the game's; the multiplier then bounds how far it may
         // fill rather than dictating the ratio.
         long outputStep = pacer.outputStepNanos(multiplier);
-        if (interpolate && LsfgConfig.adaptive()) {
-            long wanted = desiredStepNanos();
-            if (wanted > 0L) {
-                outputStep = Math.max(wanted, pacer.periodNanos() / multiplier);
-            }
+        long wanted = LsfgConfig.adaptive() ? desiredStepNanos() : 0L;
+        if (wanted > 0L) {
+            // The ceiling is a floor on the interval: filling faster than the multiplier
+            // allows would want more generated frames than the graph was built to hold.
+            outputStep = Math.max(wanted, pacer.periodNanos() / multiplier);
         }
-        FramePacer.Plan plan = interpolate
-                ? pacer.plan(outputStep, Math.max(1, multiplier - 1))
-                : new FramePacer.Plan(0, new float[0], new long[0], pacer.periodNanos());
+        // Planned every frame, whether or not this pair will interpolate. The clock belongs
+        // to time rather than to a pair, and a pair that skips it still consumes its share
+        // of it - stopping the clock on those frames walks the output out of step with the
+        // game, and the phase it carries is the whole mechanism.
+        FramePacer.Plan plan = pacer.plan(outputStep, Math.max(1, multiplier - 1));
         PresentJob job = new PresentJob(
                 epoch, capturedAt, sequence % 2, sequence, worldCaptured,
                 interpolate && plan.generated() > 0,

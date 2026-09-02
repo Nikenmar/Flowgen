@@ -112,7 +112,11 @@ final class FramePacer {
         }
         long[] ticks = new long[maxGenerated + 2];
         int found = 0;
-        for (long at = phaseNanos; at < period && found < ticks.length; at += outputStep) {
+        // Up to and including the end of the pair. A tick landing exactly there is the
+        // real frame of this pair, and dropping it left a whole multiple with no ticks at
+        // all to give: at twice the rate the only tick in the pair is that one, so the pair
+        // showed a single frame and the ratio came out at one.
+        for (long at = phaseNanos; at <= period && found < ticks.length; at += outputStep) {
             if (at > 0L) {
                 ticks[found++] = at;
             }
