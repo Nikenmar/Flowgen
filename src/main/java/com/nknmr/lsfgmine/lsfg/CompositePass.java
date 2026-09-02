@@ -171,11 +171,28 @@ public final class CompositePass implements AutoCloseable {
                 vec3 predicted = world * gain;
                 float residual = max(max(abs(real.r - predicted.r), abs(real.g - predicted.g)),
                                      abs(real.b - predicted.b));
-                // Blended, not switched: a hard decision per pixel puts neighbouring pixels
-                // at different instants, and the mosaic reshuffles every frame.
-                float drawnWeight = smoothstep(TINT_RESIDUAL, DRAWN_RESIDUAL, residual);
-                vec3 tinted = clamp(generated * gain, 0.0, 1.0);
-                vec3 composed = mix(tinted, real, drawnWeight);
+                // How opaque the interface is here, which is the only thing that is not
+                // already known. A pixel the interface covered reads
+                //     real = world * (1 - a) + colour * a
+                // and what is wanted is the same blend over the generated world, so
+                //     out = real + (generated - world) * (1 - a)
+                // and neither the interface's colour nor its alpha is needed on its own.
+                // Both of the earlier forms are this one with a guess in place of a: adding
+                // the difference back assumes a is always zero, and choosing the pixel from
+                // one image or the other assumes it is only ever zero or one. That is where
+                // the fringing under a translucent hotbar came from, and the flicker.
+                //
+                // A neutral darkening tells us a exactly, since colour is black there and
+                // a = 1 - gain. Anything the tint fails to explain has to be at least that
+                // opaque, so the residual sets a floor under it.
+                float alpha = clamp(max(1.0 - gain,
+                        smoothstep(TINT_RESIDUAL, DRAWN_RESIDUAL, residual)), 0.0, 1.0);
+                // The estimate is never exact, and this is the form in which that costs
+                // least: an error in a is multiplied by how far the generated world is from
+                // the real one, which at a working frame rate is almost nothing. Deciding
+                // between two whole pictures instead made every wobble in the estimate a
+                // visible switch between two different moments.
+                vec3 composed = clamp(real + (generated - world) * (1.0 - alpha), 0.0, 1.0);
                 imageStore(result, at, vec4(composed, 1.0));
             }
             """;
