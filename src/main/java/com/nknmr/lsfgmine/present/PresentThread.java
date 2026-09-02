@@ -88,6 +88,9 @@ final class PresentThread implements AutoCloseable {
     private long rebuildsAtReport;
     private long jitterMin = Long.MAX_VALUE;
     private long jitterMax;
+    private int lastPlannedGenerated;
+    private long lastOutputStep;
+    private long lastPeriod;
 
     PresentThread(
             VulkanPresenter owner,
@@ -234,6 +237,9 @@ final class PresentThread implements AutoCloseable {
             return;
         }
 
+        lastPlannedGenerated = job.generatedCount();
+        lastOutputStep = job.stepNanos();
+        lastPeriod = job.periodNanos();
         boolean submitted = false;
         try {
             long value = submitCompute(job);
@@ -600,10 +606,13 @@ final class PresentThread implements AutoCloseable {
         long rebuilds = owner.rebuildTotal();
         double jitterMs = jitterMin == Long.MAX_VALUE ? 0.0d : (jitterMax - jitterMin) / 1_000_000.0d;
         LSFGMine.LOGGER.info(
-                "Present pacing: shown={}, rendered={}, multiplier={}, step={} ms, jitter={} ms, dropped={}, swapchain rebuilds={}",
+                "Present pacing: shown={}, rendered={}, multiplier={}, step={} ms, jitter={} ms, "
+                        + "dropped={}, swapchain rebuilds={}, planned={} gen, outputStep={} ms, "
+                        + "period={} ms",
                 shown - shownAtReport, rendered - renderedAtReport, effectiveMultiplier,
                 stepNanos / 1_000_000.0d, jitterMs, dropped - droppedAtReport,
-                rebuilds - rebuildsAtReport
+                rebuilds - rebuildsAtReport, lastPlannedGenerated,
+                lastOutputStep / 1_000_000.0d, lastPeriod / 1_000_000.0d
         );
         shownAtReport = shown;
         renderedAtReport = rendered;

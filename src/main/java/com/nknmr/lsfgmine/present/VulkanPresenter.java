@@ -310,7 +310,14 @@ public final class VulkanPresenter implements AutoCloseable {
         // the key that asks for one.
         boolean reportProbe = interpolate && !probed && nextRealFrames > 8
                 && !diagnostic.isEmpty();
-        if (inWorld) {
+        // Measured whenever a world is being drawn, which includes while a screen is open
+        // over it: the game goes on rendering at the same rate behind an inventory or the
+        // settings, and that rate is exactly what this is estimating. Throwing the estimate
+        // away there meant that changing the frame limit - which is done from a screen -
+        // wiped the measurement of the very thing that had just been changed, and the first
+        // seconds back in the world were spent converging from a sixty hertz guess. Only
+        // leaving the world entirely makes the old rate meaningless.
+        if (client.level != null) {
             pacer.sample(capturedAt);
         } else {
             pacer.reset();
