@@ -97,9 +97,6 @@ public final class Presentation {
         return unavailable ? unavailableReason : null;
     }
 
-    /** Frames put on screen since the counter was last read, which is once a second. */
-    private static int presentedFrames;
-
     /**
      * Rewrites Minecraft's frame rate line to separate what was drawn from what was shown.
      * <p>
@@ -110,19 +107,38 @@ public final class Presentation {
      * frames are not actually reaching the screen, the line says so.
      */
     public static String decorateFrameRate(String original) {
-        int presented = presentedFrames;
-        presentedFrames = 0;
-
-        if (!engaged() || lsfg == null || !original.contains(" fps")) {
+        VulkanPresenter active = presenter;
+        if (active == null || !engaged() || lsfg == null || !original.contains(" fps")) {
+            // Read the counter only when the line is going to use it. Draining it on a
+            // frame that then returns the vanilla string loses a second of presents, and
+            // the next line reports the ratio as zero.
             return original;
         }
+        int presented = active.getAndResetShownFrames();
         int space = original.indexOf(' ');
         if (space <= 0) {
             return original;
         }
         String rendered = original.substring(0, space);
         String rest = original.substring(space + " fps".length());
-        return presented + " " + LsfgConfig.multiplier() + "XLSFG fps (" + rendered + " fps)" + rest;
+        // The measured ratio, not the configured multiplier. The setting says what was
+        // asked for; only this says what arrived, and the whole point of splitting shown
+        // from rendered was to be able to tell those apart at a glance. A line reading
+        // 1.0X while the multiplier is 4 is the fault reporting itself.
+        return presented + " " + ratio(presented, rendered) + "XLSFG fps (" + rendered + " fps)" + rest;
+    }
+
+    /** Formats shown against rendered to one decimal, or the multiplier when unreadable. */
+    private static String ratio(int presented, String rendered) {
+        try {
+            int drawn = Integer.parseInt(rendered.trim());
+            if (drawn > 0) {
+                return String.format(java.util.Locale.ROOT, "%.1f", presented / (double) drawn);
+            }
+        } catch (NumberFormatException exception) {
+            // Vanilla changed the shape of the line; fall through to the setting.
+        }
+        return String.valueOf(LsfgConfig.multiplier());
     }
 
     /**
@@ -253,6 +269,7 @@ public final class Presentation {
             return false;
         }
         try {
+            active.throwIfFailed();
             if ("clear".equals(LsfgConfig.presentTest())) {
                 boolean presented = active.presentSolidColour();
                 framePresented = presented;
@@ -274,10 +291,9 @@ public final class Presentation {
 
             readIntoSharedBuffer(target.frameBufferId, active.finalGlBuffer(), width, height);
 
-            active.endFrame();
-            framePresented = true;
-            presentedFrames++;
-            return true;
+            boolean accepted = active.endFrame();
+            framePresented = accepted;
+            return accepted;
         } catch (Throwable throwable) {
             // Throwable rather than RuntimeException: LWJGL reports an exhausted off-heap
             // stack as OutOfMemoryError, which is mod-local and recoverable despite the

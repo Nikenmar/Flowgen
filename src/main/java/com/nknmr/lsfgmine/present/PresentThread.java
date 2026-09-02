@@ -1,0 +1,615 @@
+/*
+ * LSFGMine - Lossless Scaling frame generation inside Minecraft.
+ * Copyright (C) 2026 nknmr
+ *
+ * This program is free software: you can redistribute it and/or modify it under
+ * the terms of the GNU General Public License as published by the Free Software
+ * Foundation, either version 3 of the License, or (at your option) any later
+ * version.
+ */
+package com.nknmr.lsfgmine.present;
+
+import com.nknmr.lsfgmine.LSFGMine;
+import com.nknmr.lsfgmine.vulkan.TimelineSemaphore;
+import com.nknmr.lsfgmine.vulkan.VkContext;
+import com.nknmr.lsfgmine.vulkan.VkSwapchain;
+import com.nknmr.lsfgmine.vulkan.VkUtil;
+import org.lwjgl.PointerBuffer;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkCommandBufferAllocateInfo;
+import org.lwjgl.vulkan.VkCommandBufferBeginInfo;
+import org.lwjgl.vulkan.VkSubmitInfo;
+import org.lwjgl.vulkan.VkTimelineSemaphoreSubmitInfo;
+
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
+
+import static org.lwjgl.vulkan.VK10.VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+import static org.lwjgl.vulkan.VK10.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_TRANSFER_BIT;
+import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_SUBMIT_INFO;
+import static org.lwjgl.vulkan.VK10.VK_TIMEOUT;
+import static org.lwjgl.vulkan.VK10.vkAllocateCommandBuffers;
+import static org.lwjgl.vulkan.VK10.vkBeginCommandBuffer;
+import static org.lwjgl.vulkan.VK10.vkDeviceWaitIdle;
+import static org.lwjgl.vulkan.VK10.vkEndCommandBuffer;
+import static org.lwjgl.vulkan.VK10.vkFreeCommandBuffers;
+import static org.lwjgl.vulkan.VK10.vkQueueSubmit;
+import static org.lwjgl.vulkan.VK10.vkResetCommandBuffer;
+import static org.lwjgl.vulkan.VK10.vkResetFences;
+import static org.lwjgl.vulkan.VK10.vkWaitForFences;
+import static org.lwjgl.vulkan.VK12.VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+
+/**
+ * Owns the Vulkan queue and swapchain while OpenGL produces captures independently.
+ * A capacity-one handoff deliberately applies back-pressure before OpenGL signals its
+ * semaphore; after that signal the accepted job is always consumed, even during failure.
+ */
+final class PresentThread implements AutoCloseable {
+    private static final long POLL_NANOS = 1_000_000L;
+    private static final long SPIN_MARGIN_NANOS = 200_000L;
+    private static final long SHUTDOWN_TIMEOUT_MILLIS = 5_000L;
+
+    private final VulkanPresenter owner;
+    private final VkContext context;
+    private final long surface;
+    private final long epoch;
+    private final boolean vsync;
+    private final boolean requestPacing;
+    private final int multiplier;
+    private final boolean captures;
+    private final AtomicReference<PresentJob> cell = new AtomicReference<>();
+    private final AtomicBoolean claimed = new AtomicBoolean();
+    private final Thread thread;
+
+    private volatile boolean accepting;
+    private volatile boolean ready;
+    private volatile boolean stopping;
+    private volatile boolean outOfDate;
+    private volatile Throwable failure;
+
+    private VkSwapchain swapchain;
+    private FrameRing frameRing;
+    private TimelineSemaphore timeline;
+    private VkCommandBuffer computeCommandBuffer;
+    private int effectiveMultiplier;
+    private long timelineValue;
+    private long previousRealTarget;
+    private long lastPresentNanos;
+    private long reportAtNanos;
+    private long shownAtReport;
+    private long renderedAtReport;
+    private long droppedAtReport;
+    private long rebuildsAtReport;
+    private long jitterMin = Long.MAX_VALUE;
+    private long jitterMax;
+
+    PresentThread(
+            VulkanPresenter owner,
+            VkContext context,
+            long surface,
+            long epoch,
+            boolean vsync,
+            boolean requestPacing,
+            int multiplier,
+            boolean captures
+    ) {
+        this.owner = owner;
+        this.context = context;
+        this.surface = surface;
+        this.epoch = epoch;
+        this.vsync = vsync;
+        this.requestPacing = requestPacing;
+        this.multiplier = Math.max(1, multiplier);
+        this.captures = captures;
+        thread = new Thread(this::run, "lsfgmine-present");
+        thread.setDaemon(true);
+    }
+
+    void start() {
+        thread.start();
+    }
+
+    /** Reserves the only handoff slot. Null means this frame must stay with OpenGL. */
+    Claim tryClaim() {
+        if (!ready || !accepting || outOfDate || failure != null || cell.get() != null
+                || !claimed.compareAndSet(false, true)) {
+            return null;
+        }
+        if (!ready || !accepting || outOfDate || failure != null || cell.get() != null) {
+            claimed.set(false);
+            return null;
+        }
+        return new Claim(epoch);
+    }
+
+    /** Publishes a reserved job. Once called, the job cannot be withdrawn. */
+    void commit(Claim claim, PresentJob job) {
+        requireClaim(claim);
+        if (!cell.compareAndSet(null, job)) {
+            throw new IllegalStateException("Present handoff cell was occupied");
+        }
+        claimed.set(false);
+        LockSupport.unpark(thread);
+    }
+
+    void cancel(Claim claim) {
+        requireClaim(claim);
+        claimed.set(false);
+        LockSupport.unpark(thread);
+    }
+
+    private void requireClaim(Claim claim) {
+        if (claim == null || claim.epoch() != epoch || !claimed.get()) {
+            throw new IllegalStateException("Stale or unreserved present handoff");
+        }
+    }
+
+    boolean outOfDate() {
+        return outOfDate;
+    }
+
+    Throwable failure() {
+        return failure;
+    }
+
+    boolean alive() {
+        return thread.isAlive();
+    }
+
+    private void run() {
+        try {
+            initialise();
+            loop();
+        } catch (Throwable throwable) {
+            fail(throwable);
+            drainCommittedJob();
+        } finally {
+            accepting = false;
+            ready = false;
+            waitForClaimResolution();
+            drainCommittedJob();
+            destroyVulkanState();
+        }
+    }
+
+    private void initialise() {
+        swapchain = VkSwapchain.create(
+                context, surface, vsync, Math.max(0, multiplier - 1), requestPacing);
+        if (swapchain == null) {
+            outOfDate = true;
+            return;
+        }
+        frameRing = new FrameRing(context, Math.max(1, swapchain.imageCount()));
+        if (captures) {
+            // The timeline is what orders the one compute submission against the blits that
+            // read it, and what keeps its command buffer from being reset while still in
+            // flight. Without it there is nothing to put in its place, so refuse rather
+            // than submit work with no ordering at all and call the result a picture.
+            // Vulkan 1.2 requires the feature and the instance asks for 1.2, so reaching
+            // this is a driver disagreeing with its own version.
+            if (!context.timelineSemaphores()) {
+                throw new VkUtil.VulkanException(
+                        "Frame presentation needs timeline semaphores, which this Vulkan 1.2 "
+                                + "device does not report");
+            }
+            timeline = TimelineSemaphore.create(context);
+            computeCommandBuffer = allocateCommandBuffer();
+            owner.initialiseOwnedImages();
+        }
+        effectiveMultiplier = Math.min(
+                multiplier,
+                Math.max(1, swapchain.imageCount() - swapchain.surfaceMinImageCount()));
+        owner.noteSwapchainRebuild();
+        shownAtReport = owner.shownTotal();
+        renderedAtReport = owner.renderedTotal();
+        droppedAtReport = owner.droppedTotal();
+        rebuildsAtReport = owner.rebuildTotal() - 1L;
+        reportAtNanos = System.nanoTime() + 1_000_000_000L;
+        accepting = true;
+        ready = true;
+    }
+
+    private void loop() throws Throwable {
+        while (!stopping) {
+            PresentJob job = cell.getAndSet(null);
+            if (job == null) {
+                LockSupport.parkNanos(POLL_NANOS);
+                continue;
+            }
+            consume(job);
+        }
+    }
+
+    private void consume(PresentJob job) throws Throwable {
+        if (job.solidColour()) {
+            presentSolid(job);
+            owner.noteRenderedFrame();
+            reportIfDue(1, job.stepNanos());
+            return;
+        }
+
+        boolean submitted = false;
+        try {
+            long value = submitCompute(job);
+            submitted = true;
+            owner.noteRenderedFrame();
+            presentOutputs(job, value);
+            if (job.reportProbe()) {
+                owner.reportProbe();
+            }
+            int reportMultiplier = requestPacing && swapchain.paced() && job.interpolate()
+                    ? effectiveMultiplier : 1;
+            long reportStep = Math.max(
+                    1L, job.stepNanos() * job.multiplier() / reportMultiplier);
+            reportIfDue(reportMultiplier, reportStep);
+        } catch (Throwable throwable) {
+            if (!submitted) {
+                drainInterop();
+            }
+            throw throwable;
+        }
+    }
+
+    private long submitCompute(PresentJob job) {
+        if (timeline != null && timelineValue > 0L) {
+            while (!stopping && !timeline.await(timelineValue, POLL_NANOS)) {
+                // Bounded so teardown cannot strand this daemon in a driver wait.
+            }
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkUtil.check(vkResetCommandBuffer(computeCommandBuffer, 0), "vkResetCommandBuffer");
+            VkCommandBufferBeginInfo begin = VkCommandBufferBeginInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
+                    .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+            VkUtil.check(vkBeginCommandBuffer(computeCommandBuffer, begin), "vkBeginCommandBuffer");
+            owner.recordCompute(stack, computeCommandBuffer, job);
+            VkUtil.check(vkEndCommandBuffer(computeCommandBuffer), "vkEndCommandBuffer");
+
+            // A non-solid job enters the cell only after OpenGL has signalled glFinished.
+            // The worker therefore cannot submit this wait first.
+            VkSubmitInfo submit = VkSubmitInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
+                    .pWaitSemaphores(stack.longs(owner.glFinishedHandle()))
+                    .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT))
+                    .pCommandBuffers(stack.pointers(computeCommandBuffer));
+            long value = 0L;
+            if (timeline != null) {
+                value = ++timelineValue;
+                VkTimelineSemaphoreSubmitInfo timelineInfo = VkTimelineSemaphoreSubmitInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO)
+                        .pWaitSemaphoreValues(stack.longs(0L))
+                        .pSignalSemaphoreValues(stack.longs(value, 0L));
+                submit.pNext(timelineInfo.address())
+                        .pSignalSemaphores(stack.longs(
+                                timeline.handle(), owner.vulkanFinishedHandle()));
+            } else {
+                submit.pSignalSemaphores(stack.longs(owner.vulkanFinishedHandle()));
+            }
+            VkUtil.check(vkQueueSubmit(context.queue(), submit, 0L), "vkQueueSubmit (frame compute)");
+            owner.noteVulkanSubmission();
+            return value;
+        }
+    }
+
+    private void presentOutputs(PresentJob job, long value) {
+        boolean paced = requestPacing && swapchain.paced() && job.interpolate();
+        int outputs = paced ? Math.max(1, effectiveMultiplier) : 1;
+        long stepNanos = paced
+                ? Math.max(1L, job.stepNanos() * job.multiplier() / outputs)
+                : job.stepNanos();
+        // Anchored where the schedule can actually start, not at the capture. The compute
+        // for this batch cannot be recorded until the previous one has finished on the GPU,
+        // and at a real resolution that wait alone is longer than a step - so deadlines
+        // measured from the capture are already in the past when the first one is reached,
+        // and every generated frame is dropped for being late. What has to be preserved is
+        // the spacing between the presents and the length of the batch, not an alignment to
+        // a moment that has gone. previousRealTarget still stops two batches overlapping.
+        long base = Math.max(System.nanoTime(), previousRealTarget);
+        for (int step = 0; step < outputs; step++) {
+            if (cell.get() != null) {
+                owner.noteDroppedFrames(outputs - step);
+                return;
+            }
+            // The batch spans base .. base + (outputs - 1) * step, not base + outputs * step.
+            // Ending it a whole period after it began puts the last present - the real
+            // frame - at exactly the moment the next rendered frame is handed over, and the
+            // arrival of that job cancels the remainder of this one. The real frame was
+            // therefore dropped on almost every batch, which is why twice as many frames
+            // were counted as reached the screen. A step of headroom removes the collision,
+            // and showing the first generated frame straight away costs nothing: both real
+            // frames it sits between were captured before this batch started.
+            long deadline = paced
+                    ? base + (long) step * stepNanos
+                    : System.nanoTime();
+            waitUntil(deadline);
+            long now = System.nanoTime();
+            if (cell.get() != null) {
+                owner.noteDroppedFrames(outputs - step);
+                return;
+            }
+            if (paced && now - deadline > stepNanos / 2L) {
+                owner.noteDroppedFrames(1);
+                if (now - deadline > stepNanos * 4L) {
+                    base = now - (long) (step + 1) * stepNanos;
+                }
+                continue;
+            }
+            if (!presentOne(job, step, outputs, value)) {
+                owner.noteDroppedFrames(outputs - step);
+                return;
+            }
+        }
+        if (paced) {
+            previousRealTarget = base + (long) outputs * stepNanos;
+        }
+    }
+
+    private void waitUntil(long deadline) {
+        for (;;) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0L || stopping || cell.get() != null) {
+                return;
+            }
+            if (remaining > SPIN_MARGIN_NANOS) {
+                LockSupport.parkNanos(Math.min(
+                        remaining - SPIN_MARGIN_NANOS, POLL_NANOS));
+            } else {
+                Thread.onSpinWait();
+            }
+        }
+    }
+
+    private boolean presentOne(PresentJob job, int step, int totalSteps, long value) {
+        FrameRing.FrameSync frame = frameRing.current();
+        if (!waitForFrame(frame)) {
+            return false;
+        }
+        int imageIndex = acquire(frame);
+        if (imageIndex < 0) {
+            return false;
+        }
+        frameRing.next();
+
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            beginBlit(stack, frame);
+            owner.recordPresentBlit(
+                    stack, frame.commandBuffer(), swapchain, job, step, totalSteps, imageIndex);
+            VkUtil.check(vkEndCommandBuffer(frame.commandBuffer()), "vkEndCommandBuffer");
+
+            VkSubmitInfo submit = VkSubmitInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
+                    .pCommandBuffers(stack.pointers(frame.commandBuffer()))
+                    .pSignalSemaphores(stack.longs(frame.renderFinished()));
+            if (timeline != null) {
+                VkTimelineSemaphoreSubmitInfo timelineInfo = VkTimelineSemaphoreSubmitInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO)
+                        .pWaitSemaphoreValues(stack.longs(value, 0L))
+                        .pSignalSemaphoreValues(stack.longs(0L));
+                submit.pNext(timelineInfo.address())
+                        .pWaitSemaphores(stack.longs(timeline.handle(), frame.imageAvailable()))
+                        .pWaitDstStageMask(stack.ints(
+                                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT));
+            } else {
+                submit.pWaitSemaphores(stack.longs(frame.imageAvailable()))
+                        .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_TRANSFER_BIT));
+            }
+            VkUtil.check(vkResetFences(context.device(), frame.fence()), "vkResetFences");
+            VkUtil.check(vkQueueSubmit(context.queue(), submit, frame.fence()), "vkQueueSubmit (present blit)");
+        }
+        return present(imageIndex, frame.renderFinished());
+    }
+
+    private void presentSolid(PresentJob job) {
+        FrameRing.FrameSync frame = frameRing.current();
+        if (!waitForFrame(frame)) {
+            return;
+        }
+        int imageIndex = acquire(frame);
+        if (imageIndex < 0) {
+            return;
+        }
+        frameRing.next();
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            beginBlit(stack, frame);
+            owner.recordSolidColour(stack, frame.commandBuffer(), swapchain, imageIndex);
+            VkUtil.check(vkEndCommandBuffer(frame.commandBuffer()), "vkEndCommandBuffer");
+            VkSubmitInfo submit = VkSubmitInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
+                    .pWaitSemaphores(stack.longs(frame.imageAvailable()))
+                    .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_TRANSFER_BIT))
+                    .pCommandBuffers(stack.pointers(frame.commandBuffer()))
+                    .pSignalSemaphores(stack.longs(frame.renderFinished()));
+            VkUtil.check(vkResetFences(context.device(), frame.fence()), "vkResetFences");
+            VkUtil.check(vkQueueSubmit(context.queue(), submit, frame.fence()), "vkQueueSubmit (solid colour)");
+        }
+        present(imageIndex, frame.renderFinished());
+    }
+
+    private void beginBlit(MemoryStack stack, FrameRing.FrameSync frame) {
+        VkUtil.check(vkResetCommandBuffer(frame.commandBuffer(), 0), "vkResetCommandBuffer");
+        VkCommandBufferBeginInfo begin = VkCommandBufferBeginInfo.calloc(stack)
+                .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
+                .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+        VkUtil.check(vkBeginCommandBuffer(frame.commandBuffer(), begin), "vkBeginCommandBuffer");
+    }
+
+    private boolean waitForFrame(FrameRing.FrameSync frame) {
+        while (!stopping && cell.get() == null) {
+            int result = vkWaitForFences(context.device(), frame.fence(), true, POLL_NANOS);
+            if (result == VK_TIMEOUT) {
+                continue;
+            }
+            VkUtil.check(result, "vkWaitForFences");
+            return true;
+        }
+        return false;
+    }
+
+    private int acquire(FrameRing.FrameSync frame) {
+        while (!stopping && cell.get() == null) {
+            int imageIndex = swapchain.acquire(frame.imageAvailable(), POLL_NANOS);
+            if (imageIndex == VkSwapchain.TIMEOUT) {
+                continue;
+            }
+            if (imageIndex == VkSwapchain.OUT_OF_DATE) {
+                outOfDate = true;
+                accepting = false;
+                return -1;
+            }
+            return imageIndex;
+        }
+        return -1;
+    }
+
+    private boolean present(int imageIndex, long semaphore) {
+        if (!swapchain.present(imageIndex, semaphore)) {
+            outOfDate = true;
+            accepting = false;
+            return false;
+        }
+        long now = System.nanoTime();
+        if (lastPresentNanos != 0L) {
+            long interval = now - lastPresentNanos;
+            jitterMin = Math.min(jitterMin, interval);
+            jitterMax = Math.max(jitterMax, interval);
+        }
+        lastPresentNanos = now;
+        owner.noteShownFrame();
+        return true;
+    }
+
+    /**
+     * Consumes a GL signal even when recording failed, preserving the binary handshake.
+     * Every caller owns a non-solid job committed only after {@code signalFromGl}, so this
+     * fallback cannot submit its wait before the matching signal either.
+     */
+    private void drainInterop() {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkSubmitInfo submit = VkSubmitInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
+                    .pWaitSemaphores(stack.longs(owner.glFinishedHandle()))
+                    .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT))
+                    .pSignalSemaphores(stack.longs(owner.vulkanFinishedHandle()));
+            VkUtil.check(vkQueueSubmit(context.queue(), submit, 0L), "vkQueueSubmit (interop drain)");
+            owner.noteVulkanSubmission();
+        }
+    }
+
+    private void drainCommittedJob() {
+        PresentJob job = cell.getAndSet(null);
+        if (job != null && !job.solidColour()) {
+            try {
+                drainInterop();
+            } catch (Throwable drainFailure) {
+                if (failure != null) {
+                    failure.addSuppressed(drainFailure);
+                } else {
+                    fail(drainFailure);
+                }
+            }
+        }
+    }
+
+    private void waitForClaimResolution() {
+        while (claimed.get()) {
+            LockSupport.parkNanos(POLL_NANOS);
+        }
+    }
+
+    private void fail(Throwable throwable) {
+        failure = throwable;
+        accepting = false;
+        owner.publishFailure(throwable);
+    }
+
+    private VkCommandBuffer allocateCommandBuffer() {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkCommandBufferAllocateInfo info = VkCommandBufferAllocateInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
+                    .commandPool(context.commandPool())
+                    .level(VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+                    .commandBufferCount(1);
+            PointerBuffer pointer = stack.mallocPointer(1);
+            VkUtil.check(vkAllocateCommandBuffers(context.device(), info, pointer), "vkAllocateCommandBuffers");
+            return new VkCommandBuffer(pointer.get(0), context.device());
+        }
+    }
+
+    private void reportIfDue(int effectiveMultiplier, long stepNanos) {
+        long now = System.nanoTime();
+        if (now < reportAtNanos) {
+            return;
+        }
+        long shown = owner.shownTotal();
+        long rendered = owner.renderedTotal();
+        long dropped = owner.droppedTotal();
+        long rebuilds = owner.rebuildTotal();
+        double jitterMs = jitterMin == Long.MAX_VALUE ? 0.0d : (jitterMax - jitterMin) / 1_000_000.0d;
+        LSFGMine.LOGGER.info(
+                "Present pacing: shown={}, rendered={}, multiplier={}, step={} ms, jitter={} ms, dropped={}, swapchain rebuilds={}",
+                shown - shownAtReport, rendered - renderedAtReport, effectiveMultiplier,
+                stepNanos / 1_000_000.0d, jitterMs, dropped - droppedAtReport,
+                rebuilds - rebuildsAtReport
+        );
+        shownAtReport = shown;
+        renderedAtReport = rendered;
+        droppedAtReport = dropped;
+        rebuildsAtReport = rebuilds;
+        jitterMin = Long.MAX_VALUE;
+        jitterMax = 0L;
+        reportAtNanos = now + 1_000_000_000L;
+    }
+
+    private void destroyVulkanState() {
+        if (swapchain == null && frameRing == null && timeline == null && computeCommandBuffer == null) {
+            return;
+        }
+        try {
+            VkUtil.check(vkDeviceWaitIdle(context.device()), "vkDeviceWaitIdle");
+        } catch (Throwable throwable) {
+            fail(throwable);
+        }
+        if (computeCommandBuffer != null) {
+            vkFreeCommandBuffers(context.device(), context.commandPool(), computeCommandBuffer);
+            computeCommandBuffer = null;
+        }
+        if (timeline != null) {
+            timeline.close();
+            timeline = null;
+        }
+        if (frameRing != null) {
+            frameRing.close();
+            frameRing = null;
+        }
+        if (swapchain != null) {
+            swapchain.close();
+            swapchain = null;
+        }
+    }
+
+    @Override
+    public void close() {
+        accepting = false;
+        stopping = true;
+        LockSupport.unpark(thread);
+        try {
+            thread.join(SHUTDOWN_TIMEOUT_MILLIS);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while stopping present thread", exception);
+        }
+        if (thread.isAlive()) {
+            throw new IllegalStateException("Present thread did not stop within five seconds");
+        }
+    }
+
+    /** Opaque reservation token; only the presenter that acquired it may commit it. */
+    record Claim(long epoch) {
+    }
+}

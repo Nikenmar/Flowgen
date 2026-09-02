@@ -1,0 +1,36 @@
+/*
+ * LSFGMine - Lossless Scaling frame generation inside Minecraft.
+ * Copyright (C) 2026 nknmr
+ *
+ * This program is free software: you can redistribute it and/or modify it under
+ * the terms of the GNU General Public License as published by the Free Software
+ * Foundation, either version 3 of the License, or (at your option) any later
+ * version.
+ */
+package com.nknmr.lsfgmine.present;
+
+/** Immutable handoff of one rendered frame from OpenGL to the present thread. */
+record PresentJob(
+        long epoch,
+        long capturedAtNanos,
+        int historyIndex,
+        int frameSequence,
+        boolean worldCaptured,
+        boolean interpolate,
+        int multiplier,
+        long stepNanos,
+        int generatedDiagnostic,
+        int probeDiagnostic,
+        int rawDiagnostic,
+        boolean realOnly,
+        boolean maskOnly,
+        boolean reportProbe,
+        boolean solidColour
+) {
+    static PresentJob solid(long epoch, long capturedAtNanos) {
+        return new PresentJob(
+                epoch, capturedAtNanos, 0, 0, false, false, 1,
+                FramePacer.DEFAULT_PERIOD_NANOS, -1, -1, -1, false, false, false, true
+        );
+    }
+}

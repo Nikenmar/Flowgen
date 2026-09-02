@@ -173,7 +173,11 @@ public final class LsfgConfig {
      * Diagnostic override, normally empty. {@code clear} presents a flat colour instead of
      * the captured frame, which separates a fault in the swapchain and present path from a
      * fault in the image shared with OpenGL - the two halves are otherwise only
-     * distinguishable by staring at corrupted output.
+     * distinguishable by staring at corrupted output. {@code generated} selects generated
+     * frame zero, {@code generatedN} selects index N, {@code real} selects the real frame,
+     * and {@code probeN} selects an intermediate graph image. Each applies to every frame
+     * presented, so {@code generated} and {@code real} between them say whether a fault
+     * belongs to one of the two pictures or to the alternation between them.
      */
     public static synchronized String presentTest() {
         load();
