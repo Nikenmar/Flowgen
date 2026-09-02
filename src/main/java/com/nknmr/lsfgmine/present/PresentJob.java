@@ -24,13 +24,14 @@ record PresentJob(
         int rawDiagnostic,
         boolean realOnly,
         boolean maskOnly,
+        boolean screenOpen,
         boolean reportProbe,
         boolean solidColour
 ) {
     static PresentJob solid(long epoch, long capturedAtNanos) {
         return new PresentJob(
                 epoch, capturedAtNanos, 0, 0, false, false, 1,
-                FramePacer.DEFAULT_PERIOD_NANOS, -1, -1, -1, false, false, false, true
+                FramePacer.DEFAULT_PERIOD_NANOS, -1, -1, -1, false, false, false, false, true
         );
     }
 }

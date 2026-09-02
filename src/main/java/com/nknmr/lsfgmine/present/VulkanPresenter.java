@@ -114,6 +114,9 @@ public final class VulkanPresenter implements AutoCloseable {
      */
     private final List<CompositePass> composites = new ArrayList<>();
 
+    /** The stricter classifier, used while a screen is open. Indexed like {@link #composites}. */
+    private final List<CompositePass> screenComposites = new ArrayList<>();
+
     /** The classifier on its own, one per history parity, built for generated frame zero. */
     private final List<CompositePass> maskComposites = new ArrayList<>();
 
@@ -241,8 +244,12 @@ public final class VulkanPresenter implements AutoCloseable {
 
         long capturedAt = System.nanoTime();
         int multiplier = Math.max(1, resourceMultiplier);
-        boolean inWorld = Minecraft.getInstance().level != null
-                && !Minecraft.getInstance().isPaused();
+        Minecraft client = Minecraft.getInstance();
+        boolean inWorld = client.level != null && !client.isPaused();
+        // An inventory does not pause the game, so the world goes on being interpolated
+        // while a large opaque panel sits over it - and that is where the composite has the
+        // hardest time telling a panel from a tint. It uses a stricter classifier there.
+        boolean screenOpen = client.screen != null;
         boolean interpolate = lsfgGraph != null && realFrames > 0 && inWorld && worldCaptured;
         if (inWorld && !interpolate) {
             // Naming which condition refused is the difference between a minute and an
@@ -269,7 +276,7 @@ public final class VulkanPresenter implements AutoCloseable {
                 epoch, capturedAt, sequence % 2, sequence, worldCaptured, interpolate,
                 multiplier, pacer.outputStepNanos(multiplier),
                 generatedDiagnostic, probeDiagnostic, rawDiagnostic,
-                "real".equals(diagnostic), "mask".equals(diagnostic), reportProbe, false);
+                "real".equals(diagnostic), "mask".equals(diagnostic), screenOpen, reportProbe, false);
 
         boolean signalled = false;
         try {
@@ -418,6 +425,13 @@ public final class VulkanPresenter implements AutoCloseable {
                             history[parity], composedOutputs.get(i)));
                 }
             }
+            for (int parity = 0; parity < history.length; parity++) {
+                for (int i = 0; i < generatedFrames; i++) {
+                    screenComposites.add(CompositePass.createOverInterface(
+                            context, lsfgGraph.pool(), generatedOutputs.get(i), realFrame,
+                            history[parity], composedOutputs.get(i)));
+                }
+            }
             // Only when asked for. The classifier's own picture is an instrument, and it
             // costs two shader compiles and two descriptor sets out of the interpolation's
             // pool on every resize. The key is read once at startup, so deciding here is
@@ -489,7 +503,8 @@ public final class VulkanPresenter implements AutoCloseable {
             // dispatches. Writing one here as well was the scaffolding that stood in until
             // LsfgPass learned the difference; if those inputs are ever put back on plain
             // storage, the race returns and nothing here will cover it.
-            composites.get(parity * generatedOutputs.size() + i).record(commandBuffer);
+            List<CompositePass> chosen = job.screenOpen() ? screenComposites : composites;
+            chosen.get(parity * generatedOutputs.size() + i).record(commandBuffer);
             generalBarrier(
                     stack, commandBuffer, composedOutputs.get(i).image(),
                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
@@ -531,7 +546,12 @@ public final class VulkanPresenter implements AutoCloseable {
                 stack, commandBuffer, swapchainImage,
                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                // Transfer, not top of pipe. The submission waits for the acquire semaphore
+                // at the transfer stage, and a barrier declared earlier than that is not
+                // covered by the wait - so the transition of a presentable image was free to
+                // run before the image had been acquired. The picture comes out right almost
+                // every time, which is why this needed a validation layer to see.
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 
         VkImageBlit.Buffer blit = VkImageBlit.calloc(1, stack);
         blit.get(0).srcSubresource(it -> it
@@ -615,7 +635,12 @@ public final class VulkanPresenter implements AutoCloseable {
                 stack, commandBuffer, image,
                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                // Transfer, not top of pipe. The submission waits for the acquire semaphore
+                // at the transfer stage, and a barrier declared earlier than that is not
+                // covered by the wait - so the transition of a presentable image was free to
+                // run before the image had been acquired. The picture comes out right almost
+                // every time, which is why this needed a validation layer to see.
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkClearColorValue colour = VkClearColorValue.calloc(stack);
         colour.float32(0, 0.15f).float32(1, 0.55f).float32(2, 0.85f).float32(3, 1.0f);
         VkImageSubresourceRange.Buffer range = VkImageSubresourceRange.calloc(1, stack);
@@ -807,6 +832,10 @@ public final class VulkanPresenter implements AutoCloseable {
             lsfgGraph.close();
             lsfgGraph = null;
         }
+        for (CompositePass composite : screenComposites) {
+            composite.close();
+        }
+        screenComposites.clear();
         for (CompositePass composite : maskComposites) {
             composite.close();
         }

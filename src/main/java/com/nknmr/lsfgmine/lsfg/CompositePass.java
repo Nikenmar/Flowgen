@@ -75,8 +75,8 @@ public final class CompositePass implements AutoCloseable {
             // How far the finished frame may sit from a pure tint of the same strength
             // before it counts as something drawn. Below the first it is a tint whatever
             // its strength; above the second it owes nothing to the world beneath it.
-            const float TINT_RESIDUAL = 32.0 / 255.0;
-            const float DRAWN_RESIDUAL = 96.0 / 255.0;
+            const float TINT_RESIDUAL = %TINT% / 255.0;
+            const float DRAWN_RESIDUAL = %DRAWN% / 255.0;
             // Only enough to keep the division defined. A larger floor pulls the estimated
             // gain towards one on dark pixels, and the prediction then misses the finished
             // frame by more the stronger the tint is - which fired the drawn branch on
@@ -249,7 +249,8 @@ public final class CompositePass implements AutoCloseable {
             VkImage2D realWorld,
             VkImage2D result
     ) {
-        return build(context, pool, generatedWorld, realFrame, realWorld, result, SOURCE);
+        return build(context, pool, generatedWorld, realFrame, realWorld, result,
+                thresholds(SOURCE, "32.0", "96.0"));
     }
 
     /** As {@link #create}, but writes the classifier itself instead of the picture. */
@@ -262,6 +263,34 @@ public final class CompositePass implements AutoCloseable {
             VkImage2D result
     ) {
         return build(context, pool, generatedWorld, realFrame, realWorld, result, MASK_SOURCE);
+    }
+
+    /**
+     * As {@link #create}, but for frames with a screen open over them.
+     *
+     * <p>An inventory does not pause the game, so the world keeps being interpolated while a
+     * large opaque panel sits over it. There the two kinds of mistake are not equal. Taking
+     * a panel for a tint shows the moving world through it, and since the world moves it
+     * does so in flashes; taking a little of the world for interface costs that patch its
+     * interpolation and nothing else, behind a screen nobody is looking past. So the bar for
+     * calling a pixel drawn is set far lower here, and almost anything the interface touched
+     * is taken from the finished frame. The screen's own dimming of the world is neutral and
+     * still passes as the tint it is.
+     */
+    public static CompositePass createOverInterface(
+            VkContext context,
+            LsfgDescriptorPool pool,
+            VkImage2D generatedWorld,
+            VkImage2D realFrame,
+            VkImage2D realWorld,
+            VkImage2D result
+    ) {
+        return build(context, pool, generatedWorld, realFrame, realWorld, result,
+                thresholds(SOURCE, "4.0", "14.0"));
+    }
+
+    private static String thresholds(String source, String tint, String drawn) {
+        return source.replace("%TINT%", tint).replace("%DRAWN%", drawn);
     }
 
     private static CompositePass build(
