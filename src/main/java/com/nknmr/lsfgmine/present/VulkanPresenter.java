@@ -279,7 +279,15 @@ public final class VulkanPresenter implements AutoCloseable {
         // cut that separates a bad interpolation from a bad composite, and it is worth a
         // key of its own: everything else shows the two of them already mixed.
         int rawDiagnostic = diagnostic.startsWith("raw") ? parseIndexed("raw", diagnostic) : -2;
-        boolean reportProbe = interpolate && !probed && nextRealFrames > 8;
+        // Only when a diagnostic is being looked at. The probe reads every intermediate
+        // image of the chain back to the host, which at a real resolution occupies the
+        // worker for six seconds - measured, at 3440x1369 - and during those six seconds
+        // nothing is presented and every frame falls back to OpenGL. It also runs again
+        // after any resize, so maximising the window bought a second six seconds. It is an
+        // instrument for finding a stage that has stopped producing, and it belongs behind
+        // the key that asks for one.
+        boolean reportProbe = interpolate && !probed && nextRealFrames > 8
+                && !diagnostic.isEmpty();
         if (inWorld) {
             pacer.sample(capturedAt);
         } else {
