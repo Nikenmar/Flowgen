@@ -253,7 +253,7 @@ public final class VulkanPresenter implements AutoCloseable {
         int nextRealFrames = inWorld ? realFrames + 1 : 0;
         String diagnostic = LsfgConfig.presentTest();
         int generatedDiagnostic = diagnostic.startsWith("generated")
-                ? parseGenerated(diagnostic) : -2;
+                ? parseIndexed("generated", diagnostic) : -2;
         int probeDiagnostic = diagnostic.startsWith("probe") ? parseProbe(diagnostic) : -2;
         // The interpolated world before the interface is put back on it. This is the one
         // cut that separates a bad interpolation from a bad composite, and it is worth a
@@ -418,10 +418,16 @@ public final class VulkanPresenter implements AutoCloseable {
                             history[parity], composedOutputs.get(i)));
                 }
             }
-            for (int parity = 0; parity < history.length; parity++) {
-                maskComposites.add(CompositePass.createMask(
-                        context, lsfgGraph.pool(), generatedOutputs.get(0), realFrame,
-                        history[parity], composedOutputs.get(0)));
+            // Only when asked for. The classifier's own picture is an instrument, and it
+            // costs two shader compiles and two descriptor sets out of the interpolation's
+            // pool on every resize. The key is read once at startup, so deciding here is
+            // as live as the key itself.
+            if ("mask".equals(LsfgConfig.presentTest())) {
+                for (int parity = 0; parity < history.length; parity++) {
+                    maskComposites.add(CompositePass.createMask(
+                            context, lsfgGraph.pool(), generatedOutputs.get(0), realFrame,
+                            history[parity], composedOutputs.get(0)));
+                }
             }
             LSFGMine.LOGGER.info(
                     "Frame generation ready at {}x{}: {} generated frame(s) per rendered frame",
@@ -465,14 +471,10 @@ public final class VulkanPresenter implements AutoCloseable {
         // The composite has to read the world this frame actually drew, which is the slot
         // the capture just went into, not a fixed one.
         int parity = job.historyIndex();
-        if (job.maskOnly()) {
+        if (job.maskOnly() && !maskComposites.isEmpty()) {
             // Only the classifier, into output zero, and nothing else: the picture is not
             // what is being looked at.
             lsfgGraph.recordGenerated(commandBuffer, job.frameSequence(), 0);
-            generalBarrier(
-                    stack, commandBuffer, generatedOutputs.get(0).image(),
-                    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
             maskComposites.get(parity).record(commandBuffer);
             generalBarrier(
                     stack, commandBuffer, composedOutputs.get(0).image(),
@@ -482,17 +484,11 @@ public final class VulkanPresenter implements AutoCloseable {
         }
         for (int i = 0; i < generatedOutputs.size(); i++) {
             lsfgGraph.recordGenerated(commandBuffer, job.frameSequence(), i);
-            // The composite reads the image the generate pass has just written, and it
-            // binds it as a storage image. LsfgPass gives storage images a barrier for
-            // being written to, not for being read from, so nothing here makes those
-            // writes visible unless it is said explicitly. Without this the composite
-            // reads whatever has landed so far, which is a compute write and therefore
-            // arrives a workgroup at a time - seen as square patches of the previous
-            // frame scattered over the picture, not as a wrong colour.
-            generalBarrier(
-                    stack, commandBuffer, generatedOutputs.get(i).image(),
-                    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            // The composite reads what the generate pass has just written and declares it
+            // with storageRead, so the pass emits that visibility barrier itself before it
+            // dispatches. Writing one here as well was the scaffolding that stood in until
+            // LsfgPass learned the difference; if those inputs are ever put back on plain
+            // storage, the race returns and nothing here will cover it.
             composites.get(parity * generatedOutputs.size() + i).record(commandBuffer);
             generalBarrier(
                     stack, commandBuffer, composedOutputs.get(i).image(),
@@ -703,32 +699,23 @@ public final class VulkanPresenter implements AutoCloseable {
         return vulkanFinished.handle();
     }
 
-    private final AtomicLong refusedNoGraph = new AtomicLong();
-    private final AtomicLong refusedFirstFrame = new AtomicLong();
-    private final AtomicLong refusedNoWorld = new AtomicLong();
-    private long refusalReportAt;
+    private boolean refusalReported;
 
+    /**
+     * Says once why a world frame was not interpolated.
+     * <p>
+     * From outside, every reason looks the same - no interpolation - and the two that are
+     * faults were each an afternoon to find. The first frame after entering a world has no
+     * pair to interpolate and is not worth reporting.
+     */
     private void noteRefusal(boolean noGraph, boolean firstFrame, boolean worldWasCaptured) {
-        if (noGraph) {
-            refusedNoGraph.incrementAndGet();
-        } else if (firstFrame) {
-            refusedFirstFrame.incrementAndGet();
-        } else if (!worldWasCaptured) {
-            refusedNoWorld.incrementAndGet();
-        }
-        long now = System.nanoTime();
-        if (refusalReportAt == 0L) {
-            refusalReportAt = now + 1_000_000_000L;
+        if (firstFrame || refusalReported) {
             return;
         }
-        if (now < refusalReportAt) {
-            return;
-        }
-        refusalReportAt = now + 1_000_000_000L;
+        refusalReported = true;
         LSFGMine.LOGGER.info(
-                "Interpolation refused in a world: noGraph={}, firstFrame={}, worldNotCaptured={}",
-                refusedNoGraph.getAndSet(0L), refusedFirstFrame.getAndSet(0L),
-                refusedNoWorld.getAndSet(0L));
+                "Interpolation refused in a world: noGraph={}, worldNotCaptured={}",
+                noGraph, !worldWasCaptured);
     }
 
     void noteVulkanSubmission() {
@@ -845,17 +832,6 @@ public final class VulkanPresenter implements AutoCloseable {
         }
         try {
             return Integer.parseInt(test.substring(name.length()));
-        } catch (NumberFormatException exception) {
-            return -1;
-        }
-    }
-
-    private static int parseGenerated(String test) {
-        if ("generated".equals(test)) {
-            return 0;
-        }
-        try {
-            return Integer.parseInt(test.substring("generated".length()));
         } catch (NumberFormatException exception) {
             return -1;
         }

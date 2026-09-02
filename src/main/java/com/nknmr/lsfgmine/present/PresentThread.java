@@ -52,7 +52,7 @@ import static org.lwjgl.vulkan.VK12.VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_
  */
 final class PresentThread implements AutoCloseable {
     private static final long POLL_NANOS = 1_000_000L;
-    private static final long SPIN_MARGIN_NANOS = 200_000L;
+    private static final long SPIN_MARGIN_NANOS = 2_000_000L;
     private static final long SHUTDOWN_TIMEOUT_MILLIS = 5_000L;
 
     private final VulkanPresenter owner;
@@ -337,7 +337,7 @@ final class PresentThread implements AutoCloseable {
             long deadline = paced
                     ? base + (long) step * stepNanos
                     : System.nanoTime();
-            waitUntil(deadline);
+            waitUntil(deadline, stepNanos);
             long now = System.nanoTime();
             if (cell.get() != null) {
                 owner.noteDroppedFrames(outputs - step);
@@ -360,15 +360,33 @@ final class PresentThread implements AutoCloseable {
         }
     }
 
-    private void waitUntil(long deadline) {
+    /**
+     * Waits for a display deadline, parking most of the way and spinning the last of it.
+     * <p>
+     * The margin has to be wider than it looks. GLFW already asks Windows for a one
+     * millisecond timer period, but a park still cannot be shorter than one tick of it:
+     * measured on this machine, any request of a millisecond or less takes 1.22 ms on
+     * average, 1.6 ms at the ninetieth percentile and 2.5 ms at the ninety-ninth. A margin
+     * of a fifth of a millisecond therefore meant that a remainder of, say, eight tenths
+     * still went to a park, which woke up past the deadline - and the spin the margin
+     * exists for never ran at all. At a fifty millisecond step that half-millisecond
+     * overshoot is one per cent and invisible; at eight it turns the intervals into ten
+     * and six by turns, which is exactly the spread that was measured.
+     * <p>
+     * Two milliseconds covers the ninety-fifth percentile of that overshoot and brings the
+     * average miss from half a millisecond to a few microseconds. It is capped at a third
+     * of the step as well, so a larger multiplier - which waits more often and for shorter
+     * - spends proportionally less of a core spinning rather than more.
+     */
+    private void waitUntil(long deadline, long stepNanos) {
+        long margin = Math.min(SPIN_MARGIN_NANOS, Math.max(1L, stepNanos / 3L));
         for (;;) {
             long remaining = deadline - System.nanoTime();
             if (remaining <= 0L || stopping || cell.get() != null) {
                 return;
             }
-            if (remaining > SPIN_MARGIN_NANOS) {
-                LockSupport.parkNanos(Math.min(
-                        remaining - SPIN_MARGIN_NANOS, POLL_NANOS));
+            if (remaining > margin) {
+                LockSupport.parkNanos(Math.min(remaining - margin, POLL_NANOS));
             } else {
                 Thread.onSpinWait();
             }

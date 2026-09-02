@@ -26,18 +26,23 @@ import java.nio.ByteBuffer;
  * motion search has no reason to believe a hotbar is pinned in place, so it drags it along
  * with whatever is moving behind it.
  * <p>
- * Where the interface is, is found by difference: a real frame is the world with the
- * interface drawn over it, so any pixel the two disagree on is one the interface touched.
- * Those pixels are taken from the real frame and the rest from the generated world.
+ * Where the interface is, is found by what a tint cannot explain. A real frame is the world
+ * with the interface over it, so the two disagree wherever it touched — but it touches the
+ * frame in two different ways. Most of it is drawn and owes nothing to what is underneath.
+ * The rest tints: Minecraft's vignette darkens every pixel on the screen from the same
+ * layer, more towards the edges.
  * <p>
- * Adding the difference back instead — {@code generated + real - world} — is the obvious
- * thing and is wrong wherever the interface is translucent. Half of a hotbar slot's pixel
- * is world, so half the disagreement between the generated world and the real one survives
- * into the result and reads as coloured fringing that follows the motion. The same leak
- * puts the world's lighting through the pause menu's dimming. Choosing per pixel instead of
- * blending costs the world behind a translucent element its interpolation, which is a
- * stutter confined to exactly the pixels an interface is drawn on, and invisible next to
- * the fringing it replaces.
+ * So the ratio of luminances says how much the pixel was tinted, a tint of that strength is
+ * predicted, and whatever the finished frame has beyond that prediction is drawn. Drawn
+ * pixels come from the real frame; tinted ones carry their factor onto the generated world.
+ * The factor is disbelieved where it means nothing — against a black pixel, and within a
+ * level of one — and it can only darken, so no noise in it can brighten anything.
+ * <p>
+ * Both simpler forms were tried and both are wrong. Adding the difference back leaves half
+ * the world's own difference under a translucent hotbar as coloured fringing. Choosing per
+ * pixel by how large the difference is cannot tell a strong vignette from a faint interface,
+ * and fills most of the screen from a frame half a step away — which is invisible at a high
+ * frame rate and is the picture crawling at a low one.
  * <p>
  * This is the one shader the mod writes itself, so it is compiled at runtime — Vulkan
  * accepts only SPIR-V, and the LSFG passes arrive already in that form with no compiler
@@ -316,20 +321,6 @@ public final class CompositePass implements AutoCloseable {
         }
     }
 
-    /** Whether the runtime shader compiler can be loaded at all. */
-    public static boolean available() {
-        try {
-            long compiler = Shaderc.shaderc_compiler_initialize();
-            if (compiler == 0L) {
-                return false;
-            }
-            Shaderc.shaderc_compiler_release(compiler);
-            return true;
-        } catch (Throwable throwable) {
-            LSFGMine.LOGGER.warn("The runtime shader compiler is unavailable", throwable);
-            return false;
-        }
-    }
 
     public void record(VkCommandBuffer commandBuffer) {
         pass.dispatch(commandBuffer, groupsX, groupsY);
