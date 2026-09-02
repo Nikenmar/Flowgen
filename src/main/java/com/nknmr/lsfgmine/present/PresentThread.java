@@ -354,9 +354,23 @@ final class PresentThread implements AutoCloseable {
             // Generated frames are due where the output clock put them, which under an
             // adaptive rate is not a whole multiple of anything. The real frame closes the
             // pair a period after it began.
-            long offset = step < last && step < job.offsets().length
-                    ? job.offsets()[step]
-                    : (long) step * stepNanos;
+            long offset;
+            if (step < last && step < job.offsets().length) {
+                offset = job.offsets()[step];
+            } else {
+                // The real frame closes the pair, one output step after the last generated
+                // one so the cadence stays even - but short of the pair's end, because that
+                // is the moment the next rendered frame arrives and cancels whatever is
+                // left of this batch.
+                long lastGenerated = last > 0 && last - 1 < job.offsets().length
+                        ? job.offsets()[last - 1]
+                        : 0L;
+                long period = job.periodNanos();
+                offset = lastGenerated + stepNanos;
+                if (period > 0L) {
+                    offset = Math.min(offset, Math.max(0L, period - stepNanos / 2L));
+                }
+            }
             long deadline = paced && cell.get() == null
                     ? base + offset
                     : System.nanoTime();

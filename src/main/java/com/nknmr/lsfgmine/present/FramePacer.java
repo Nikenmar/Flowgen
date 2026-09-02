@@ -117,13 +117,15 @@ final class FramePacer {
             offsets[count] = at;
             count++;
         }
-        // Carry what is left of the last tick into the next pair, so the output rate is
-        // held over time rather than restarted at every rendered frame.
-        long consumed = phaseNanos + (long) (count + 1) * outputStep;
-        phaseNanos = Math.max(0L, consumed - period);
-        if (phaseNanos >= outputStep) {
-            phaseNanos %= outputStep;
+        // Carry what is left into the next pair from where the ticks actually are, not
+        // from how many were emitted. The two differ whenever the ceiling clamped the
+        // count, and taking the emitted number then walks the clock out of step with the
+        // game by a little on every pair.
+        long next = phaseNanos;
+        while (next < period) {
+            next += outputStep;
         }
+        phaseNanos = next - period;
         return new Plan(count, timesteps, offsets);
     }
 

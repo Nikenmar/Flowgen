@@ -331,7 +331,8 @@ public final class VulkanPresenter implements AutoCloseable {
         PresentJob job = new PresentJob(
                 epoch, capturedAt, sequence % 2, sequence, worldCaptured,
                 interpolate && plan.generated() > 0,
-                multiplier, outputStep, plan.timesteps(), plan.offsets(), plan.generated(),
+                multiplier, outputStep, pacer.periodNanos(),
+                plan.timesteps(), plan.offsets(), plan.generated(),
                 generatedDiagnostic, probeDiagnostic, rawDiagnostic,
                 "real".equals(diagnostic), "mask".equals(diagnostic), screenOpen, reportProbe, false);
 

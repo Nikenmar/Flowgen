@@ -19,6 +19,8 @@ record PresentJob(
         boolean interpolate,
         int multiplier,
         long stepNanos,
+        /** How long the game took to draw this pair, which is where the real frame belongs. */
+        long periodNanos,
         /** Where each generated frame of this pair sits between it, and how far along it is due. */
         float[] timesteps,
         long[] offsets,
@@ -35,7 +37,7 @@ record PresentJob(
     static PresentJob solid(long epoch, long capturedAtNanos) {
         return new PresentJob(
                 epoch, capturedAtNanos, 0, 0, false, false, 1,
-                FramePacer.DEFAULT_PERIOD_NANOS, new float[0], new long[0], 0, -1, -1, -1, false, false, false, false, true
+                FramePacer.DEFAULT_PERIOD_NANOS, FramePacer.DEFAULT_PERIOD_NANOS, new float[0], new long[0], 0, -1, -1, -1, false, false, false, false, true
         );
     }
 }
