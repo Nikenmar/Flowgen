@@ -265,8 +265,15 @@ public final class VulkanPresenter implements AutoCloseable {
         // while a large opaque panel sits over it - and that is where the composite has the
         // hardest time telling a panel from a tint. It uses a stricter classifier there.
         boolean screenOpen = client.screen != null;
+        // The policy is asked on every frame a world is drawn, and deliberately not behind
+        // the other tests. Standing down stops the world being captured, so asking it only
+        // where the capture had happened made standing down a one-way door: the answer set
+        // the flag, the flag stopped the capture, the missing capture short-circuited the
+        // question, and nothing ever asked again. The mod fell silent for the rest of the
+        // session and the frame generation button did nothing.
+        boolean worthwhile = inWorld && generationWorthwhile(multiplier);
         boolean interpolate = lsfgGraph != null && realFrames > 0 && inWorld && worldCaptured
-                && generationWorthwhile(multiplier);
+                && worthwhile;
         if (!interpolate) {
             // Every reason looks the same from outside: no interpolation. Naming the one
             // that refused is the difference between a minute and an afternoon, and this
@@ -845,6 +852,10 @@ public final class VulkanPresenter implements AutoCloseable {
     private boolean generating;
     /** Set once the policy has decided against generating, which also stops the capture. */
     private boolean stoodDown;
+    /** When that happened, so the cost measurement that refused can be allowed to expire. */
+    private long stoodDownAt;
+    /** How long a refusal on cost stands before the mod is allowed to try once more. */
+    private static final long RETRY_AFTER_NANOS = 5_000_000_000L;
 
     void noteInterpolationOverrun(long nanos) {
         if (nanos < 0L || nanos > 500_000_000L) {
@@ -872,6 +883,19 @@ public final class VulkanPresenter implements AutoCloseable {
         // It fits when the graph had finished before the game drew the next frame - that
         // is, when the worker did not have to wait for it. A tenth of a period of slack
         // allows for the measurement's own jitter without letting a real overrun pass.
+        //
+        // The measurement only advances while something is interpolating, so once the cost
+        // has refused it is the last thing ever measured and refuses forever. It is allowed
+        // to expire: a few seconds after standing down the evidence is dropped and the mod
+        // tries once more, which is how it notices that the heavy scene was left behind. A
+        // retry that overruns is measured again within a handful of frames and stands down
+        // again, so the worst this costs is one interpolated frame every several seconds.
+        long now = System.nanoTime();
+        if (stoodDown && overrunSamples > 0 && now - stoodDownAt > RETRY_AFTER_NANOS) {
+            overrunSamples = 0;
+            interpolationOverrunNanos = 0L;
+            overrun = 0L;
+        }
         boolean fits = overrunSamples < 8 || overrun < period / 10L;
         // A frame shown above the refresh rate is never scanned out, so within a
         // twentieth of it there is nothing left to gain.
@@ -881,7 +905,6 @@ public final class VulkanPresenter implements AutoCloseable {
         // learn it is to interpolate once. The refresh test has already excluded the case
         // where trying is pointless, so the trial can only happen where it might pay.
         boolean wanted = multiplier > 1 && roomToShow && fits;
-        long now = System.nanoTime();
         if (wanted == generating) {
             conditionsHeldSince = 0L;
             return generating;
@@ -898,6 +921,7 @@ public final class VulkanPresenter implements AutoCloseable {
         conditionsHeldSince = 0L;
         generating = wanted;
         stoodDown = !wanted;
+        stoodDownAt = now;
         LSFGMine.LOGGER.info(
                 "Frame generation {}: rendered period {} ms, wanted period {} ms, "
                         + "interpolation overran by {} ms",
