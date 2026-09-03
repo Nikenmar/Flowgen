@@ -32,6 +32,32 @@ public final class LsfgConstants {
     /** Where the timestep sits in the block. It is the one field that changes per frame. */
     public static final int TIMESTEP_OFFSET = 28;
 
+    /** Where the interface detector's decision boundary sits. */
+    public static final int UI_THRESHOLD_OFFSET = 32;
+
+    /**
+     * High enough that the interface detector never fires, which is what this mod wants.
+     * <p>
+     * There is a small neural classifier inside the interpolation chain. It scores every
+     * pixel for being interface rather than world, and where the score passes this
+     * threshold it forces that pixel's motion vector to zero, so that a hotbar pinned to
+     * the screen is not dragged along with what moves behind it. That is the only defence
+     * Lossless Scaling has against smearing a crosshair, and it needs one, because it
+     * captures a finished window and never sees the interface separately.
+     * <p>
+     * This mod captures the world before the interface is drawn, so there is no interface
+     * in the picture for the detector to find - and a classifier asked to find something
+     * that is not there answers with false positives. Every one of those freezes a patch of
+     * genuine world in place while the camera moves past it, which tears the frame exactly
+     * where the detector fired: on high-contrast, finely detailed, stationary-looking
+     * geometry. Foliage against sky is the worst case in Minecraft and it is where the
+     * damage was measured.
+     * <p>
+     * The score is a logistic sigmoid and cannot exceed one, so any threshold above one
+     * turns the detector off completely rather than merely making it reluctant.
+     */
+    public static final float UI_THRESHOLD_OFF = 2.0f;
+
     private LsfgConstants() {
     }
 
@@ -49,7 +75,7 @@ public final class LsfgConstants {
         // zero; they belong to paths this mod does not take.
         buffer.putFloat(24, invScale);
         buffer.putFloat(TIMESTEP_OFFSET, (float) (index + 1) / (total + 1));
-        buffer.putFloat(32, 0.5f);
+        buffer.putFloat(UI_THRESHOLD_OFFSET, UI_THRESHOLD_OFF);
         return buffer;
     }
 }
