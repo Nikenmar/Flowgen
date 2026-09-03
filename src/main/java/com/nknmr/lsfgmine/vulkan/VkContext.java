@@ -14,6 +14,7 @@ import com.nknmr.lsfgmine.config.LsfgConfig;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.vulkan.EXTDebugUtils;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.VkApplicationInfo;
 import org.lwjgl.vulkan.VkCommandPoolCreateInfo;
 import org.lwjgl.vulkan.VkDevice;
@@ -102,6 +103,8 @@ public final class VkContext implements AutoCloseable {
     private final String deviceName;
     private final boolean float16;
     private final boolean timelineSemaphores;
+    /** Reflex, or null when the driver has no low-latency extension. */
+    private final NvLowLatency lowLatency;
 
     private VkContext(
             VkInstance instance,
@@ -113,7 +116,8 @@ public final class VkContext implements AutoCloseable {
             VkPhysicalDeviceMemoryProperties memoryProperties,
             String deviceName,
             boolean float16,
-            boolean timelineSemaphores
+            boolean timelineSemaphores,
+            NvLowLatency lowLatency
     ) {
         this.instance = instance;
         this.physicalDevice = physicalDevice;
@@ -125,6 +129,18 @@ public final class VkContext implements AutoCloseable {
         this.deviceName = deviceName;
         this.float16 = float16;
         this.timelineSemaphores = timelineSemaphores;
+        this.lowLatency = lowLatency;
+    }
+
+    /**
+     * Reflex on this device, or null when the driver does not offer it.
+     * <p>
+     * Absence is ordinary: an AMD or Intel card, or an older NVIDIA driver, simply presents
+     * as it always did. Nothing else in the presentation path depends on this being
+     * non-null.
+     */
+    public NvLowLatency lowLatency() {
+        return lowLatency;
     }
 
     /**
@@ -396,7 +412,19 @@ public final class VkContext implements AutoCloseable {
                     .queueFamilyIndex(queueFamilyIndex)
                     .pQueuePriorities(stack.floats(1.0f));
 
-            List<String> required = requiredDeviceExtensions();
+            List<String> required = new ArrayList<>(requiredDeviceExtensions());
+            // Reflex, and the present ids it needs to tell one frame from another. Both are
+            // wanted rather than required: a device without them presents exactly as it did
+            // before and simply has no low-latency mode. Asking for an extension the driver
+            // does not advertise fails device creation outright, so they are added only
+            // when they are there.
+            Set<String> present = availableExtensions(physicalDevice);
+            boolean lowLatency = present.contains(NvLowLatency.EXTENSION_NAME)
+                    && present.contains(NvLowLatency.PRESENT_ID_EXTENSION_NAME);
+            if (lowLatency) {
+                required.add(NvLowLatency.EXTENSION_NAME);
+                required.add(NvLowLatency.PRESENT_ID_EXTENSION_NAME);
+            }
             PointerBuffer extensionNames = stack.mallocPointer(required.size());
             for (String extension : required) {
                 extensionNames.put(stack.UTF8(extension));
@@ -411,9 +439,20 @@ public final class VkContext implements AutoCloseable {
             VkPhysicalDeviceVulkan11Features features11 = VkPhysicalDeviceVulkan11Features.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES)
                     .pNext(features12.address());
+            // VkPhysicalDevicePresentIdFeaturesKHR. Laid out by hand for the same reason
+            // the extension itself is: sType, pNext, then one VkBool32. Chained only when
+            // the extension is there, because a driver that does not know the structure
+            // type is entitled to reject the whole chain.
+            long presentIdFeatures = 0L;
+            if (lowLatency) {
+                presentIdFeatures = stack.ncalloc(8, 1, 24);
+                MemoryUtil.memPutInt(presentIdFeatures, 1000294000);
+                MemoryUtil.memPutAddress(presentIdFeatures + 8, features11.address());
+                MemoryUtil.memPutInt(presentIdFeatures + 16, 1);
+            }
             VkPhysicalDeviceFeatures2 features = VkPhysicalDeviceFeatures2.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
-                    .pNext(features11.address());
+                    .pNext(presentIdFeatures != 0L ? presentIdFeatures : features11.address());
             vkGetPhysicalDeviceFeatures2(physicalDevice, features);
 
             // Half-precision arithmetic is useless without somewhere to keep the values,
@@ -475,7 +514,8 @@ public final class VkContext implements AutoCloseable {
                     memoryProperties,
                     nameOf(physicalDevice),
                     float16,
-                    timelineSemaphores
+                    timelineSemaphores,
+                    lowLatency ? NvLowLatency.create(device) : null
             );
         }
     }

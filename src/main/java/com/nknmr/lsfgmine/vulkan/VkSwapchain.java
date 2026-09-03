@@ -162,8 +162,16 @@ public final class VkSwapchain implements AutoCloseable {
                 minImages = Math.min(requestedImages, capabilities.maxImageCount());
             }
 
+            // Reflex has to be declared at creation. Without this the swapchain has no
+            // latency state for the sleep to attach to, and every later low-latency call
+            // against it fails. Chained only when the device actually enabled the
+            // extension, since a driver that does not know the structure type may reject
+            // the whole chain.
+            long latencyInfo = context.lowLatency() != null
+                    ? NvLowLatency.swapchainLatencyCreateInfo(stack, true) : 0L;
             VkSwapchainCreateInfoKHR createInfo = VkSwapchainCreateInfoKHR.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR)
+                    .pNext(latencyInfo)
                     .surface(surface)
                     .minImageCount(minImages)
                     .imageFormat(surfaceFormat)
@@ -396,9 +404,32 @@ public final class VkSwapchain implements AutoCloseable {
      * @return {@code false} when the chain must be rebuilt
      */
     public boolean present(int imageIndex, long waitSemaphore) {
+        return present(imageIndex, waitSemaphore, 0L);
+    }
+
+    /**
+     * Presents, and tells the driver which frame this was.
+     * <p>
+     * The id is what ties a present back to the markers raised for the same frame, so
+     * Reflex is measuring one frame's journey rather than an average of several. Zero means
+     * no id, which is what a device without the extension gets.
+     */
+    public boolean present(int imageIndex, long waitSemaphore, long presentId) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
+            long presentIdInfo = 0L;
+            if (presentId != 0L && context.lowLatency() != null) {
+                // VkPresentIdKHR: sType, pNext, swapchainCount, pad, pPresentIds.
+                presentIdInfo = stack.ncalloc(8, 1, 32);
+                org.lwjgl.system.MemoryUtil.memPutInt(presentIdInfo, 1000294001);
+                org.lwjgl.system.MemoryUtil.memPutAddress(presentIdInfo + 8, 0L);
+                org.lwjgl.system.MemoryUtil.memPutInt(presentIdInfo + 16, 1);
+                org.lwjgl.system.MemoryUtil.memPutAddress(
+                        presentIdInfo + 24,
+                        org.lwjgl.system.MemoryUtil.memAddress(stack.longs(presentId)));
+            }
             VkPresentInfoKHR presentInfo = VkPresentInfoKHR.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR)
+                    .pNext(presentIdInfo)
                     .pWaitSemaphores(stack.longs(waitSemaphore))
                     .swapchainCount(1)
                     .pSwapchains(stack.longs(swapchain))
