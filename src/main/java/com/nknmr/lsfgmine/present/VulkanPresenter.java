@@ -153,6 +153,22 @@ public final class VulkanPresenter implements AutoCloseable {
     private boolean renderSubmitClosed = true;
     /** How many pairs were refused this second because a slot was stale. */
     private int stalePairs;
+    /**
+     * Where the render thread's time goes, reported once a second.
+     * <p>
+     * The graph timestamp brackets the whole compute buffer between a top-of-pipe and a
+     * bottom-of-pipe write, and top of pipe is not a barrier - work already queued from
+     * earlier submissions falls inside it. So a rising graph= figure may be the queue
+     * backing up rather than the shaders slowing down, and the logs say the rendered rate
+     * falls several seconds before that figure moves. These count what the render thread
+     * itself waits for, which is the half of the story nothing measures yet.
+     */
+    private long awaitNanos;
+    private int awaitCount;
+    private long awaitWorst;
+    private int claimsRefused;
+    private int framesOffered;
+    private long threadReportAt;
     /** Shown against rendered over the last second, and how many seconds have been seen. */
     private double achievedRatio = 1.0d;
     private int ratioSamples;
@@ -254,14 +270,24 @@ public final class VulkanPresenter implements AutoCloseable {
             return 0;
         }
 
+        framesOffered++;
         PresentThread.Claim claim = presentThread.tryClaim();
         if (claim == null) {
+            claimsRefused++;
+            reportRenderThreadWaits();
             return 0;
         }
         long committed = committedInteropJobs.get();
         if (committed > returnedInteropJobs) {
-            if (!awaitVulkanSubmission(presentThread, committed)) {
+            long awaitFrom = System.nanoTime();
+            boolean arrived = awaitVulkanSubmission(presentThread, committed);
+            long waited = System.nanoTime() - awaitFrom;
+            awaitNanos += waited;
+            awaitWorst = Math.max(awaitWorst, waited);
+            awaitCount++;
+            if (!arrived) {
                 presentThread.cancel(claim);
+                reportRenderThreadWaits();
                 return 0;
             }
             // Both buffers in one wait: the semaphore is binary, so one wait per signal.
@@ -269,6 +295,7 @@ public final class VulkanPresenter implements AutoCloseable {
             returnedInteropJobs = committed;
         }
         pendingClaim = claim;
+        reportRenderThreadWaits();
         return worldCapture.glBuffer();
     }
 
@@ -1281,6 +1308,29 @@ public final class VulkanPresenter implements AutoCloseable {
         }
         achievedRatio = (double) shown / (double) rendered;
         ratioSamples = Math.min(ratioSamples + 1, 8);
+    }
+
+    /** Once a second, and only while something is actually being offered. */
+    private void reportRenderThreadWaits() {
+        long now = System.nanoTime();
+        if (threadReportAt == 0L) {
+            threadReportAt = now + 1_000_000_000L;
+            return;
+        }
+        if (now < threadReportAt) {
+            return;
+        }
+        threadReportAt = now + 1_000_000_000L;
+        LSFGMine.LOGGER.info(
+                "Render thread: {} frames offered, {} refused a slot, waited {} ms total "
+                        + "over {} waits, {} ms worst",
+                framesOffered, claimsRefused, awaitNanos / 1.0e6, awaitCount,
+                awaitWorst / 1.0e6);
+        framesOffered = 0;
+        claimsRefused = 0;
+        awaitNanos = 0L;
+        awaitCount = 0;
+        awaitWorst = 0L;
     }
 
     void noteRenderedFrame() {
