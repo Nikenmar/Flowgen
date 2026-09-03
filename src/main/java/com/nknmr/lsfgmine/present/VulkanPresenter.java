@@ -152,6 +152,9 @@ public final class VulkanPresenter implements AutoCloseable {
     private long framePresentId;
     /** How many pairs were refused this second because a slot was stale. */
     private int stalePairs;
+    /** Shown against rendered over the last second, and how many seconds have been seen. */
+    private double achievedRatio = 1.0d;
+    private int ratioSamples;
     /** Whether the policy has engaged once since these resources were built. */
     private boolean everEngaged;
     private long staleReportAt;
@@ -1067,7 +1070,20 @@ public final class VulkanPresenter implements AutoCloseable {
             interpolationOverrunNanos = 0L;
             overrun = 0L;
         }
+        if (stoodDown && now - stoodDownAt > RETRY_AFTER_NANOS) {
+            // The same expiry for the delivery evidence: whatever was stealing the GPU may
+            // be gone, and the only way to find out is to try again.
+            ratioSamples = 0;
+            achievedRatio = 1.0d;
+        }
         boolean fits = overrunSamples < 8 || overrun < period / 10L;
+        // And whether any of it is reaching the screen. Fitting inside a rendered frame is
+        // not the same as being shown: under contention from outside the game the schedule
+        // stops matching where rendered frames land and the generated ones are cancelled as
+        // fast as they are made. A few seconds of that is a scene changing; a persistent
+        // ratio near one means the work is pure waste.
+        boolean reaching = !generating || ratioSamples < 4
+                || achievedRatio > 1.0d + (multiplier - 1) * 0.25d;
         // A frame shown above the refresh rate is never scanned out, so within a
         // twentieth of it there is nothing left to gain.
         long target = refreshPeriodNanos();
@@ -1075,7 +1091,7 @@ public final class VulkanPresenter implements AutoCloseable {
         // An unmeasured cost is a reason to try, not a reason to refuse: the only way to
         // learn it is to interpolate once. The refresh test has already excluded the case
         // where trying is pointless, so the trial can only happen where it might pay.
-        boolean wanted = multiplier > 1 && roomToShow && fits;
+        boolean wanted = multiplier > 1 && roomToShow && fits && reaching;
         if (wanted == generating) {
             conditionsHeldSince = 0L;
             return generating;
@@ -1200,6 +1216,28 @@ public final class VulkanPresenter implements AutoCloseable {
         if (reflex != null) {
             reflex.bind(swapchain);
         }
+    }
+
+    /**
+     * What the last second of generating actually delivered, shown against rendered.
+     * <p>
+     * The engagement rule measures whether the graph fits inside a rendered frame, and it
+     * can be perfectly right about that while every generated frame is thrown away. Under
+     * load from outside the game - another application on the same GPU - the rendered
+     * period stops being steady, the schedule stops matching where frames land, and each
+     * batch collides with the next rendered frame, which cancels its generated frame by
+     * design. Measured with a second game running: 827 cancellations in thirty seconds and
+     * a ratio of 1.26, ending at a flat 44 shown for 44 rendered.
+     * <p>
+     * That is the worst of both: the interpolation costs its GPU time and reaches nobody.
+     * Better to stand aside and give the frames back whole.
+     */
+    void noteAchievedRatio(long shown, long rendered) {
+        if (rendered <= 0L) {
+            return;
+        }
+        achievedRatio = (double) shown / (double) rendered;
+        ratioSamples = Math.min(ratioSamples + 1, 8);
     }
 
     void noteRenderedFrame() {

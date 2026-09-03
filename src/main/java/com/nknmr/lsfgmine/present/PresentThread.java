@@ -711,6 +711,9 @@ final class PresentThread implements AutoCloseable {
         long dropped = owner.droppedTotal();
         long rebuilds = owner.rebuildTotal();
         double jitterMs = jitterMin == Long.MAX_VALUE ? 0.0d : (jitterMax - jitterMin) / 1_000_000.0d;
+        if (lastInterpolate) {
+            owner.noteAchievedRatio(shown - shownAtReport, rendered - renderedAtReport);
+        }
         LSFGMine.LOGGER.info(
                 "Present pacing: shown={}, rendered={}, multiplier={}, step={} ms, jitter={} ms, "
                         + "dropped={}, swapchain rebuilds={}, planned={} gen, outputStep={} ms, "
