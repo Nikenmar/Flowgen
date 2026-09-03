@@ -88,7 +88,7 @@ public final class LsfgConfig {
         validation = readBoolean(properties, KEY_VALIDATION, false);
         dumpFrames = clamp(readInt(properties, KEY_DUMP_FRAMES, 0), 0, 16);
         String mode = properties.getProperty(KEY_LOW_LATENCY, "off").trim().toLowerCase(java.util.Locale.ROOT);
-        lowLatency = mode.equals("on") || mode.equals("boost") ? mode : "off";
+        lowLatency = mode.equals("on") || mode.equals("boost") || mode.equals("always") ? mode : "off";
     }
 
     public static synchronized void save() {
@@ -166,7 +166,7 @@ public final class LsfgConfig {
     public static synchronized void setLowLatency(String value) {
         load();
         String mode = value == null ? "off" : value.trim().toLowerCase(java.util.Locale.ROOT);
-        lowLatency = mode.equals("on") || mode.equals("boost") ? mode : "off";
+        lowLatency = mode.equals("on") || mode.equals("boost") || mode.equals("always") ? mode : "off";
     }
 
     public static synchronized void setHdr(boolean value) {

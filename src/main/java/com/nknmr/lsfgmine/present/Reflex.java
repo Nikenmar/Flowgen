@@ -113,7 +113,13 @@ public final class Reflex {
         if (swapchain == 0L) {
             return;
         }
-        String mode = generating ? "off" : LsfgConfig.lowLatency();
+        // "always" is the setting that says: pace me even while generating. It exists so
+        // the trade can be judged in the configuration someone actually plays in rather
+        // than argued about - measured here, both on cost roughly four times as many
+        // cancelled frames for a latency win nobody could feel, but that was one machine
+        // and one scene.
+        String configured = LsfgConfig.lowLatency();
+        String mode = generating && !configured.equals("always") ? "off" : configured;
         if (mode.equals(appliedMode)) {
             return;
         }

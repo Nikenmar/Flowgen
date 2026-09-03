@@ -20,5 +20,6 @@
   "lsfgmine.options.low_latency.tooltip": "Придерживает кадр, пока видеокарта не будет к нему готова, — ввод ждёт за меньшей очередью работы. Сам выключается, пока идёт генерация кадров: они задают темп с разных сторон и мешают друг другу.",
   "lsfgmine.options.low_latency.off": "Выкл",
   "lsfgmine.options.low_latency.on": "Вкл",
-  "lsfgmine.options.low_latency.boost": "Вкл + Boost"
+  "lsfgmine.options.low_latency.boost": "Вкл + Boost",
+  "lsfgmine.options.low_latency.always": "Вкл, даже при генерации"
 }
