@@ -467,7 +467,9 @@ final class PresentThread implements AutoCloseable {
             VkUtil.check(vkResetFences(context.device(), frame.fence()), "vkResetFences");
             VkUtil.check(vkQueueSubmit(context.queue(), submit, frame.fence()), "vkQueueSubmit (present blit)");
         }
-        return present(imageIndex, frame.renderFinished());
+        boolean shown = present(imageIndex, frame.renderFinished());
+        owner.finishFrameDumpIfReady();
+        return shown;
     }
 
     private void presentSolid(PresentJob job) {

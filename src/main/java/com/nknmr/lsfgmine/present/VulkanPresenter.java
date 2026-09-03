@@ -105,6 +105,7 @@ public final class VulkanPresenter implements AutoCloseable {
     private LsfgGraph lsfgGraph;
     private final List<VkImage2D> generatedOutputs = new ArrayList<>();
     private final List<VkImage2D> composedOutputs = new ArrayList<>();
+    private FrameDump frameDump;
     /**
      * One composite per generated frame per history parity.
      * <p>
@@ -498,6 +499,19 @@ public final class VulkanPresenter implements AutoCloseable {
                     VkImage2D.create(context, width, height, FrameImage.FORMAT),
                     VkImage2D.create(context, width, height, FrameImage.FORMAT)
             };
+            int dumpFrames = LsfgConfig.dumpFrames();
+            if (dumpFrames > 0) {
+                if (LsfgConfig.presentTest().isEmpty()) {
+                    try {
+                        frameDump = FrameDump.create(context, width, height, dumpFrames);
+                    } catch (Throwable throwable) {
+                        LSFGMine.LOGGER.error("Could not arm the debug frame dump", throwable);
+                    }
+                } else {
+                    LSFGMine.LOGGER.warn(
+                            "debug_dump_frames is ignored while debug_present_test is active");
+                }
+            }
             buildFrameGeneration(width, height, multiplier);
         } catch (Throwable throwable) {
             LSFGMine.LOGGER.error("Could not allocate the {}x{} frame transport", width, height, throwable);
@@ -642,6 +656,14 @@ public final class VulkanPresenter implements AutoCloseable {
             MemoryStack stack, VkCommandBuffer commandBuffer, VkSwapchain swapchain,
             PresentJob job, int step, int totalSteps, int imageIndex) {
         VkImage2D source = choosePresentedImage(stack, commandBuffer, job, step, totalSteps);
+        if (frameDump != null) {
+            boolean generated = job.interpolate() && step < totalSteps - 1;
+            float timestep = generated && step < job.timesteps().length
+                    ? job.timesteps()[step] : 1.0f;
+            frameDump.record(
+                    stack, commandBuffer, source, generated, job.frameSequence(),
+                    timestep, job.periodNanos());
+        }
         long swapchainImage = swapchain.image(imageIndex);
         transition(
                 stack, commandBuffer, swapchainImage,
@@ -814,6 +836,12 @@ public final class VulkanPresenter implements AutoCloseable {
     void reportProbe() {
         if (lsfgGraph != null && !generatedOutputs.isEmpty()) {
             ChainProbe.report(context, lsfgGraph, generatedOutputs.get(0));
+        }
+    }
+
+    void finishFrameDumpIfReady() {
+        if (frameDump != null && frameDump.ready()) {
+            frameDump.finish();
         }
     }
 
@@ -1036,6 +1064,10 @@ public final class VulkanPresenter implements AutoCloseable {
 
     private void destroyCapture() {
         imagesInitialised = false;
+        if (frameDump != null) {
+            frameDump.close();
+            frameDump = null;
+        }
         if (worldCapture != null) {
             worldCapture.close();
             worldCapture = null;

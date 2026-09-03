@@ -39,6 +39,7 @@ public final class LsfgConfig {
     private static final String KEY_DLL_PATH = "lossless_dll_path";
     private static final String KEY_PRESENT_TEST = "debug_present_test";
     private static final String KEY_VALIDATION = "debug_validation";
+    private static final String KEY_DUMP_FRAMES = "debug_dump_frames";
 
     public static final int MIN_MULTIPLIER = 2;
     public static final int MAX_MULTIPLIER = 4;
@@ -55,6 +56,7 @@ public final class LsfgConfig {
     private static String dllPath = "";
     private static String presentTest = "";
     private static boolean validation;
+    private static int dumpFrames;
 
     private LsfgConfig() {
     }
@@ -82,6 +84,7 @@ public final class LsfgConfig {
         dllPath = properties.getProperty(KEY_DLL_PATH, "").trim();
         presentTest = properties.getProperty(KEY_PRESENT_TEST, "").trim();
         validation = readBoolean(properties, KEY_VALIDATION, false);
+        dumpFrames = clamp(readInt(properties, KEY_DUMP_FRAMES, 0), 0, 16);
     }
 
     public static synchronized void save() {
@@ -94,6 +97,7 @@ public final class LsfgConfig {
         properties.setProperty(KEY_DLL_PATH, dllPath);
         properties.setProperty(KEY_PRESENT_TEST, presentTest);
         properties.setProperty(KEY_VALIDATION, Boolean.toString(validation));
+        properties.setProperty(KEY_DUMP_FRAMES, Integer.toString(dumpFrames));
         try {
             Path parent = FILE.getParent();
             if (parent != null) {
@@ -192,6 +196,12 @@ public final class LsfgConfig {
     public static synchronized boolean validation() {
         load();
         return validation;
+    }
+
+    /** Number of exact presented sources to dump once, or zero when disabled. */
+    public static synchronized int dumpFrames() {
+        load();
+        return dumpFrames;
     }
 
     private static boolean readBoolean(Properties properties, String key, boolean fallback) {
