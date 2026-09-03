@@ -51,6 +51,7 @@ public final class Reflex {
 
     private long swapchain;
     private boolean generating;
+    private int intervalUs;
     private long renderedFrames;
     private long sleepValue;
     private String appliedMode = "";
@@ -108,6 +109,30 @@ public final class Reflex {
         }
     }
 
+    /**
+     * The cadence the present thread is scheduling against, in microseconds.
+     * <p>
+     * This is the parameter that decides whether the two pacers cooperate or fight. Left at
+     * zero, Reflex holds the render thread to whatever it makes of the GPU's readiness,
+     * while the present thread lays its presents on a grid measured from the rendered
+     * period - two rhythms, independently derived, beating against each other. Given the
+     * period, Reflex enforces the same cadence the grid assumes, and the frame arrives
+     * where the schedule already expected it.
+     * <p>
+     * Only re-applied when the period has moved by more than a twentieth, because setting
+     * the sleep mode is a call into the driver and the estimate wobbles by a little on
+     * every frame.
+     */
+    public void setInterval(long periodNanos) {
+        int wanted = (int) Math.max(0L, periodNanos / 1_000L);
+        if (wanted == 0 || Math.abs(wanted - intervalUs) * 20 < Math.max(1, intervalUs)) {
+            return;
+        }
+        intervalUs = wanted;
+        appliedMode = "";
+        apply();
+    }
+
     /** Re-reads the setting and tells the driver, only when it has actually changed. */
     public void apply() {
         if (swapchain == 0L) {
@@ -125,7 +150,11 @@ public final class Reflex {
         }
         appliedMode = mode;
         boolean enabled = !mode.equals("off");
-        int result = api.setSleepMode(swapchain, enabled, mode.equals("boost"), 0);
+        // The interval is handed over only while generating, which is the only time this
+        // mod is imposing a cadence of its own for Reflex to agree with. Free-running
+        // frames want no floor at all.
+        int result = api.setSleepMode(
+                swapchain, enabled, mode.equals("boost"), generating ? intervalUs : 0);
         if (result != 0) {
             LSFGMine.LOGGER.warn("Reflex refused the sleep mode: {}", result);
             swapchain = 0L;

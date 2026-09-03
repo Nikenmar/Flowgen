@@ -398,6 +398,11 @@ public final class VulkanPresenter implements AutoCloseable {
         // leaving the world entirely makes the old rate meaningless.
         if (client.level != null) {
             pacer.sample(capturedAt);
+            if (reflex != null) {
+                // Tell Reflex the cadence this thread is scheduling against, so the two
+                // pacers agree on a rhythm instead of each deriving one.
+                reflex.setInterval(pacer.periodNanos());
+            }
         } else {
             pacer.reset();
         }
