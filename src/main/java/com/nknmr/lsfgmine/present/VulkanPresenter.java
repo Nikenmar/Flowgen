@@ -185,6 +185,32 @@ public final class VulkanPresenter implements AutoCloseable {
         if (pendingClaim != null) {
             return worldGlBuffer();
         }
+        if (width <= 0 || height <= 0) {
+            return 0;
+        }
+
+        // The resources come first, before the test below, and that order is the whole
+        // point rather than a tidy-up.
+        //
+        // The world is only captured while a graph exists to interpolate it, and the graph
+        // is built here. Testing for the capture before building meant that a presenter
+        // starting fresh inside a world could never start at all: no graph, so nothing
+        // captured, so this returned before the line that would have built the graph, on
+        // every frame forever. The only way out was the one condition the test also asks
+        // for - no level - so it came back on the title screen and nowhere else.
+        //
+        // That is what happened when the frame generation box was unticked and ticked
+        // again in a world. The takeover was torn down and built again, the log said it was
+        // presenting through Vulkan, and then nothing: not one paced frame until the world
+        // was left. It also explains a resize behaving the same way.
+        int multiplier = Math.max(1, LsfgConfig.multiplier());
+        if (worldCapture == null || !worldCapture.matches(width, height)
+                || resourceMultiplier != multiplier) {
+            recreateCapture(width, height, multiplier);
+        }
+        if (worldCapture == null || finalCapture == null || history == null) {
+            return 0;
+        }
         // A frame is claimed once, where the world is captured. If that did not happen -
         // the worker was still busy with the last batch when the world was drawn - then
         // there is nothing to interpolate this frame, and taking the slot now would put an
@@ -196,18 +222,6 @@ public final class VulkanPresenter implements AutoCloseable {
         // free a moment later, so the mod presented every frame and generated none of them,
         // and said 1.0x while doing it.
         if (!forWorldCapture && Minecraft.getInstance().level != null && !worldCaptured) {
-            return 0;
-        }
-        if (width <= 0 || height <= 0) {
-            return 0;
-        }
-
-        int multiplier = Math.max(1, LsfgConfig.multiplier());
-        if (worldCapture == null || !worldCapture.matches(width, height)
-                || resourceMultiplier != multiplier) {
-            recreateCapture(width, height, multiplier);
-        }
-        if (worldCapture == null || finalCapture == null || history == null) {
             return 0;
         }
         ensurePresentThread(true, multiplier);
