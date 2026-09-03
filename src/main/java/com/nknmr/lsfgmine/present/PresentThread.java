@@ -354,10 +354,20 @@ final class PresentThread implements AutoCloseable {
         // second cancelled - which is felt as the picture not being as smooth as the
         // latency it costs.
         //
-        // Capping the lead at one output interval keeps what the anchor is for, which is
-        // stopping two batches from overlapping, and drops what it was doing by accident.
+        // Capping the lead keeps what the anchor is for, which is carrying an even cadence
+        // across pairs, and drops what it was doing by accident.
+        //
+        // A quarter of an interval, not a whole one. A whole one was still too generous:
+        // the batch could start a full step late, which puts its real frame a step and a
+        // half after the pair began while the next rendered frame arrives at two steps -
+        // and the collision cancels the generated frame. Measured with a shader pack after
+        // capping at a whole interval: jitter 1.5 to 7.8 ms against a 6.9 ms step, with one
+        // to three frames a second still cancelled. Two batches cannot overlap in any case,
+        // because this runs on one thread and a batch is only begun when a job is in hand;
+        // the anchor is only here to stop the cadence resetting at every pair.
         long startedAt = System.nanoTime();
-        long base = Math.max(startedAt, Math.min(previousRealTarget, startedAt + stepNanos));
+        long lead = Math.max(1L, stepNanos / 4L);
+        long base = Math.max(startedAt, Math.min(previousRealTarget, startedAt + lead));
         int last = outputs - 1;
         for (int step = 0; step < outputs; step++) {
             // A newer rendered frame cancels the rest of this batch - but never the real
