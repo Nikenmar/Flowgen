@@ -54,6 +54,12 @@ public final class Reflex {
     private long renderedFrames;
     private long sleepValue;
     private String appliedMode = "";
+    /** What the sleep actually costs, which is the one number that settles where time goes. */
+    private long sleepNanosTotal;
+    private long sleepNanosWorst;
+    private int sleepCount;
+    private int sleepTimeouts;
+    private long reportAt;
 
     private Reflex(VkContext context, NvLowLatency api, TimelineSemaphore sleepSignal) {
         this.context = context;
@@ -189,7 +195,32 @@ public final class Reflex {
         if (api.sleep(swapchain, sleepSignal.handle(), value) != 0) {
             return id;
         }
-        sleepSignal.await(value, 100_000_000L);
+        // Timed, because five attempts at this feature have each been a guess. If the
+        // rendered rate falls when Reflex is on, either this wait is where the time goes or
+        // it is not, and no amount of reasoning about markers settles which.
+        long waitedFrom = System.nanoTime();
+        boolean signalled = sleepSignal.await(value, 100_000_000L);
+        long waited = System.nanoTime() - waitedFrom;
+        sleepNanosTotal += waited;
+        sleepNanosWorst = Math.max(sleepNanosWorst, waited);
+        sleepCount++;
+        if (!signalled) {
+            sleepTimeouts++;
+        }
+        long now = System.nanoTime();
+        if (reportAt == 0L) {
+            reportAt = now + 1_000_000_000L;
+        } else if (now >= reportAt) {
+            reportAt = now + 1_000_000_000L;
+            LSFGMine.LOGGER.info(
+                    "Reflex sleep: {} frames, {} ms average, {} ms worst, {} timed out",
+                    sleepCount, sleepNanosTotal / Math.max(1, sleepCount) / 1.0e6,
+                    sleepNanosWorst / 1.0e6, sleepTimeouts);
+            sleepNanosTotal = 0L;
+            sleepNanosWorst = 0L;
+            sleepCount = 0;
+            sleepTimeouts = 0;
+        }
         return id;
     }
 
