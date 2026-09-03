@@ -126,11 +126,21 @@ final class FramePacer {
         int generated = Math.min(maxGenerated, Math.max(0, generatedFor(period, outputStep)));
         float[] timesteps = new float[generated];
         long[] offsets = new long[generated];
+        // Spaced by the output interval from the start of the pair, so the batch closes one
+        // interval before the pair does. Putting the real frame at the pair's end instead
+        // schedules it for the very moment the next rendered frame arrives, and the arrival
+        // of that frame cancels what is left of this batch - which shows up as
+        // interpolation coming and going and a ratio between one and two.
+        //
+        // Where a generated frame is shown and what it depicts are separate: it is
+        // displayed first and depicts the halfway point, because both frames it sits
+        // between were captured before the batch began.
+        long step = period / (generated + 1);
         for (int i = 0; i < generated; i++) {
             timesteps[i] = (float) (i + 1) / (float) (generated + 1);
-            offsets[i] = period * (i + 1) / (generated + 1);
+            offsets[i] = (long) i * step;
         }
-        return new Plan(generated, timesteps, offsets, period);
+        return new Plan(generated, timesteps, offsets, (long) generated * step);
     }
 
     /** How many frames fit between a pair at this output interval, one of them being real. */
