@@ -34,12 +34,17 @@ record PresentJob(
         boolean maskOnly,
         boolean screenOpen,
         boolean reportProbe,
-        boolean solidColour
+        boolean solidColour,
+        /**
+         * The frame id Reflex knows this rendered frame by, carried unchanged to the real
+         * present so the markers and the present describe one frame rather than several.
+         */
+        long presentId
 ) {
     static PresentJob solid(long epoch, long capturedAtNanos) {
         return new PresentJob(
                 epoch, capturedAtNanos, 0, 0, false, false, 1,
-                FramePacer.DEFAULT_PERIOD_NANOS, FramePacer.DEFAULT_PERIOD_NANOS, new float[0], new long[0], 0, FramePacer.DEFAULT_PERIOD_NANOS, -1, -1, -1, false, false, false, false, true
+                FramePacer.DEFAULT_PERIOD_NANOS, FramePacer.DEFAULT_PERIOD_NANOS, new float[0], new long[0], 0, FramePacer.DEFAULT_PERIOD_NANOS, -1, -1, -1, false, false, false, false, true, 0L
         );
     }
 }

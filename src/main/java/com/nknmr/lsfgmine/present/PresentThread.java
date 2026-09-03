@@ -10,6 +10,7 @@
 package com.nknmr.lsfgmine.present;
 
 import com.nknmr.lsfgmine.LSFGMine;
+import com.nknmr.lsfgmine.vulkan.NvLowLatency;
 import com.nknmr.lsfgmine.vulkan.TimelineSemaphore;
 import com.nknmr.lsfgmine.vulkan.VkContext;
 import com.nknmr.lsfgmine.vulkan.VkSwapchain;
@@ -207,6 +208,7 @@ final class PresentThread implements AutoCloseable {
             outOfDate = true;
             return;
         }
+        owner.bindReflex(swapchain.handle());
         frameRing = new FrameRing(context, Math.max(1, swapchain.imageCount()));
         if (captures) {
             // The timeline is what orders the one compute submission against the blits that
@@ -528,7 +530,13 @@ final class PresentThread implements AutoCloseable {
             VkUtil.check(vkResetFences(context.device(), frame.fence()), "vkResetFences");
             VkUtil.check(vkQueueSubmit(context.queue(), submit, frame.fence()), "vkQueueSubmit (present blit)");
         }
-        boolean shown = present(imageIndex, frame.renderFinished());
+        // The real frame keeps the id the render thread gave it; each generated frame of
+        // the batch takes one from the room reserved below it, since it is shown first and
+        // depicts an earlier instant.
+        boolean isReal = step == totalSteps - 1;
+        long presentId = job.presentId() == 0L ? 0L
+                : (isReal ? job.presentId() : Reflex.generatedId(job.presentId(), step));
+        boolean shown = present(imageIndex, frame.renderFinished(), presentId, !isReal);
         owner.finishFrameDumpIfReady();
         return shown;
     }
@@ -596,7 +604,31 @@ final class PresentThread implements AutoCloseable {
     }
 
     private boolean present(int imageIndex, long semaphore) {
-        if (!swapchain.present(imageIndex, semaphore)) {
+        return present(imageIndex, semaphore, 0L, false);
+    }
+
+    /**
+     * Presents one frame under its own id, with the markers that name it.
+     * <p>
+     * The present markers belong here rather than on the render thread, because this is
+     * where the present actually happens. A generated frame is marked out of band: it is
+     * not a frame the game rendered, and letting Reflex take it for one would have the
+     * driver pacing the game against a cadence the game is not producing.
+     */
+    private boolean present(int imageIndex, long semaphore, long presentId, boolean generated) {
+        Reflex reflex = owner.reflex();
+        if (reflex != null && presentId != 0L) {
+            reflex.mark(presentId, generated
+                    ? NvLowLatency.MARKER_OUT_OF_BAND_PRESENT_START
+                    : NvLowLatency.MARKER_PRESENT_START);
+        }
+        boolean ok = swapchain.present(imageIndex, semaphore, presentId);
+        if (reflex != null && presentId != 0L) {
+            reflex.mark(presentId, generated
+                    ? NvLowLatency.MARKER_OUT_OF_BAND_PRESENT_END
+                    : NvLowLatency.MARKER_PRESENT_END);
+        }
+        if (!ok) {
             outOfDate = true;
             accepting = false;
             return false;

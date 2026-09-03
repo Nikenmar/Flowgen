@@ -1,0 +1,160 @@
+/*
+ * LSFGMine - Lossless Scaling frame generation inside Minecraft.
+ * Copyright (C) 2026 nknmr
+ *
+ * This program is free software: you can redistribute it and/or modify it under
+ * the terms of the GNU General Public License as published by the Free Software
+ * Foundation, either version 3 of the License, or (at your option) any later
+ * version.
+ */
+package com.nknmr.lsfgmine.present;
+
+import com.nknmr.lsfgmine.LSFGMine;
+import com.nknmr.lsfgmine.config.LsfgConfig;
+import com.nknmr.lsfgmine.vulkan.NvLowLatency;
+import com.nknmr.lsfgmine.vulkan.TimelineSemaphore;
+import com.nknmr.lsfgmine.vulkan.VkContext;
+
+/**
+ * NVIDIA Reflex over the swapchain this mod already owns.
+ * <p>
+ * Reflex is a pacing agreement between the game and the driver. The game says where in its
+ * frame it is, the driver answers by holding the render thread back until the GPU is
+ * actually ready for the next one, and the queue of work waiting ahead of any given frame
+ * stops growing. What reaches the screen is unchanged; what changes is how long a button
+ * press waits behind work already submitted.
+ * <p>
+ * It cannot shorten the half a rendered period this mod holds the real frame back by while
+ * generating. That delay is what makes room for a generated frame and no low-latency mode
+ * refunds it. Reflex removes the queue in front of the frame, not the frame's own place in
+ * the schedule.
+ * <p>
+ * <b>Frame ids.</b> Every present carries one, and the markers carry the same id, or the
+ * driver is measuring several frames and calling them one. Rendered frames take ids on a
+ * stride so the generated frames of a batch have room immediately below the real frame they
+ * close - they are shown first and depict an earlier instant, so their ids belong there
+ * too. Generated presents are marked out of band, which tells Reflex they are not frames
+ * the game rendered and must not be taken for the game's cadence.
+ * <p>
+ * <b>Threads.</b> The simulation and render-submit markers belong to Minecraft's render
+ * thread, which is where the game actually simulates and submits. The present markers
+ * belong to the present thread, which is where the present actually happens. That split is
+ * what the extension expects; the markers name the frame, not the thread.
+ */
+public final class Reflex {
+    /** Ids per rendered frame, leaving room beneath each for its generated frames. */
+    private static final long STRIDE = 16L;
+
+    private final VkContext context;
+    private final NvLowLatency api;
+    private final TimelineSemaphore sleepSignal;
+
+    private long swapchain;
+    private long renderedFrames;
+    private long sleepValue;
+    private String appliedMode = "";
+
+    private Reflex(VkContext context, NvLowLatency api, TimelineSemaphore sleepSignal) {
+        this.context = context;
+        this.api = api;
+        this.sleepSignal = sleepSignal;
+    }
+
+    /** Null when the driver has no low-latency extension, which is an ordinary outcome. */
+    public static Reflex create(VkContext context) {
+        NvLowLatency api = context.lowLatency();
+        if (api == null) {
+            return null;
+        }
+        TimelineSemaphore signal = TimelineSemaphore.create(context);
+        if (signal == null) {
+            return null;
+        }
+        return new Reflex(context, api, signal);
+    }
+
+    /**
+     * Binds to a swapchain and applies the configured mode. Called again after a rebuild,
+     * because latency state belongs to the swapchain and does not survive one.
+     */
+    public void bind(long newSwapchain) {
+        swapchain = newSwapchain;
+        appliedMode = "";
+        apply();
+    }
+
+    /** Re-reads the setting and tells the driver, only when it has actually changed. */
+    public void apply() {
+        if (swapchain == 0L) {
+            return;
+        }
+        String mode = LsfgConfig.lowLatency();
+        if (mode.equals(appliedMode)) {
+            return;
+        }
+        appliedMode = mode;
+        boolean enabled = !mode.equals("off");
+        int result = api.setSleepMode(swapchain, enabled, mode.equals("boost"), 0);
+        if (result != 0) {
+            LSFGMine.LOGGER.warn("Reflex refused the sleep mode: {}", result);
+            swapchain = 0L;
+            return;
+        }
+        LSFGMine.LOGGER.info("Reflex {}", enabled ? mode : "off");
+    }
+
+    /** Whether the driver is currently pacing us. */
+    public boolean active() {
+        return swapchain != 0L && !appliedMode.equals("off") && !appliedMode.isEmpty();
+    }
+
+    /**
+     * Opens a rendered frame: takes its id, then sleeps until the driver says to start.
+     * <p>
+     * Called from Minecraft's render thread before it samples input, which is the whole
+     * point - the input that reaches the game is sampled after the wait rather than before
+     * it, so it is that much fresher by the time it is drawn.
+     *
+     * @return the present id for this rendered frame
+     */
+    public long beginFrame() {
+        long id = ++renderedFrames * STRIDE;
+        if (!active()) {
+            return id;
+        }
+        // The sleep does not block here: it asks the driver to signal the semaphore, and
+        // the wait is ours. Waiting outside any lock the present path takes matters,
+        // because this is the one call in the whole path that is meant to be slow.
+        long value = ++sleepValue;
+        if (api.sleep(swapchain, sleepSignal.handle(), value) != 0) {
+            return id;
+        }
+        sleepSignal.await(value, 100_000_000L);
+        return id;
+    }
+
+    /** Marks a point in the rendered frame's life. Silent when Reflex is off. */
+    public void mark(long presentId, int marker) {
+        if (active()) {
+            api.marker(swapchain, presentId, marker);
+        }
+    }
+
+    /**
+     * The id for one generated frame of the batch that closes at {@code realPresentId}.
+     * <p>
+     * Below the real frame's id, because a generated frame is shown first and depicts an
+     * earlier instant. The stride leaves room for more of them than the multiplier allows.
+     */
+    public static long generatedId(long realPresentId, int index) {
+        return realPresentId - STRIDE + 1L + index;
+    }
+
+    public void close() {
+        if (swapchain != 0L) {
+            api.setSleepMode(swapchain, false, false, 0);
+            swapchain = 0L;
+        }
+        sleepSignal.close();
+    }
+}

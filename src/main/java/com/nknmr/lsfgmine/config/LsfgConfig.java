@@ -39,6 +39,7 @@ public final class LsfgConfig {
     private static final String KEY_DLL_PATH = "lossless_dll_path";
     private static final String KEY_PRESENT_TEST = "debug_present_test";
     private static final String KEY_VALIDATION = "debug_validation";
+    private static final String KEY_LOW_LATENCY = "low_latency";
     private static final String KEY_DUMP_FRAMES = "debug_dump_frames";
 
     public static final int MIN_MULTIPLIER = 2;
@@ -57,6 +58,7 @@ public final class LsfgConfig {
     private static String presentTest = "";
     private static boolean validation;
     private static int dumpFrames;
+    private static String lowLatency = "off";
 
     private LsfgConfig() {
     }
@@ -85,6 +87,8 @@ public final class LsfgConfig {
         presentTest = properties.getProperty(KEY_PRESENT_TEST, "").trim();
         validation = readBoolean(properties, KEY_VALIDATION, false);
         dumpFrames = clamp(readInt(properties, KEY_DUMP_FRAMES, 0), 0, 16);
+        String mode = properties.getProperty(KEY_LOW_LATENCY, "off").trim().toLowerCase(java.util.Locale.ROOT);
+        lowLatency = mode.equals("on") || mode.equals("boost") ? mode : "off";
     }
 
     public static synchronized void save() {
@@ -98,6 +102,7 @@ public final class LsfgConfig {
         properties.setProperty(KEY_PRESENT_TEST, presentTest);
         properties.setProperty(KEY_VALIDATION, Boolean.toString(validation));
         properties.setProperty(KEY_DUMP_FRAMES, Integer.toString(dumpFrames));
+        properties.setProperty(KEY_LOW_LATENCY, lowLatency);
         try {
             Path parent = FILE.getParent();
             if (parent != null) {
@@ -196,6 +201,20 @@ public final class LsfgConfig {
     public static synchronized boolean validation() {
         load();
         return validation;
+    }
+
+    /**
+     * NVIDIA Reflex: {@code off}, {@code on}, or {@code boost}.
+     * <p>
+     * Reflex holds the render thread back until the GPU is ready for it, so the queue of
+     * work waiting ahead of a frame stops growing. It does not shorten the half a rendered
+     * period the mod holds the real frame back by when generating - that is the price of
+     * having somewhere to put a generated frame. {@code boost} additionally keeps the GPU
+     * clocks up while the thread is held, which costs power for a little more consistency.
+     */
+    public static synchronized String lowLatency() {
+        load();
+        return lowLatency;
     }
 
     /** Number of exact presented sources to dump once, or zero when disabled. */

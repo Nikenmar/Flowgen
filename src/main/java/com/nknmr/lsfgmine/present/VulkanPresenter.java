@@ -142,6 +142,14 @@ public final class VulkanPresenter implements AutoCloseable {
      * writes nothing. Without this the pair looks fresh whatever is actually in the slots.
      */
     private final int[] historySequence = {-1, -1};
+    /**
+     * Reflex, and the id it gave this rendered frame.
+     * <p>
+     * Taken on the render thread where the frame begins and carried to the present thread
+     * unchanged, because the markers and the present have to name the same frame.
+     */
+    private Reflex reflex;
+    private long framePresentId;
     /** How many pairs were refused this second because a slot was stale. */
     private int stalePairs;
     /** Whether the policy has engaged once since these resources were built. */
@@ -414,7 +422,8 @@ public final class VulkanPresenter implements AutoCloseable {
                 multiplier, outputStep, pacer.periodNanos(),
                 plan.timesteps(), plan.offsets(), plan.generated(), plan.realOffset(),
                 generatedDiagnostic, probeDiagnostic, rawDiagnostic,
-                "real".equals(diagnostic), "mask".equals(diagnostic), screenOpen, reportProbe, false);
+                "real".equals(diagnostic), "mask".equals(diagnostic), screenOpen, reportProbe,
+                false, framePresentId);
 
         boolean signalled = false;
         try {
@@ -1142,6 +1151,44 @@ public final class VulkanPresenter implements AutoCloseable {
     void noteShownFrame() {
         shownFrames.incrementAndGet();
         shownFramesSinceRead.incrementAndGet();
+    }
+
+    /**
+     * Opens a rendered frame: its id, then the wait Reflex asks for.
+     * <p>
+     * The id is taken whether or not Reflex is on, because it costs nothing and keeps the
+     * job record uniform. The wait only happens when the driver is pacing us.
+     */
+    void reflexFrameStart() {
+        if (reflex == null) {
+            return;
+        }
+        framePresentId = reflex.beginFrame();
+        reflex.mark(framePresentId, com.nknmr.lsfgmine.vulkan.NvLowLatency.MARKER_SIMULATION_START);
+    }
+
+    /** Simulation over, rendering about to be submitted. */
+    void reflexRenderStart() {
+        if (reflex == null || framePresentId == 0L) {
+            return;
+        }
+        reflex.mark(framePresentId, com.nknmr.lsfgmine.vulkan.NvLowLatency.MARKER_SIMULATION_END);
+        reflex.mark(framePresentId, com.nknmr.lsfgmine.vulkan.NvLowLatency.MARKER_RENDERSUBMIT_START);
+    }
+
+    /** Reflex, or null when the driver has none. Read by the present thread. */
+    Reflex reflex() {
+        return reflex;
+    }
+
+    /** Latency state belongs to a swapchain, so it is re-applied after every rebuild. */
+    void bindReflex(long swapchain) {
+        if (reflex == null) {
+            reflex = Reflex.create(context);
+        }
+        if (reflex != null) {
+            reflex.bind(swapchain);
+        }
     }
 
     void noteRenderedFrame() {

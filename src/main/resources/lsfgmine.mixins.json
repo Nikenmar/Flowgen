@@ -7,6 +7,7 @@
     "FrameRateMixin",
     "GameRendererCaptureMixin",
     "MinecraftPresentMixin",
+    "MinecraftReflexMixin",
     "OptionsSubScreenAccessor",
     "RenderSystemSwapMixin",
     "VideoSettingsMixin",

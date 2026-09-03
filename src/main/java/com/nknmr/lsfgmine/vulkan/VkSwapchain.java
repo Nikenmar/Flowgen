@@ -455,6 +455,11 @@ public final class VkSwapchain implements AutoCloseable {
      * compare this value with {@code surfaceMinImageCount() + M}. If it is smaller, the
      * maximum safe effective multiplier is {@code imageCount() - surfaceMinImageCount()}.
      */
+    /** The raw handle, which the low-latency extension is addressed against. */
+    public long handle() {
+        return swapchain;
+    }
+
     public int imageCount() {
         return images.length;
     }

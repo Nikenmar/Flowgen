@@ -320,6 +320,25 @@ public final class Presentation {
      * Does nothing when the takeover is not engaged, and on frames where no world is drawn
      * it is simply never reached.
      */
+    /**
+     * The head of a rendered frame: take its id and let Reflex hold us until the GPU is
+     * ready. Called before the game samples input, which is where the latency is won.
+     */
+    public static void reflexFrameStart() {
+        VulkanPresenter active = presenter;
+        if (active != null) {
+            active.reflexFrameStart();
+        }
+    }
+
+    /** Simulation is done and its rendering is about to be submitted. */
+    public static void reflexRenderStart() {
+        VulkanPresenter active = presenter;
+        if (active != null) {
+            active.reflexRenderStart();
+        }
+    }
+
     public static void captureWorld() {
         VulkanPresenter active = presenter;
         if (active == null) {
