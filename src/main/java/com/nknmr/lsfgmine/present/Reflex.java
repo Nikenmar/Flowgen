@@ -51,7 +51,6 @@ public final class Reflex {
 
     private long swapchain;
     private boolean generating;
-    private int intervalUs;
     private long renderedFrames;
     private long sleepValue;
     private String appliedMode = "";
@@ -110,34 +109,22 @@ public final class Reflex {
     }
 
     /**
-     * The cadence the present thread is scheduling against, in microseconds.
+     * Was told the cadence the present thread schedules against. It must not be.
      * <p>
-     * This is the parameter that decides whether the two pacers cooperate or fight. Left at
-     * zero, Reflex holds the render thread to whatever it makes of the GPU's readiness,
-     * while the present thread lays its presents on a grid measured from the rendered
-     * period - two rhythms, independently derived, beating against each other. Given the
-     * period, Reflex enforces the same cadence the grid assumes, and the frame arrives
-     * where the schedule already expected it.
+     * {@code minimumIntervalUs} is not "hold this rhythm", it is the shortest a frame may
+     * be - a cap on the frame rate. Feeding it the measured period makes a ratchet: the
+     * pacer measures, this declares that measurement a floor, the driver enforces it, and
+     * the period can then never get shorter. One slow frame locks the rate down and it
+     * never comes back. Measured: engaged at 16.7 ms and settled at 20, eighty rendered
+     * frames a second becoming forty-nine, while the latency did improve - because what it
+     * had become was a frame rate limiter, and limiting the frame rate through Reflex
+     * genuinely does reduce latency. That is a real feature and it is not this one.
      * <p>
-     * Only re-applied when the period has moved by more than a twentieth, because setting
-     * the sleep mode is a call into the driver and the estimate wobbles by a little on
-     * every frame.
+     * Kept as a no-op rather than deleted so the mistake is not made again from the same
+     * reasoning. If a frame rate cap is ever wanted, it belongs to the player as a number
+     * they chose, never to a measurement of what the game is already doing.
      */
     public void setInterval(long periodNanos) {
-        // Nothing to tell the driver about a mode that is off, and this is called on every
-        // rendered frame. Saying it anyway meant a call into vkSetLatencySleepModeNV
-        // against the live swapchain several times a second for a disabled feature, in the
-        // middle of the presentation path.
-        if (LsfgConfig.lowLatency().equals("off")) {
-            return;
-        }
-        int wanted = (int) Math.max(0L, periodNanos / 1_000L);
-        if (wanted == 0 || Math.abs(wanted - intervalUs) * 20 < Math.max(1, intervalUs)) {
-            return;
-        }
-        intervalUs = wanted;
-        appliedMode = "";
-        apply();
     }
 
     /** Re-reads the setting and tells the driver, only when it has actually changed. */
@@ -160,8 +147,7 @@ public final class Reflex {
         // The interval is handed over only while generating, which is the only time this
         // mod is imposing a cadence of its own for Reflex to agree with. Free-running
         // frames want no floor at all.
-        int result = api.setSleepMode(
-                swapchain, enabled, mode.equals("boost"), generating ? intervalUs : 0);
+        int result = api.setSleepMode(swapchain, enabled, mode.equals("boost"), 0);
         if (result != 0) {
             LSFGMine.LOGGER.warn("Reflex refused the sleep mode: {}", result);
             swapchain = 0L;
