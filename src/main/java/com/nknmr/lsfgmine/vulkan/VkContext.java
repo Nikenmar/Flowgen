@@ -488,6 +488,21 @@ public final class VkContext implements AutoCloseable {
         }
     }
 
+    /**
+     * Nanoseconds per tick of the device's timestamp counter, or zero if it has none.
+     * <p>
+     * A timestamp query counts device ticks, and the tick is not a nanosecond on any real
+     * hardware. Without this the numbers are a ratio and not a duration.
+     */
+    public double timestampPeriodNanos() {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkPhysicalDeviceProperties properties = VkPhysicalDeviceProperties.malloc(stack);
+            vkGetPhysicalDeviceProperties(physicalDevice, properties);
+            return properties.limits().timestampComputeAndGraphics()
+                    ? properties.limits().timestampPeriod() : 0.0d;
+        }
+    }
+
     public VkInstance instance() {
         return instance;
     }

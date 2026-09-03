@@ -41,6 +41,16 @@ import static org.lwjgl.vulkan.VK10.vkEndCommandBuffer;
 import static org.lwjgl.vulkan.VK10.vkFreeCommandBuffers;
 import static org.lwjgl.vulkan.VK10.vkQueueSubmit;
 import static org.lwjgl.vulkan.VK10.vkResetCommandBuffer;
+import static org.lwjgl.vulkan.VK10.VK_QUERY_TYPE_TIMESTAMP;
+import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+import static org.lwjgl.vulkan.VK10.VK_QUERY_RESULT_64_BIT;
+import static org.lwjgl.vulkan.VK10.vkCreateQueryPool;
+import static org.lwjgl.vulkan.VK10.vkDestroyQueryPool;
+import static org.lwjgl.vulkan.VK10.vkCmdResetQueryPool;
+import static org.lwjgl.vulkan.VK10.vkCmdWriteTimestamp;
+import static org.lwjgl.vulkan.VK10.vkGetQueryPoolResults;
 import static org.lwjgl.vulkan.VK10.vkResetFences;
 import static org.lwjgl.vulkan.VK10.vkWaitForFences;
 import static org.lwjgl.vulkan.VK12.VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
@@ -77,6 +87,13 @@ final class PresentThread implements AutoCloseable {
     private FrameRing frameRing;
     private TimelineSemaphore timeline;
     private VkCommandBuffer computeCommandBuffer;
+    /** Two device timestamps around the interpolation, or zero when it has no counter. */
+    private long queryPool;
+    private double timestampPeriod;
+    private boolean queryPending;
+    private long graphNanosTotal;
+    private int graphSamples;
+    private long graphNanosWorst;
     private int effectiveMultiplier;
     private long timelineValue;
     private long previousRealTarget;
@@ -205,6 +222,7 @@ final class PresentThread implements AutoCloseable {
             }
             timeline = TimelineSemaphore.create(context);
             computeCommandBuffer = allocateCommandBuffer();
+            createGraphTimer();
             owner.initialiseOwnedImages();
         }
         effectiveMultiplier = Math.min(
@@ -297,7 +315,24 @@ final class PresentThread implements AutoCloseable {
                     .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
                     .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
             VkUtil.check(vkBeginCommandBuffer(computeCommandBuffer, begin), "vkBeginCommandBuffer");
+            // What the interpolation costs the device, which is the number the engagement
+            // rule cannot supply. Its wait above says only whether the graph finished
+            // before the game drew again, and by then the GPU has usually long since
+            // finished - so the wait is zero on a fast machine whatever the graph cost.
+            // These two ticks are the duration itself, and the timeline wait just above
+            // guarantees the previous pair's ticks are already readable.
+            if (queryPool != 0L) {
+                readGraphTime(stack);
+                vkCmdResetQueryPool(computeCommandBuffer, queryPool, 0, 2);
+                vkCmdWriteTimestamp(computeCommandBuffer,
+                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool, 0);
+            }
             owner.recordCompute(stack, computeCommandBuffer, job);
+            if (queryPool != 0L) {
+                vkCmdWriteTimestamp(computeCommandBuffer,
+                        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, 1);
+                queryPending = true;
+            }
             VkUtil.check(vkEndCommandBuffer(computeCommandBuffer), "vkEndCommandBuffer");
 
             // A non-solid job enters the cell only after OpenGL has signalled glFinished.
@@ -647,12 +682,12 @@ final class PresentThread implements AutoCloseable {
         LSFGMine.LOGGER.info(
                 "Present pacing: shown={}, rendered={}, multiplier={}, step={} ms, jitter={} ms, "
                         + "dropped={}, swapchain rebuilds={}, planned={} gen, outputStep={} ms, "
-                        + "period={} ms, interpolate={}, paced={}",
+                        + "period={} ms, interpolate={}, paced={}{}",
                 shown - shownAtReport, rendered - renderedAtReport, effectiveMultiplier,
                 stepNanos / 1_000_000.0d, jitterMs, dropped - droppedAtReport,
                 rebuilds - rebuildsAtReport, lastPlannedGenerated,
                 lastOutputStep / 1_000_000.0d, lastPeriod / 1_000_000.0d,
-                lastInterpolate, lastPaced
+                lastInterpolate, lastPaced, graphTimeReport()
         );
         shownAtReport = shown;
         renderedAtReport = rendered;
@@ -664,6 +699,10 @@ final class PresentThread implements AutoCloseable {
     }
 
     private void destroyVulkanState() {
+        if (queryPool != 0L) {
+            vkDestroyQueryPool(context.device(), queryPool, null);
+            queryPool = 0L;
+        }
         if (swapchain == null && frameRing == null && timeline == null && computeCommandBuffer == null) {
             return;
         }
@@ -709,4 +748,65 @@ final class PresentThread implements AutoCloseable {
     /** Opaque reservation token; only the presenter that acquired it may commit it. */
     record Claim(long epoch) {
     }
+    /**
+     * A pair of device timestamps around the interpolation.
+     * <p>
+     * Absent on hardware without a timestamp counter, in which case nothing is measured and
+     * nothing is logged. The counter counts device ticks rather than nanoseconds, so the
+     * period is needed to turn one into the other.
+     */
+    private void createGraphTimer() {
+        timestampPeriod = context.timestampPeriodNanos();
+        if (timestampPeriod <= 0.0d) {
+            return;
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            org.lwjgl.vulkan.VkQueryPoolCreateInfo info =
+                    org.lwjgl.vulkan.VkQueryPoolCreateInfo.calloc(stack)
+                            .sType(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO)
+                            .queryType(VK_QUERY_TYPE_TIMESTAMP)
+                            .queryCount(2);
+            long[] pool = new long[1];
+            if (vkCreateQueryPool(context.device(), info, null, pool) == 0) {
+                queryPool = pool[0];
+            }
+        }
+    }
+
+    /** Reads the previous pair's ticks, which the timeline wait has already guaranteed. */
+    private void readGraphTime(MemoryStack stack) {
+        if (!queryPending) {
+            return;
+        }
+        queryPending = false;
+        java.nio.LongBuffer results = stack.mallocLong(2);
+        int status = vkGetQueryPoolResults(
+                context.device(), queryPool, 0, 2, results, Long.BYTES, VK_QUERY_RESULT_64_BIT);
+        if (status != 0) {
+            return;
+        }
+        long ticks = results.get(1) - results.get(0);
+        if (ticks <= 0L) {
+            return;
+        }
+        long nanos = (long) (ticks * timestampPeriod);
+        graphNanosTotal += nanos;
+        graphSamples++;
+        graphNanosWorst = Math.max(graphNanosWorst, nanos);
+    }
+
+    /** What the interpolation cost the device this second, and the worst single pair. */
+    private String graphTimeReport() {
+        if (graphSamples == 0) {
+            return "";
+        }
+        String text = String.format(
+                ", graph=%.2f ms avg / %.2f ms worst",
+                graphNanosTotal / (double) graphSamples / 1.0e6, graphNanosWorst / 1.0e6);
+        graphNanosTotal = 0L;
+        graphSamples = 0;
+        graphNanosWorst = 0L;
+        return text;
+    }
+
 }
