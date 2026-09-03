@@ -111,7 +111,35 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
                         .setTooltip(Component.translatable("lsfgmine.options.hdr.tooltip"))
                         .setDefaultValue(false)
                         .setBinding(LsfgConfig::setHdr, LsfgConfig::hdr)
+                        .setStorageHandler(LsfgConfig::save))
+                // A range rather than an enum: the four modes are ordered - off, on, on
+                // with the clock boost, and on even while generating - and a slider over
+                // them needs nothing of Sodium's API beyond what the other options here
+                // already use.
+                .addOption(builder.createIntegerOption(id("low_latency"))
+                        .setName(Component.translatable("lsfgmine.options.low_latency"))
+                        .setTooltip(Component.translatable("lsfgmine.options.low_latency.tooltip"))
+                        .setRange(new Range(0, LOW_LATENCY_MODES.length - 1, 1))
+                        .setValueFormatter(value -> Component.translatable(
+                                "lsfgmine.options.low_latency." + LOW_LATENCY_MODES[value]))
+                        .setDefaultValue(0)
+                        .setBinding(
+                                value -> LsfgConfig.setLowLatency(LOW_LATENCY_MODES[value]),
+                                () -> indexOfLowLatency(LsfgConfig.lowLatency())
+                        )
                         .setStorageHandler(LsfgConfig::save));
+    }
+
+    /** In the order the slider walks them. */
+    private static final String[] LOW_LATENCY_MODES = {"off", "on", "boost", "always"};
+
+    private static int indexOfLowLatency(String mode) {
+        for (int i = 0; i < LOW_LATENCY_MODES.length; i++) {
+            if (LOW_LATENCY_MODES[i].equals(mode)) {
+                return i;
+            }
+        }
+        return 0;
     }
 
     private static int percent(double fraction) {
