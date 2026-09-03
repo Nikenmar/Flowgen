@@ -1028,8 +1028,18 @@ public final class VulkanPresenter implements AutoCloseable {
     private boolean stoodDown;
     /** When that happened, so the cost measurement that refused can be allowed to expire. */
     private long stoodDownAt;
-    /** How long a refusal on cost stands before the mod is allowed to try once more. */
+    /** Consecutive refusals, which lengthen the wait before the next attempt. */
+    private int refusalsInARow;
+    /**
+     * How long a refusal stands before the mod tries once more, and how far that backs off.
+     * <p>
+     * A fixed five seconds turns a condition that is not going away into a cycle: engage,
+     * fail, stand down, wait, engage again. Seen in a log as the multiplier flipping
+     * between one and two every few seconds, which is worse to look at than either state.
+     * Each refusal in a row doubles the wait, up to a minute, and one good spell clears it.
+     */
     private static final long RETRY_AFTER_NANOS = 5_000_000_000L;
+    private static final long RETRY_CEILING_NANOS = 60_000_000_000L;
 
     void noteInterpolationOverrun(long nanos) {
         if (nanos < 0L || nanos > 500_000_000L) {
@@ -1065,12 +1075,14 @@ public final class VulkanPresenter implements AutoCloseable {
         // retry that overruns is measured again within a handful of frames and stands down
         // again, so the worst this costs is one interpolated frame every several seconds.
         long now = System.nanoTime();
-        if (stoodDown && overrunSamples > 0 && now - stoodDownAt > RETRY_AFTER_NANOS) {
+        long retryAfter = Math.min(RETRY_CEILING_NANOS,
+                RETRY_AFTER_NANOS << Math.min(4, Math.max(0, refusalsInARow - 1)));
+        if (stoodDown && overrunSamples > 0 && now - stoodDownAt > retryAfter) {
             overrunSamples = 0;
             interpolationOverrunNanos = 0L;
             overrun = 0L;
         }
-        if (stoodDown && now - stoodDownAt > RETRY_AFTER_NANOS) {
+        if (stoodDown && now - stoodDownAt > retryAfter) {
             // The same expiry for the delivery evidence: whatever was stealing the GPU may
             // be gone, and the only way to find out is to try again.
             ratioSamples = 0;
@@ -1131,6 +1143,7 @@ public final class VulkanPresenter implements AutoCloseable {
         generating = wanted;
         stoodDown = !wanted;
         stoodDownAt = now;
+        refusalsInARow = wanted ? 0 : refusalsInARow + 1;
         if (reflex != null) {
             reflex.setGenerating(wanted);
         }

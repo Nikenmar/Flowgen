@@ -124,6 +124,13 @@ public final class Reflex {
      * every frame.
      */
     public void setInterval(long periodNanos) {
+        // Nothing to tell the driver about a mode that is off, and this is called on every
+        // rendered frame. Saying it anyway meant a call into vkSetLatencySleepModeNV
+        // against the live swapchain several times a second for a disabled feature, in the
+        // middle of the presentation path.
+        if (LsfgConfig.lowLatency().equals("off")) {
+            return;
+        }
         int wanted = (int) Math.max(0L, periodNanos / 1_000L);
         if (wanted == 0 || Math.abs(wanted - intervalUs) * 20 < Math.max(1, intervalUs)) {
             return;
