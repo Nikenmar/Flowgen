@@ -389,7 +389,52 @@ public final class Presentation {
      * back before returning: this runs in the middle of Minecraft's frame, and its state
      * tracker assumes nothing else touched them.
      */
+    /**
+     * How long the readback itself costs the render thread, reported once a second.
+     * <p>
+     * This is the hole in every measurement so far. The waits that were timed - for the
+     * worker's submission, for a handoff slot - all read microseconds while the rendered
+     * rate collapsed, and that was taken as proof the mod was not blocking the game. But a
+     * driver that stalls does it inside the call, and glReadPixels is a call nothing timed.
+     * If the render thread is being held anywhere in this mod, it is here.
+     */
+    private static long readbackNanos;
+    private static int readbackCount;
+    private static long readbackWorst;
+    private static long readbackReportAt;
+
+    private static void reportReadback() {
+        long now = System.nanoTime();
+        if (readbackReportAt == 0L) {
+            readbackReportAt = now + 1_000_000_000L;
+            return;
+        }
+        if (now < readbackReportAt) {
+            return;
+        }
+        readbackReportAt = now + 1_000_000_000L;
+        LSFGMine.LOGGER.info(
+                "Frame readback: {} reads, {} ms total, {} ms worst",
+                readbackCount, readbackNanos / 1.0e6, readbackWorst / 1.0e6);
+        readbackNanos = 0L;
+        readbackCount = 0;
+        readbackWorst = 0L;
+    }
+
     private static void readIntoSharedBuffer(int sourceFramebuffer, int sharedBuffer, int width, int height) {
+        long startedAt = System.nanoTime();
+        try {
+            readIntoSharedBufferTimed(sourceFramebuffer, sharedBuffer, width, height);
+        } finally {
+            long took = System.nanoTime() - startedAt;
+            readbackNanos += took;
+            readbackWorst = Math.max(readbackWorst, took);
+            readbackCount++;
+            reportReadback();
+        }
+    }
+
+    private static void readIntoSharedBufferTimed(int sourceFramebuffer, int sharedBuffer, int width, int height) {
         int previousRead = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
         int previousPackBuffer = GL11.glGetInteger(GL21.GL_PIXEL_PACK_BUFFER_BINDING);
         int previousAlignment = GL11.glGetInteger(GL11.GL_PACK_ALIGNMENT);
