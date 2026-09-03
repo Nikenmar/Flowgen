@@ -43,6 +43,7 @@ public final class LsfgOptionsScreen extends OptionsSubScreen {
         this.list.addBig(enabledOption());
         this.list.addSmall(multiplierOption(), flowScaleOption());
         this.list.addSmall(performanceOption(), hdrOption());
+        this.list.addSmall(lowLatencyOption(), null);
     }
 
     private static OptionInstance<Boolean> enabledOption() {
@@ -105,6 +106,30 @@ public final class LsfgOptionsScreen extends OptionsSubScreen {
                 LsfgConfig.performance(),
                 value -> {
                     LsfgConfig.setPerformance(value);
+                    LsfgConfig.save();
+                }
+        );
+    }
+
+    /**
+     * NVIDIA Reflex, which runs only while frame generation is not.
+     * <p>
+     * The two pace the same thing from opposite ends and measurably fight, so the mod turns
+     * this off for itself whenever it is generating. The setting is what to do the rest of
+     * the time.
+     */
+    private static OptionInstance<String> lowLatencyOption() {
+        java.util.List<String> modes = java.util.List.of("off", "on", "boost");
+        return new OptionInstance<>(
+                "lsfgmine.options.low_latency",
+                OptionInstance.cachedConstantTooltip(
+                        Component.translatable("lsfgmine.options.low_latency.tooltip")),
+                (caption, value) -> Component.translatable(
+                        "lsfgmine.options.low_latency." + value),
+                new OptionInstance.Enum<>(modes, com.mojang.serialization.Codec.STRING),
+                LsfgConfig.lowLatency(),
+                value -> {
+                    LsfgConfig.setLowLatency(value);
                     LsfgConfig.save();
                 }
         );

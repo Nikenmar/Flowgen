@@ -162,6 +162,13 @@ public final class LsfgConfig {
         return hdr;
     }
 
+    /** {@code off}, {@code on} or {@code boost}; anything else is taken as off. */
+    public static synchronized void setLowLatency(String value) {
+        load();
+        String mode = value == null ? "off" : value.trim().toLowerCase(java.util.Locale.ROOT);
+        lowLatency = mode.equals("on") || mode.equals("boost") ? mode : "off";
+    }
+
     public static synchronized void setHdr(boolean value) {
         load();
         hdr = value;

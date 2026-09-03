@@ -15,5 +15,10 @@
   "lsfgmine.options.unavailable": "Unavailable on this system: %s",
   "lsfgmine.options.group": "Frame Generation",
   "lsfgmine.options.multiplier.tooltip": "How many frames are presented per frame the game renders. Higher multipliers need more headroom and add more interpolation artifacts.",
-  "lsfgmine.options.hdr.tooltip": "Shares frames as 16-bit floating point instead of 8-bit. Only useful on an HDR display."
+  "lsfgmine.options.hdr.tooltip": "Shares frames as 16-bit floating point instead of 8-bit. Only useful on an HDR display.",
+  "lsfgmine.options.low_latency": "NVIDIA Reflex",
+  "lsfgmine.options.low_latency.tooltip": "Holds the frame back until the GPU is ready for it, so input waits behind less queued work. Turns itself off while frame generation is running: the two pace the same thing from opposite ends and fight.",
+  "lsfgmine.options.low_latency.off": "Off",
+  "lsfgmine.options.low_latency.on": "On",
+  "lsfgmine.options.low_latency.boost": "On + Boost"
 }
