@@ -50,6 +50,7 @@ public final class Reflex {
     private final TimelineSemaphore sleepSignal;
 
     private long swapchain;
+    private boolean generating;
     private long renderedFrames;
     private long sleepValue;
     private String appliedMode = "";
@@ -83,12 +84,36 @@ public final class Reflex {
         apply();
     }
 
+    /**
+     * Says whether frame generation is running, which decides whether Reflex may pace.
+     * <p>
+     * The two do not belong on at once. Reflex holds the render thread back to align frame
+     * starts with the GPU; the present thread lays its presents on a grid measured from the
+     * rendered period. When Reflex moves where rendered frames land, that grid stops
+     * matching them, batches collide with the next frame, and the collision cancels the
+     * generated frame by design. Measured with both on: the jitter median went from 5.5 ms
+     * to 8.0 and the seconds free of cancellations from two in three to fewer than half.
+     * <p>
+     * And there is little to give up. What Reflex removes is the queue of work waiting
+     * ahead of a frame, which is worth a great deal when frames run free and the queue
+     * grows - and worth little while generating, where the latency is dominated by the half
+     * a rendered period the real frame is deliberately held back by, which no low-latency
+     * mode can refund. So it runs where it works.
+     */
+    public void setGenerating(boolean nowGenerating) {
+        if (generating != nowGenerating) {
+            generating = nowGenerating;
+            appliedMode = "";
+            apply();
+        }
+    }
+
     /** Re-reads the setting and tells the driver, only when it has actually changed. */
     public void apply() {
         if (swapchain == 0L) {
             return;
         }
-        String mode = LsfgConfig.lowLatency();
+        String mode = generating ? "off" : LsfgConfig.lowLatency();
         if (mode.equals(appliedMode)) {
             return;
         }
@@ -100,7 +125,8 @@ public final class Reflex {
             swapchain = 0L;
             return;
         }
-        LSFGMine.LOGGER.info("Reflex {}", enabled ? mode : "off");
+        LSFGMine.LOGGER.info("Reflex {}{}", enabled ? mode : "off",
+                generating ? " (frame generation is running)" : "");
     }
 
     /** Whether the driver is currently pacing us. */

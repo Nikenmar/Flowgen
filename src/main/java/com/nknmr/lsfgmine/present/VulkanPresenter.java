@@ -1090,6 +1090,9 @@ public final class VulkanPresenter implements AutoCloseable {
                 conditionsHeldSince = 0L;
                 generating = true;
                 stoodDown = false;
+                if (reflex != null) {
+                    reflex.setGenerating(true);
+                }
                 LSFGMine.LOGGER.info(
                         "Frame generation engaged at once: rendered period {} ms, "
                                 + "wanted period {} ms",
@@ -1107,6 +1110,9 @@ public final class VulkanPresenter implements AutoCloseable {
         generating = wanted;
         stoodDown = !wanted;
         stoodDownAt = now;
+        if (reflex != null) {
+            reflex.setGenerating(wanted);
+        }
         LSFGMine.LOGGER.info(
                 "Frame generation {}: rendered period {} ms, wanted period {} ms, "
                         + "interpolation overran by {} ms",
