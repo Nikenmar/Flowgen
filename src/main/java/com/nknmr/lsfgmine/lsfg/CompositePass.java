@@ -83,6 +83,11 @@ public final class CompositePass implements AutoCloseable {
             // ordinary blocks at the edge of the screen, where the vignette is deepest.
             const float FLOOR = 2.0 / 255.0;
             const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+            // The eight neighbours, used to find a pixel bright enough to measure the
+            // interface's tint on when this one is not.
+            const ivec2 AROUND[8] = ivec2[8](
+                    ivec2(1, 0), ivec2(1, 1), ivec2(0, 1), ivec2(-1, 1),
+                    ivec2(-1, 0), ivec2(-1, -1), ivec2(0, -1), ivec2(1, -1));
 
             void main() {
                 ivec2 at = ivec2(gl_GlobalInvocationID.xy);
@@ -138,12 +143,68 @@ public final class CompositePass implements AutoCloseable {
                 float realLuma = dot(real, LUMA) + FLOOR;
                 // The measured factor, then two reasons to disbelieve it.
                 float measured = realLuma / worldLuma;
-                // A ratio taken against a dark pixel is mostly noise: the divisor is small,
-                // so a single level of rounding moves it a long way. Foliage is dark and
-                // finely detailed, and multiplying an interpolated leaf by a gain estimated
-                // from almost nothing is what turned the trees black.
+                // The tint is a smooth, screen-wide function of position. The pixel it is
+                // measured on therefore does not have to be this one - and on a dark pixel
+                // it must not be, because a ratio against near-black is noise.
+                //
+                // What the estimate used to do there was fall back to a gain of one,
+                // meaning no tint at all, which on a vignetted screen is the one answer
+                // guaranteed to be wrong: the corner is darkened by up to half whether or
+                // not the pixel is bright enough to say so. A gain of one then makes alpha
+                // zero, and alpha zero turns the reconstruction into the plain additive
+                // form this composite was written to replace. Measured: on a black seam
+                // under a vignette of 0.45, moved a hundred milliseconds toward sky, the
+                // finished pixel came out (+0.29, +0.39, +0.53) away from the truth - a
+                // bright blue speckle where the picture should have been dark, on exactly
+                // the seams and shaded edges that carry the scene's detail. That is the
+                // coloured fringing, and it grew with the interval because the error is
+                // the gain's error multiplied by how far the interpolation moved the pixel.
+                //
+                // So the dark pixels borrow from the bright ones beside them. The taps run
+                // out to a wide radius because a shaded hollow can be larger than a small
+                // kernel, and the estimator is the ratio of the sums rather than the mean
+                // of the ratios: a sum is dominated by the brightest tap, which is the one
+                // that actually knows the answer, and a tap that strays onto the interface
+                // moves it by only its share of the light.
                 float trust = smoothstep(8.0 / 255.0, 32.0 / 255.0, worldLuma);
-                // And a factor within rounding of one means the interface did nothing here.
+                if (trust < 0.99) {
+                    ivec2 bounds = imageSize(result) - 1;
+                    float realSum = realLuma * trust;
+                    float worldSum = worldLuma * trust;
+                    // Eight directions, not four. The dark pixels here are the seams
+                    // between blocks and they run along the axes, so a cross laid over
+                    // them lands on the same seam every time and comes back knowing
+                    // nothing: on a scene of axis-aligned seams a four-tap cross left the
+                    // worst pixel exactly as bad as no correction at all, and the
+                    // diagonals cut it by a factor of three.
+                    //
+                    // Two radii. The near one follows the tint where it changes fastest,
+                    // the far one reaches out of a shaded hollow that is wider than the
+                    // near one can cross.
+                    for (int ring = 0; ring < 2; ring++) {
+                        int r = ring == 0 ? 8 : 48;
+                        for (int step = 0; step < 8; step++) {
+                            ivec2 tap = clamp(at + AROUND[step] * r, ivec2(0), bounds);
+                            float tapWorld = dot(imageLoad(realWorld, tap).rgb, LUMA) + FLOOR;
+                            float tapReal = dot(imageLoad(realFrame, tap).rgb, LUMA) + FLOOR;
+                            float weight = smoothstep(8.0 / 255.0, 32.0 / 255.0, tapWorld);
+                            realSum += tapReal * weight;
+                            worldSum += tapWorld * weight;
+                        }
+                    }
+                    // Only where the neighbourhood found some light at all. If everything
+                    // within reach is black there is nothing to learn and the old answer
+                    // stands, which is harmless there: a black neighbourhood means the
+                    // generated pixel is dark too, so the difference being scaled is small.
+                    if (worldSum > 12.0 / 255.0) {
+                        // Trusted where this pixel is bright, borrowed where it is not.
+                        measured = mix(realSum / worldSum, measured, trust);
+                        trust = 1.0;
+                    }
+                }
+                // The factor is now believed everywhere the neighbourhood could speak for
+                // it, so what remains is the one test the neighbourhood cannot make:
+                // a factor within rounding of one means the interface did nothing here.
                 // Without this, eight-bit rounding alone makes every generated frame a
                 // shade darker than every real one, which alternates at the presented rate
                 // and is seen as a flat surface breathing while you walk over it.
@@ -152,20 +213,16 @@ public final class CompositePass implements AutoCloseable {
                 // so the tint branch is physically unable to brighten a pixel and no noise
                 // in the estimate can produce a white flash. Anything that genuinely
                 // brightens has a large residual and is taken from the finished frame.
-                // And a third reason, which is the one that mattered. The factor is true
-                // for the pixel it was measured on, but it is being applied to a pixel the
-                // interpolation put there, and at a low frame rate those are not the same
-                // surface: a leaf warped across a tenth of a second lands where the sky
-                // used to be, and multiplying it by that pixel's vignette - a real,
-                // well-measured, small factor near the corner of the screen - crushes it to
-                // black. Where the generated pixel and the world it is being tinted by
-                // disagree this much, the factor does not belong to it, and one is the
-                // honest answer: the frame then matches what the interpolation produced,
-                // which is the picture that was proven clean. At a working frame rate the
-                // two are within a few levels of each other and this changes nothing.
-                float match = 1.0 - smoothstep(8.0 / 255.0, 40.0 / 255.0,
-                        abs(dot(generated, LUMA) - dot(world, LUMA)));
-                float gain = clamp(mix(1.0, measured, trust * believable * match), 0.0, 1.0);
+                // There was once a third reason: refuse the factor where the generated
+                // pixel and the world beneath it disagree, on the grounds that a leaf
+                // warped across a tenth of a second lands where the sky used to be and
+                // should not be multiplied by that pixel's vignette. It is gone, and must
+                // not come back. Refusing the factor does not leave the pixel untinted -
+                // it sets the gain to one, which sets alpha to zero, which turns the line
+                // below into the plain additive reconstruction that this composite exists
+                // to replace. It cured black foliage by reaching for the fault that made
+                // the foliage black in the first place.
+                float gain = clamp(mix(1.0, measured, trust * believable), 0.0, 1.0);
                 // What a pure tint of that strength would have produced, and how far the
                 // finished frame actually is from it.
                 vec3 predicted = world * gain;
