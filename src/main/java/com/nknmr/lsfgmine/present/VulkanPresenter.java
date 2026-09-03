@@ -467,7 +467,8 @@ public final class VulkanPresenter implements AutoCloseable {
      * costs at most four milliseconds here and leaves the frame with ordinary OpenGL.
      */
     private boolean awaitVulkanSubmission(PresentThread thread, long committed) {
-        long deadline = System.nanoTime() + SUBMISSION_WAIT_TIMEOUT_NANOS;
+        long startedAt = System.nanoTime();
+        long deadline = startedAt + SUBMISSION_WAIT_TIMEOUT_NANOS;
         for (;;) {
             if (thread != presentThread || !thread.alive() || thread.failure() != null
                     || presentFailure.get() != null) {
@@ -480,17 +481,24 @@ public final class VulkanPresenter implements AutoCloseable {
             if (remaining <= 0L) {
                 return false;
             }
-            // Spin first. What is being waited for is a vkQueueSubmit call on another
-            // thread, which is microseconds away, and a park on Windows cannot be shorter
-            // than a tick of the system timer - a hundred microseconds asked for costs
-            // 1.24 ms in practice. At a thousand frames a second the game draws a frame in
-            // 0.95 ms, so parking here cost more than the entire frame it was waiting for,
-            // every time the worker was a hair behind. Only a wait long enough to be worth
-            // a context switch gets one.
-            if (deadline - System.nanoTime() > SPIN_BEFORE_PARK_NANOS) {
-                LockSupport.parkNanos(Math.min(remaining, SUBMISSION_WAIT_PARK_NANOS));
-            } else {
+            // Spin first, and measure that from when the wait began rather than from how
+            // much budget is left.
+            //
+            // What is being waited for is a vkQueueSubmit on another thread, microseconds
+            // away in the ordinary case. A park on Windows cannot be shorter than a tick of
+            // the system timer: a hundred microseconds asked for costs about 1.24 ms.
+            // Comparing against the deadline instead of the start inverted the intent -
+            // four milliseconds of budget is more than the spin threshold on the very first
+            // pass, so every wait parked immediately and only span in its last two
+            // milliseconds. That paid a millisecond and a quarter for something a few
+            // microseconds off, on every frame the worker was a hair behind, and it is a
+            // large part of why the rendered rate falls when the takeover engages.
+            //
+            // Only a wait that has already proven itself long gets a context switch.
+            if (System.nanoTime() - startedAt < SPIN_BEFORE_PARK_NANOS) {
                 Thread.onSpinWait();
+            } else {
+                LockSupport.parkNanos(Math.min(remaining, SUBMISSION_WAIT_PARK_NANOS));
             }
         }
     }
