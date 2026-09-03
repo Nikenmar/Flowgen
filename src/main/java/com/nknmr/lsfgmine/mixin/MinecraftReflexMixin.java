@@ -56,4 +56,20 @@ public abstract class MinecraftReflexMixin {
     private void lsfgmine$reflexSimulationEnd(boolean renderLevel, CallbackInfo ci) {
         Presentation.reflexRenderStart();
     }
+
+    /**
+     * Closes the frame, whatever became of it.
+     * <p>
+     * The driver builds its latency model out of paired markers and holds the render thread
+     * against a frame it believes is still submitting. Closing the pair where the capture is
+     * handed to Vulkan only closes it for the frames that went that way - and this mod
+     * returns frames to OpenGL routinely, when the worker is busy, when nothing is being
+     * generated, when a screen is open. Every one of those left the pair open.
+     * <p>
+     * Here it closes for all of them, because the tick ends whichever path the frame took.
+     */
+    @Inject(method = "runTick", at = @At("RETURN"), require = 0)
+    private void lsfgmine$reflexFrameEnd(boolean renderLevel, CallbackInfo ci) {
+        Presentation.reflexFrameEnd();
+    }
 }

@@ -150,6 +150,7 @@ public final class VulkanPresenter implements AutoCloseable {
      */
     private Reflex reflex;
     private long framePresentId;
+    private boolean renderSubmitClosed = true;
     /** How many pairs were refused this second because a slot was stale. */
     private int stalePairs;
     /** Shown against rendered over the last second, and how many seconds have been seen. */
@@ -1218,10 +1219,16 @@ public final class VulkanPresenter implements AutoCloseable {
      * longer against a marker sequence that never closes.
      */
     void reflexRenderEnd() {
-        if (reflex != null && framePresentId != 0L) {
+        if (reflex != null && framePresentId != 0L && !renderSubmitClosed) {
+            renderSubmitClosed = true;
             reflex.mark(framePresentId,
                     com.nknmr.lsfgmine.vulkan.NvLowLatency.MARKER_RENDERSUBMIT_END);
         }
+    }
+
+    /** Closes the frame however it ended, including the frames handed back to OpenGL. */
+    void reflexFrameEnd() {
+        reflexRenderEnd();
     }
 
     /** Simulation over, rendering about to be submitted. */
@@ -1229,6 +1236,7 @@ public final class VulkanPresenter implements AutoCloseable {
         if (reflex == null || framePresentId == 0L) {
             return;
         }
+        renderSubmitClosed = false;
         reflex.mark(framePresentId, com.nknmr.lsfgmine.vulkan.NvLowLatency.MARKER_SIMULATION_END);
         reflex.mark(framePresentId, com.nknmr.lsfgmine.vulkan.NvLowLatency.MARKER_RENDERSUBMIT_START);
     }

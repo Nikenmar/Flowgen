@@ -331,6 +331,14 @@ public final class Presentation {
         }
     }
 
+    /** The frame is over, whichever path it took. Closes the render-submit pair. */
+    public static void reflexFrameEnd() {
+        VulkanPresenter active = presenter;
+        if (active != null) {
+            active.reflexFrameEnd();
+        }
+    }
+
     /** Simulation is done and its rendering is about to be submitted. */
     public static void reflexRenderStart() {
         VulkanPresenter active = presenter;
