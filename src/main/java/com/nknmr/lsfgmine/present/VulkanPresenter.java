@@ -135,6 +135,16 @@ public final class VulkanPresenter implements AutoCloseable {
     /** Last committed interop job whose Vulkan return was queued into OpenGL. */
     private long returnedInteropJobs;
     private int realFrames;
+    /**
+     * Which rendered frame's world each history slot holds, or -1 for nothing yet.
+     * <p>
+     * The slot a frame writes is chosen by its parity, and a frame that captured no world
+     * writes nothing. Without this the pair looks fresh whatever is actually in the slots.
+     */
+    private final int[] historySequence = {-1, -1};
+    /** How many pairs were refused this second because a slot was stale. */
+    private int stalePairs;
+    private long staleReportAt;
     private int resourceMultiplier;
     private long epoch;
 
@@ -287,8 +297,44 @@ public final class VulkanPresenter implements AutoCloseable {
         // question, and nothing ever asked again. The mod fell silent for the rest of the
         // session and the frame generation button did nothing.
         boolean worthwhile = inWorld && generationWorthwhile(multiplier);
+        // Both halves of the pair have to be the frames the interpolation thinks they are.
+        //
+        // The world is copied into one of two slots chosen by the frame's parity, and only
+        // on a frame that actually captured one. A frame that did not - the worker was busy
+        // at the capture point, a screen was open, the mod had stood down - leaves its slot
+        // holding whatever went in two frames earlier, and nothing notices: the next frame
+        // captures into its own slot and the graph reads both, so it interpolates across a
+        // gap of two frames or twenty while believing it is spanning one.
+        //
+        // Measured in a dump: a pair whose two rendered frames are byte-identical came back
+        // with fifteen levels of error and the leaves of one tree smeared across the trunk
+        // of another. There is nothing to interpolate between two identical frames, and a
+        // fresh pair returns them untouched - so the pair was not fresh.
+        boolean pairFresh = historySequence[(realFrames + 1) % 2] == realFrames - 1;
         boolean interpolate = lsfgGraph != null && realFrames > 0 && inWorld && worldCaptured
-                && worthwhile;
+                && worthwhile && pairFresh;
+        if (worldCaptured && inWorld) {
+            historySequence[realFrames % 2] = realFrames;
+        }
+        if (!pairFresh && worthwhile && worldCaptured && inWorld && realFrames > 1) {
+            stalePairs++;
+            long now = System.nanoTime();
+            if (now >= staleReportAt) {
+                staleReportAt = now + 1_000_000_000L;
+                // Worth a line of its own. A stale slot is not a refusal like the others -
+                // it means a frame WAS interpolated across a gap it did not span, and every
+                // one of those is a visibly wrong picture rather than a missing one.
+                LSFGMine.LOGGER.info(
+                        "Refused {} pair(s) whose other half was stale: slots hold frames "
+                                + "{} and {}, this frame is {}",
+                        stalePairs, historySequence[0], historySequence[1], realFrames);
+                stalePairs = 0;
+            }
+        }
+        if (!inWorld) {
+            historySequence[0] = -1;
+            historySequence[1] = -1;
+        }
         if (!interpolate) {
             // Every reason looks the same from outside: no interpolation. Naming the one
             // that refused is the difference between a minute and an afternoon, and this
@@ -482,6 +528,9 @@ public final class VulkanPresenter implements AutoCloseable {
         epoch++;
         pacer.reset();
         worldCaptured = false;
+        // The slots are about to be new images holding nothing.
+        historySequence[0] = -1;
+        historySequence[1] = -1;
         realFrames = 0;
         probed = false;
         imagesInitialised = false;
