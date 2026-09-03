@@ -734,15 +734,18 @@ final class PresentThread implements AutoCloseable {
     }
 
     private void destroyVulkanState() {
-        if (queryPool != 0L) {
-            vkDestroyQueryPool(context.device(), queryPool, null);
-            queryPool = 0L;
-        }
-        if (swapchain == null && frameRing == null && timeline == null && computeCommandBuffer == null) {
+        if (swapchain == null && frameRing == null && timeline == null && computeCommandBuffer == null
+                && queryPool == 0L) {
             return;
         }
         try {
             VkUtil.check(vkDeviceWaitIdle(context.device()), "vkDeviceWaitIdle");
+            // After the wait, never before it. A query pool the GPU may still be writing
+            // into is not a thing to free, and this one is written by every interpolation.
+            if (queryPool != 0L) {
+                vkDestroyQueryPool(context.device(), queryPool, null);
+                queryPool = 0L;
+            }
         } catch (Throwable throwable) {
             fail(throwable);
         }

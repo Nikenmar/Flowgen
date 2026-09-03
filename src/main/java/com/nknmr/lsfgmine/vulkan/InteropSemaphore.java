@@ -10,6 +10,7 @@
 package com.nknmr.lsfgmine.vulkan;
 
 import org.lwjgl.opengl.EXTSemaphore;
+import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.EXTSemaphoreWin32;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VkExportSemaphoreCreateInfo;
@@ -140,6 +141,25 @@ public final class InteropSemaphore implements AutoCloseable {
                     stack.mallocInt(0),
                     stack.mallocInt(0)
             );
+            // And push it. Signalling only writes a token into the client's command
+            // stream; it does not submit anything. Ordinarily the buffer swap at the end
+            // of the frame does that, and it is also where the driver retires the internal
+            // sync objects it uses to track hazards on a pixel buffer being read back. This
+            // mod suppresses the swap, because it presents the frame itself.
+            //
+            // So nothing pushed and nothing retired. The commands and two full-frame
+            // readbacks sat in the driver's own buffer, and its hazard bookkeeping grew
+            // until it fell back to collecting synchronously - at which point the render
+            // thread stalls inside the driver, where none of this mod's own measurements
+            // can see it. That is the shape of the fault exactly: a rate decaying over
+            // twenty to thirty seconds, unaffected by whether anything was being
+            // interpolated, invisible to a render thread that measured microseconds of
+            // waiting, and cured only by a teardown - because deleting the buffers is what
+            // finally made the driver purge those tables.
+            //
+            // Vulkan is waiting on this semaphore on another thread, so the work has to
+            // reach the GPU now rather than whenever something else happens to flush.
+            GL11.glFlush();
         }
     }
 
