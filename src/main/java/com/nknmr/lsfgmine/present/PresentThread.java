@@ -341,7 +341,23 @@ final class PresentThread implements AutoCloseable {
         // and every generated frame is dropped for being late. What has to be preserved is
         // the spacing between the presents and the length of the batch, not an alignment to
         // a moment that has gone. previousRealTarget still stops two batches overlapping.
-        long base = Math.max(System.nanoTime(), previousRealTarget);
+        //
+        // The anchor may sit ahead of now, but not far ahead. previousRealTarget advances
+        // by the pacer's estimate of the rendered period, and an estimate is only ever
+        // approximately the truth: when it reads a little long - which it does under a
+        // shader pack, where frame times swing by a tenth from one frame to the next - the
+        // anchor gains that difference on every pair and never gives it back. After a few
+        // pairs the batch is starting late enough that the next rendered frame arrives
+        // before it has shown its real frame, which cancels the generated one by design.
+        // Measured with a shader pack running: an even two-times ratio, but a jitter of two
+        // to ten milliseconds against a seven millisecond step, and up to three frames a
+        // second cancelled - which is felt as the picture not being as smooth as the
+        // latency it costs.
+        //
+        // Capping the lead at one output interval keeps what the anchor is for, which is
+        // stopping two batches from overlapping, and drops what it was doing by accident.
+        long startedAt = System.nanoTime();
+        long base = Math.max(startedAt, Math.min(previousRealTarget, startedAt + stepNanos));
         int last = outputs - 1;
         for (int step = 0; step < outputs; step++) {
             // A newer rendered frame cancels the rest of this batch - but never the real

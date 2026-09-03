@@ -144,6 +144,8 @@ public final class VulkanPresenter implements AutoCloseable {
     private final int[] historySequence = {-1, -1};
     /** How many pairs were refused this second because a slot was stale. */
     private int stalePairs;
+    /** Whether the policy has engaged once since these resources were built. */
+    private boolean everEngaged;
     private long staleReportAt;
     private int resourceMultiplier;
     private long epoch;
@@ -528,6 +530,7 @@ public final class VulkanPresenter implements AutoCloseable {
         epoch++;
         pacer.reset();
         worldCaptured = false;
+        everEngaged = false;
         // The slots are about to be new images holding nothing.
         historySequence[0] = -1;
         historySequence[1] = -1;
@@ -651,6 +654,14 @@ public final class VulkanPresenter implements AutoCloseable {
         if (!job.interpolate()) {
             return;
         }
+        // Graph slots are sized for the multiplier; this pair may generate fewer, and the
+        // warp wants t in [0, 1] for that count, not for the maximum. Safe: the previous
+        // interpolation has already finished on the GPU.
+        float[] timesteps = job.timesteps();
+        int wanted = Math.min(job.generatedCount(), generatedOutputs.size());
+        for (int i = 0; i < wanted && i < timesteps.length; i++) {
+            lsfgGraph.setTimestep(i, timesteps[i]);
+        }
         lsfgGraph.recordShared(commandBuffer, job.frameSequence());
         // The composite has to read the world this frame actually drew, which is the slot
         // the capture just went into, not a fixed one.
@@ -666,7 +677,6 @@ public final class VulkanPresenter implements AutoCloseable {
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             return;
         }
-        int wanted = Math.min(job.generatedCount(), generatedOutputs.size());
         for (int i = 0; i < wanted; i++) {
             lsfgGraph.recordGenerated(commandBuffer, job.frameSequence(), i);
             // The composite reads what the generate pass has just written and declares it
@@ -1050,6 +1060,25 @@ public final class VulkanPresenter implements AutoCloseable {
         }
         if (conditionsHeldSince == 0L) {
             conditionsHeldSince = now;
+            // The very first engagement after the resources were built does not wait.
+            //
+            // The hold exists so a scene wandering across the line does not switch back and
+            // forth, and that is worth half a second when the mod is deciding for itself.
+            // It is not worth anything when the frame generation box has just been ticked:
+            // the request is the evidence, and making someone watch an unchanged picture
+            // for half a second after asking for it reads as the button not working. This
+            // path is reached once per set of resources, so it cannot flap.
+            if (wanted && !everEngaged) {
+                everEngaged = true;
+                conditionsHeldSince = 0L;
+                generating = true;
+                stoodDown = false;
+                LSFGMine.LOGGER.info(
+                        "Frame generation engaged at once: rendered period {} ms, "
+                                + "wanted period {} ms",
+                        period / 1.0e6, target / 1.0e6);
+                return true;
+            }
             return generating;
         }
         // Half a second to start, a full second to stop: quicker to give up than to commit.

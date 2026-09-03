@@ -109,8 +109,8 @@ public final class LsfgGraph implements AutoCloseable {
                 perFrame[i] = constants(i, generatedCount, invScale);
             }
 
-            // Stands in wherever a pass wants the result of a previous level and there is
-            // none yet. Four pixels is enough; it is only ever sampled.
+            // Coarsest previous flow. FirstIter is 0, so the shaders sample this rather
+            // than substituting zeros; the presenter clears it with the rest of the graph.
             VkImage2D black = image(4, 4, VK_FORMAT_R8G8B8A8_UNORM);
 
             Extent source = new Extent(sourceA.width(), sourceA.height());
@@ -173,13 +173,16 @@ public final class LsfgGraph implements AutoCloseable {
     /**
      * Moves generated frame {@code index} to {@code timestep} of the way between the pair.
      * <p>
-     * Must not be called while an interpolation using these buffers is still running.
+     * The warp pass scales flow by {@code 2 * t} and {@code 2 * (1 - t)}, so {@code t}
+     * belongs in {@code [0, 1]}. Must not be called while an interpolation using these
+     * buffers is still running.
      */
     public void setTimestep(int index, float timestep) {
         if (perFrameConstants == null || index < 0 || index >= perFrameConstants.length) {
             return;
         }
-        perFrameConstants[index].writeFloat(LsfgConstants.TIMESTEP_OFFSET, timestep);
+        float clamped = timestep < 0.0f ? 0.0f : Math.min(timestep, 1.0f);
+        perFrameConstants[index].writeFloat(LsfgConstants.TIMESTEP_OFFSET, clamped);
     }
 
     public int generatedCount() {
@@ -213,8 +216,9 @@ public final class LsfgGraph implements AutoCloseable {
      * Every image the graph owns.
      * <p>
      * They are created in the undefined layout and the passes expect them in
-     * {@code VK_IMAGE_LAYOUT_GENERAL}, so the caller moves the whole set there once before
-     * the first dispatch rather than transitioning anything per frame.
+     * {@code VK_IMAGE_LAYOUT_GENERAL}. The caller transitions the set there and clears it
+     * once before the first dispatch: two of these images are sampled before anything
+     * writes them (the coarsest-flow stand-in, and the unused history slots).
      */
     public long[] imageHandles() {
         long[] handles = new long[images.size()];
