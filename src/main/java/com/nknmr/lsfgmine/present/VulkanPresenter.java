@@ -870,12 +870,53 @@ public final class VulkanPresenter implements AutoCloseable {
                         .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
                         .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
                 VkUtil.check(vkBeginCommandBuffer(commandBuffer, begin), "vkBeginCommandBuffer");
+                // Cleared, not merely transitioned, and that is the point of this loop
+                // rather than a tidy-up.
+                //
+                // Two images in the chain are read before anything writes them. The
+                // interpolation walks its pyramid coarse to fine and each level is seeded
+                // by the level above, so the coarsest level is seeded by a stand-in - a
+                // four-by-four image that exists only to be sampled as "no previous flow".
+                // Nothing ever writes it. Upstream allocates the same four-by-four and
+                // calls it black without making it black either; it gets away with it on
+                // drivers that happen to hand out zeroed pages, which is not a guarantee
+                // and does not survive a rebuild onto dirty memory.
+                //
+                // Uninitialised there is not harmless. The view is unsigned normalised, so
+                // whatever the allocation contained reads as a flow vector somewhere in
+                // zero to one, at a resolution of a sixty-fourth of the frame - and by the
+                // time the pyramid has walked that down to full resolution it is tens of
+                // pixels of displacement. The warp then samples outside the source, where
+                // the sampler is clamp-to-border with a transparent black border, and
+                // punches black into the generated frame. That is the measured signature: a
+                // colour present in neither source image, on a pair whose two source images
+                // are byte-identical.
+                //
+                // The same applies to the flow history the driver owns rather than the
+                // shaders - it is read on the first interpolations after a rebuild before
+                // anything has written it. Clearing every image the graph owns covers both,
+                // costs one submission at build time, and is correct on paper rather than
+                // by the good manners of a particular driver.
+                VkClearColorValue zero = VkClearColorValue.calloc(stack);
+                zero.float32(0, 0.0f).float32(1, 0.0f).float32(2, 0.0f).float32(3, 0.0f);
+                VkImageSubresourceRange whole = VkImageSubresourceRange.calloc(stack)
+                        .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
+                        .baseMipLevel(0).levelCount(1)
+                        .baseArrayLayer(0).layerCount(1);
                 for (long image : images) {
                     transition(
                             stack, commandBuffer, image,
                             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-                            0, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                            0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    vkCmdClearColorImage(
+                            commandBuffer, image, VK_IMAGE_LAYOUT_GENERAL, zero, whole);
+                    transition(
+                            stack, commandBuffer, image,
+                            VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                            VK_ACCESS_TRANSFER_WRITE_BIT,
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                 }
                 VkUtil.check(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer");
                 VkSubmitInfo submit = VkSubmitInfo.calloc(stack)
