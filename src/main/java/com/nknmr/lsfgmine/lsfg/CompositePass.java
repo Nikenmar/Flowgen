@@ -143,6 +143,18 @@ public final class CompositePass implements AutoCloseable {
                 float realLuma = dot(real, LUMA) + FLOOR;
                 // The measured factor, then two reasons to disbelieve it.
                 float measured = realLuma / worldLuma;
+                // The floor keeps the division defined, and it also tilts the answer. For a
+                // true tint g the ratio comes out (g*L + FLOOR) / (L + FLOOR), which is not
+                // g but g pulled towards one, and the pull is largest exactly where the
+                // tint is deepest. Measured at five and a half levels on foliage under a
+                // strong vignette, and smooth in luminance, so it reads as a whole dark
+                // region breathing rather than as noise. Multiplying the floor back out and
+                // solving for g undoes it exactly, for one divide, wherever there is enough
+                // light for the answer to mean anything.
+                float lit = worldLuma - FLOOR;
+                if (lit > FLOOR) {
+                    measured += (measured - 1.0) * FLOOR / lit;
+                }
                 // The tint is a smooth, screen-wide function of position. The pixel it is
                 // measured on therefore does not have to be this one - and on a dark pixel
                 // it must not be, because a ratio against near-black is noise.
@@ -160,17 +172,14 @@ public final class CompositePass implements AutoCloseable {
                 // coloured fringing, and it grew with the interval because the error is
                 // the gain's error multiplied by how far the interpolation moved the pixel.
                 //
-                // So the dark pixels borrow from the bright ones beside them. The taps run
-                // out to a wide radius because a shaded hollow can be larger than a small
-                // kernel, and the estimator is the ratio of the sums rather than the mean
-                // of the ratios: a sum is dominated by the brightest tap, which is the one
-                // that actually knows the answer, and a tap that strays onto the interface
-                // moves it by only its share of the light.
+                // So the dark pixels borrow from the bright ones beside them: each
+                // neighbour bright enough to carry a ratio casts one vote for what the
+                // tint is here, and the answer is the vote in the middle.
                 float trust = smoothstep(8.0 / 255.0, 32.0 / 255.0, worldLuma);
                 if (trust < 0.99) {
                     ivec2 bounds = imageSize(result) - 1;
-                    float realSum = realLuma * trust;
-                    float worldSum = worldLuma * trust;
+                    float candidates[16];
+                    int found = 0;
                     // Eight directions, not four. The dark pixels here are the seams
                     // between blocks and they run along the axes, so a cross laid over
                     // them lands on the same seam every time and comes back knowing
@@ -182,23 +191,85 @@ public final class CompositePass implements AutoCloseable {
                     // the far one reaches out of a shaded hollow that is wider than the
                     // near one can cross.
                     for (int ring = 0; ring < 2; ring++) {
+                        // The near ring first, and the far one only if the near one could
+                        // not muster enough voters. The tint changes across forty-eight
+                        // pixels of a radial gradient, so a far tap is a worse witness than
+                        // a near one and is worth asking only when there is no near one.
+                        if (ring == 1 && found >= 3) {
+                            break;
+                        }
                         int r = ring == 0 ? 8 : 48;
                         for (int step = 0; step < 8; step++) {
                             ivec2 tap = clamp(at + AROUND[step] * r, ivec2(0), bounds);
-                            float tapWorld = dot(imageLoad(realWorld, tap).rgb, LUMA) + FLOOR;
-                            float tapReal = dot(imageLoad(realFrame, tap).rgb, LUMA) + FLOOR;
-                            float weight = smoothstep(8.0 / 255.0, 32.0 / 255.0, tapWorld);
-                            realSum += tapReal * weight;
-                            worldSum += tapWorld * weight;
+                            vec3 tapWorldRgb = imageLoad(realWorld, tap).rgb;
+                            vec3 tapRealRgb = imageLoad(realFrame, tap).rgb;
+                            float tapWorld = dot(tapWorldRgb, LUMA) + FLOOR;
+                            float tapReal = dot(tapRealRgb, LUMA) + FLOOR;
+                            // A tap only gets a vote if it is bright enough to carry a
+                            // ratio and if what it carries looks like a tint. The test is
+                            // the classifier used below, applied to the tap: predict it
+                            // from a pure tint of its own strength and see what is left
+                            // over. A tint leaves nothing by construction, however deep it
+                            // is; anything drawn in colour leaves a lot.
+                            float tapGain = tapReal / tapWorld;
+                            vec3 tapPredicted = tapWorldRgb * tapGain;
+                            float tapResidual = max(max(
+                                    abs(tapRealRgb.r - tapPredicted.r),
+                                    abs(tapRealRgb.g - tapPredicted.g)),
+                                    abs(tapRealRgb.b - tapPredicted.b));
+                            //
+                            // Judged more strictly than the pixel itself is. Mistaking a
+                            // pixel for interface is expensive and the bar below is set
+                            // accordingly, but declining one tap out of sixteen costs
+                            // almost nothing, and a translucent hotbar over foliage sits
+                            // just under the wider bar - twenty-six levels against a
+                            // threshold of thirty-two, which let exactly the case this is
+                            // meant to catch walk through.
+                            bool bright = tapWorld > 20.0 / 255.0;
+                            bool tint = tapResidual < 24.0 / 255.0;
+                            if (bright && tint && found < 16) {
+                                float tapGain = tapReal / tapWorld;
+                                float tapLit = tapWorld - FLOOR;
+                                if (tapLit > FLOOR) {
+                                    tapGain += (tapGain - 1.0) * FLOOR / tapLit;
+                                }
+                                candidates[found] = tapGain;
+                                found++;
+                            }
                         }
                     }
-                    // Only where the neighbourhood found some light at all. If everything
-                    // within reach is black there is nothing to learn and the old answer
-                    // stands, which is harmless there: a black neighbourhood means the
-                    // generated pixel is dark too, so the difference being scaled is small.
-                    if (worldSum > 12.0 / 255.0) {
+                    // The median of the voters, not their sum.
+                    //
+                    // A sum lets one tap own the answer. The hotbar is nearly black and the
+                    // world beneath it is not, so a tap landing on it contributes almost
+                    // nothing to the light collected and its full share to the light
+                    // expected, and it drags the ratio down for every world pixel around
+                    // it. Measured on a scene with an opaque hotbar over foliage: the sum
+                    // gives 14.6 levels of error along that strip and a p99 of 58.8 over
+                    // the frame; the median gives 3.4 and 13.2. That strip is the artefact
+                    // that was as strong at thirty rendered frames as at ten.
+                    //
+                    // It also cannot be reached by refusing suspicious taps, which is why
+                    // the test above is not enough on its own: an opaque black overlay and
+                    // a very deep tint are the same measurement, and nothing local can tell
+                    // them apart. A vote can, as long as fewer than half the voters lie.
+                    if (found > 0) {
+                        int target = found / 2;
+                        float wide = candidates[0];
+                        for (int i = 0; i < found; i++) {
+                            int below = 0;
+                            for (int j = 0; j < found; j++) {
+                                if (candidates[j] < candidates[i]
+                                        || (candidates[j] == candidates[i] && j < i)) {
+                                    below++;
+                                }
+                            }
+                            if (below == target) {
+                                wide = candidates[i];
+                            }
+                        }
                         // Trusted where this pixel is bright, borrowed where it is not.
-                        measured = mix(realSum / worldSum, measured, trust);
+                        measured = mix(wide, measured, trust);
                         trust = 1.0;
                     }
                 }
