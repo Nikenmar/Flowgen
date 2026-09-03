@@ -501,7 +501,14 @@ public final class VulkanPresenter implements AutoCloseable {
             };
             int dumpFrames = LsfgConfig.dumpFrames();
             if (dumpFrames > 0) {
-                if (LsfgConfig.presentTest().isEmpty()) {
+                // The diagnostics present something that is not a frame - a flat colour, an
+                // intermediate of the chain - and writing those down measures nothing. The
+                // exception is raw, which presents the interpolated world itself, and that
+                // is the one comparison worth having: dumped in both modes over the same
+                // scene, the pair says exactly what the composite adds to a generated frame
+                // and what was already there when it arrived.
+                String test = LsfgConfig.presentTest();
+                if (test.isEmpty() || test.equals("raw")) {
                     try {
                         frameDump = FrameDump.create(context, width, height, dumpFrames);
                     } catch (Throwable throwable) {
@@ -509,7 +516,7 @@ public final class VulkanPresenter implements AutoCloseable {
                     }
                 } else {
                     LSFGMine.LOGGER.warn(
-                            "debug_dump_frames is ignored while debug_present_test is active");
+                            "debug_dump_frames is ignored while debug_present_test is {}", test);
                 }
             }
             buildFrameGeneration(width, height, multiplier);
