@@ -438,6 +438,7 @@ public final class VulkanPresenter implements AutoCloseable {
             glFinished.signalFromGl(worldCapture.glBuffer(), finalCapture.glBuffer());
             signalled = true;
             commitInteropJob(thread, claim, job);
+            reflexRenderEnd();
         } catch (Throwable throwable) {
             if (signalled) {
                 // The handover has begun and cannot be taken back, so the job must reach
@@ -1205,6 +1206,22 @@ public final class VulkanPresenter implements AutoCloseable {
         }
         framePresentId = reflex.beginFrame();
         reflex.mark(framePresentId, com.nknmr.lsfgmine.vulkan.NvLowLatency.MARKER_SIMULATION_START);
+    }
+
+    /**
+     * The frame's rendering has been submitted and handed across.
+     * <p>
+     * This closes the pair opened by the render-submit marker, and it has to be raised or
+     * the driver's latency model is fed half a frame. Leaving it out was measured as the
+     * rendered period growing without bound - 13.8 ms, then 19.1, 24.9, 30.1, 35.0 - which
+     * looks like the machine slowing down and is the driver holding the thread longer and
+     * longer against a marker sequence that never closes.
+     */
+    void reflexRenderEnd() {
+        if (reflex != null && framePresentId != 0L) {
+            reflex.mark(framePresentId,
+                    com.nknmr.lsfgmine.vulkan.NvLowLatency.MARKER_RENDERSUBMIT_END);
+        }
     }
 
     /** Simulation over, rendering about to be submitted. */

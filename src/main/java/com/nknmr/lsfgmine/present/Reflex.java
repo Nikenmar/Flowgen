@@ -172,6 +172,12 @@ public final class Reflex {
      * @return the present id for this rendered frame
      */
     public long beginFrame() {
+        // The setting is re-read here because this is the one call that happens every
+        // rendered frame. Without it a change made in the options screen reached the config
+        // file and nothing else: apply() ran only when a swapchain was built or generation
+        // started or stopped, so turning Reflex off left the driver in low-latency mode
+        // with no way back short of a resize.
+        apply();
         long id = ++renderedFrames * STRIDE;
         if (!active()) {
             return id;
