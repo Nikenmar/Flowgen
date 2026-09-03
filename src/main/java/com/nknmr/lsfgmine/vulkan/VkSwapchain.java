@@ -10,6 +10,7 @@
 package com.nknmr.lsfgmine.vulkan;
 
 import com.nknmr.lsfgmine.LSFGMine;
+import com.nknmr.lsfgmine.config.LsfgConfig;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VkExtent2D;
 import org.lwjgl.vulkan.VkPresentInfoKHR;
@@ -78,6 +79,8 @@ public final class VkSwapchain implements AutoCloseable {
     private final int height;
     private final boolean vsync;
     private final boolean paced;
+    /** Whether this swapchain was created with latency mode declared. */
+    private final boolean latencyEnabled;
     private final int surfaceMinImageCount;
 
     private VkSwapchain(
@@ -90,8 +93,10 @@ public final class VkSwapchain implements AutoCloseable {
             int height,
             boolean vsync,
             boolean paced,
-            int surfaceMinImageCount
+            int surfaceMinImageCount,
+            boolean latencyEnabled
     ) {
+        this.latencyEnabled = latencyEnabled;
         this.context = context;
         this.surface = surface;
         this.swapchain = swapchain;
@@ -167,7 +172,17 @@ public final class VkSwapchain implements AutoCloseable {
             // against it fails. Chained only when the device actually enabled the
             // extension, since a driver that does not know the structure type may reject
             // the whole chain.
-            long latencyInfo = context.lowLatency() != null
+            // Only when the player has actually asked for it. Declaring latency mode on a
+            // swapchain puts the driver into a regime where it expects the application to
+            // tell it, every frame, where that frame is - and this mod only does that while
+            // Reflex is switched on. Declaring it regardless left the driver tracking
+            // frames it was never told anything about: the rendered rate then decayed
+            // steadily and came back only when the swapchain was rebuilt, with Reflex
+            // switched off the whole time. It looked for five rounds like a fault in
+            // Reflex; it was a swapchain created as though Reflex were always on.
+            boolean wantsLatency = context.lowLatency() != null
+                    && !LsfgConfig.lowLatency().equals("off");
+            long latencyInfo = wantsLatency
                     ? NvLowLatency.swapchainLatencyCreateInfo(stack, true) : 0L;
             VkSwapchainCreateInfoKHR createInfo = VkSwapchainCreateInfoKHR.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR)
@@ -248,7 +263,8 @@ public final class VkSwapchain implements AutoCloseable {
                     height,
                     vsync,
                     pacingAvailable,
-                    surfaceMinImageCount
+                    surfaceMinImageCount,
+                    wantsLatency
             );
         }
     }
@@ -417,7 +433,9 @@ public final class VkSwapchain implements AutoCloseable {
     public boolean present(int imageIndex, long waitSemaphore, long presentId) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             long presentIdInfo = 0L;
-            if (presentId != 0L && context.lowLatency() != null) {
+            // And an id only where the driver is tracking them. A present id on a
+            // swapchain with no latency mode is a structure the driver has no use for.
+            if (presentId != 0L && latencyEnabled) {
                 // VkPresentIdKHR: sType, pNext, swapchainCount, pad, pPresentIds.
                 presentIdInfo = stack.ncalloc(8, 1, 32);
                 org.lwjgl.system.MemoryUtil.memPutInt(presentIdInfo, 1000294001);

@@ -51,6 +51,7 @@ public final class Reflex {
 
     private long swapchain;
     private boolean generating;
+    private volatile boolean needsSwapchainRebuild;
     private long renderedFrames;
     private long sleepValue;
     private String appliedMode = "";
@@ -148,6 +149,14 @@ public final class Reflex {
         if (mode.equals(appliedMode)) {
             return;
         }
+        // Turning it on or off changes how the swapchain itself must be created, and a
+        // swapchain cannot be told that afterwards. Whoever owns the presentation is asked
+        // to build a new one; until it does, this call only governs the sleep.
+        boolean wasOff = appliedMode.equals("off") || appliedMode.isEmpty();
+        boolean nowOff = mode.equals("off");
+        if (wasOff != nowOff && !appliedMode.isEmpty()) {
+            needsSwapchainRebuild = true;
+        }
         appliedMode = mode;
         boolean enabled = !mode.equals("off");
         // The interval is handed over only while generating, which is the only time this
@@ -161,6 +170,16 @@ public final class Reflex {
         }
         LSFGMine.LOGGER.info("Reflex {}{}", enabled ? mode : "off",
                 generating ? " (frame generation is running)" : "");
+    }
+
+    /**
+     * Whether latency mode has been switched and the swapchain has to be rebuilt for it.
+     * Cleared by the asking.
+     */
+    public boolean consumeSwapchainRebuild() {
+        boolean wanted = needsSwapchainRebuild;
+        needsSwapchainRebuild = false;
+        return wanted;
     }
 
     /** Whether the driver is currently pacing us. */

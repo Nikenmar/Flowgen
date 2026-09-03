@@ -1206,6 +1206,11 @@ public final class VulkanPresenter implements AutoCloseable {
             return;
         }
         framePresentId = reflex.beginFrame();
+        if (reflex.consumeSwapchainRebuild()) {
+            // Latency mode is declared when a swapchain is created and cannot be changed
+            // afterwards, so switching it takes a new one.
+            restartPresentThread = true;
+        }
         reflex.mark(framePresentId, com.nknmr.lsfgmine.vulkan.NvLowLatency.MARKER_SIMULATION_START);
     }
 
