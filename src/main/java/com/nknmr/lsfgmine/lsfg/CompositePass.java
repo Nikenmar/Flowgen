@@ -313,7 +313,24 @@ public final class CompositePass implements AutoCloseable {
                 // A neutral darkening tells us a exactly, since colour is black there and
                 // a = 1 - gain. Anything the tint fails to explain has to be at least that
                 // opaque, so the residual sets a floor under it.
-                float alpha = clamp(max(1.0 - gain,
+                // And a third source of opacity, which is proof rather than estimate.
+                //
+                // A tint can only take light away. A pixel brighter than the world beneath
+                // it is therefore not a tint of any strength, and nothing about a tint
+                // explains it: it is drawn, or it is added, and either way it owes the
+                // generated world nothing. The finished frame and the world under it are
+                // two reads of one framebuffer, identical everywhere the interface did not
+                // touch, so a brightening of more than a few levels cannot be noise.
+                //
+                // This used to be left to the residual to notice, on the argument that
+                // anything which genuinely brightens departs from a tint by a lot. It does
+                // not depart by enough. The hotbar's metal frame over dark grass brightens
+                // by around seventy levels - real, unambiguous, and short of the
+                // ninety-six the drawn branch waits for - so alpha came out near a half and
+                // let the moving world bleed through the metal. That is the hotbar looking
+                // washed out and see-through while everything around it is right.
+                float brightened = smoothstep(4.0 / 255.0, 24.0 / 255.0, realLuma - worldLuma);
+                float alpha = clamp(max(max(1.0 - gain, brightened),
                         smoothstep(TINT_RESIDUAL, DRAWN_RESIDUAL, residual)), 0.0, 1.0);
                 // The estimate is never exact, and this is the form in which that costs
                 // least: an error in a is multiplied by how far the generated world is from
