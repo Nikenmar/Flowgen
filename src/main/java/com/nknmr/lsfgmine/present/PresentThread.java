@@ -472,7 +472,19 @@ final class PresentThread implements AutoCloseable {
                     ? job.offsets()[step]
                     : job.realOffset();
             long deadline = paced ? base + offset : System.nanoTime();
-            if (cell.get() != null && step < last && System.nanoTime() > deadline) {
+            // Late by half a step, not merely past a moment that is by construction now.
+            //
+            // A generated frame's offset within its pair is zero - FramePacer.plan spaces
+            // the batch from the pair's start, so the first output is due the instant the
+            // batch begins - and the microseconds spent computing the anchor are already
+            // enough to put "now" past it. So this read every batch as late and cancelled
+            // every generated frame, which is what the counters said once they were split
+            // apart: newer job 44, late 0, present failed 0, every second.
+            //
+            // Half a step is the same slack the test below the wait uses, and the two are
+            // asking the same question.
+            if (cell.get() != null && step < last
+                    && System.nanoTime() - deadline > stepNanos / 2L) {
                 dropsNewerJob += last - step;
                 owner.noteDroppedFrames(last - step);
                 step = last;
@@ -527,11 +539,23 @@ final class PresentThread implements AutoCloseable {
      * of the step as well, so a larger multiplier - which waits more often and for shorter
      * - spends proportionally less of a core spinning rather than more.
      */
+    /**
+     * Waits out a step's moment, and no longer treats a waiting job as a reason to stop.
+     * <p>
+     * The third place that held the same belief as the two waits below it: that work in the
+     * handoff cell means this batch has fallen behind. It does not - it means the render
+     * thread finished a frame, which it does constantly. Returning early here does not skip
+     * a frame, it presents it immediately, so the whole batch went out back to back and
+     * pacing became a no-op exactly when the pipeline was working. That was not visible
+     * until the second capture set stopped the render thread blocking on the interop, after
+     * which the cell is occupied nearly always. Measured then: jitter of 31 to 35 ms against
+     * a 5.66 ms step.
+     */
     private void waitUntil(long deadline, long stepNanos) {
         long margin = Math.min(SPIN_MARGIN_NANOS, Math.max(1L, stepNanos / 3L));
         for (;;) {
             long remaining = deadline - System.nanoTime();
-            if (remaining <= 0L || stopping || cell.get() != null) {
+            if (remaining <= 0L || stopping) {
                 return;
             }
             if (remaining > margin) {
