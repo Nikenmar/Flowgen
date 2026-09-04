@@ -89,6 +89,8 @@ public final class VulkanPresenter implements AutoCloseable {
     private final AtomicReference<Throwable> presentFailure = new AtomicReference<>();
     private final AtomicLong shownFrames = new AtomicLong();
     private final AtomicLong shownFramesSinceRead = new AtomicLong();
+    /** When this mod last actually put something on the screen. */
+    private final AtomicLong lastShownNanos = new AtomicLong();
     private final AtomicLong renderedFrames = new AtomicLong();
     private final AtomicLong droppedFrames = new AtomicLong();
     private final AtomicLong swapchainRebuilds = new AtomicLong();
@@ -1329,9 +1331,32 @@ public final class VulkanPresenter implements AutoCloseable {
      * so it is not read - which is what lets standing down give the frames back in full
      * rather than merely stop generating.
      */
-    /** Whether extra frames are being made right now, which decides who owns the window. */
-    public boolean generating() {
-        return generating;
+    /**
+     * Whether this mod is actually putting frames on the screen right now.
+     * <p>
+     * The question the caller is really asking is whether a refused frame can be thrown
+     * away without the screen going still, and "generation is switched on" does not answer
+     * it. Generation being on is a decision; presenting is an outcome, and the two come
+     * apart exactly when something has gone wrong - a worker that has stopped keeping up
+     * refuses every frame, and if those are dropped on the strength of the decision alone
+     * the picture simply stops. Measured in the session that introduced this: fifty frames
+     * offered and fifty refused in one second, with the graph having slowed from 3 ms to
+     * 37, and nothing reaching the screen at all.
+     * <p>
+     * So it asks the outcome. Two rendered periods of silence is far longer than the
+     * fraction of one that separates our presents when this is working, and short enough
+     * that the game takes the window back before a person could see the picture stop.
+     */
+    public boolean presentingNow() {
+        if (!generating) {
+            return false;
+        }
+        long last = lastShownNanos.get();
+        if (last == 0L) {
+            return false;
+        }
+        long silence = System.nanoTime() - last;
+        return silence < Math.max(2L * pacer.periodNanos(), 33_000_000L);
     }
 
     public boolean wantsWorld() {
@@ -1382,6 +1407,7 @@ public final class VulkanPresenter implements AutoCloseable {
     void noteShownFrame() {
         shownFrames.incrementAndGet();
         shownFramesSinceRead.incrementAndGet();
+        lastShownNanos.set(System.nanoTime());
     }
 
     /**

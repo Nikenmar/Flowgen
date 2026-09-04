@@ -310,7 +310,7 @@ public final class Presentation {
                 //
                 // When generation is off this does not apply: then the mod presents nothing
                 // at all, OpenGL owns the window outright, and the swap must go ahead.
-                return active.generating();
+                return active.presentingNow();
             }
 
             readIntoSharedBuffer(target.frameBufferId, active.finalGlBuffer(), width, height);
