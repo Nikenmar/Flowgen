@@ -178,6 +178,8 @@ public final class VulkanPresenter implements AutoCloseable {
     private boolean presentThreadCaptures;
     private boolean presentThreadPaced;
     private boolean restartPresentThread;
+    /** The display-sync setting the live swapchain was built for. */
+    private boolean displaySyncWanted = LsfgConfig.displaySync();
     private boolean worldCaptured;
     private boolean vsync = true;
     private boolean probed;
@@ -266,6 +268,17 @@ public final class VulkanPresenter implements AutoCloseable {
     public void setVsync(boolean enabled) {
         if (vsync != enabled) {
             vsync = enabled;
+            restartPresentThread = true;
+        }
+        // The present mode is decided when a chain is created and can be changed no other
+        // way, so a setting that selects one has to ask for a rebuild itself.
+        //
+        // This is the trap that made the display-pacing option before this one a dead
+        // switch: it was read at creation, nothing rebuilt on a toggle, and the chain kept
+        // whatever mode it already had until an unrelated resize. Someone flipping it back
+        // and forth correctly reported that both positions felt identical, and they were.
+        if (displaySyncWanted != LsfgConfig.displaySync()) {
+            displaySyncWanted = LsfgConfig.displaySync();
             restartPresentThread = true;
         }
     }
