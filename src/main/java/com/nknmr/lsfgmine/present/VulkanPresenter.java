@@ -1329,6 +1329,11 @@ public final class VulkanPresenter implements AutoCloseable {
      * so it is not read - which is what lets standing down give the frames back in full
      * rather than merely stop generating.
      */
+    /** Whether extra frames are being made right now, which decides who owns the window. */
+    public boolean generating() {
+        return generating;
+    }
+
     public boolean wantsWorld() {
         if (lsfgGraph == null) {
             return false;

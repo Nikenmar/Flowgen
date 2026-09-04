@@ -292,7 +292,25 @@ public final class Presentation {
             // Everything able to decline this frame happens inside beginFrame, before any
             // OpenGL work is committed, so a refusal here costs nothing but a fallback.
             if (active.beginFrame(width, height, false) == 0) {
-                return false;
+                // While extra frames are being made, a refused one is dropped rather than
+                // handed to OpenGL.
+                //
+                // The window can have one presenter. DXGI binds a handle to a single
+                // swapchain, and a WGL buffer swap takes the composition source away from
+                // the Vulkan chain, which comes back as OUT_OF_DATE and a rebuild. Letting
+                // the odd refused frame swap for itself is not a graceful fallback in that
+                // state, it is a second presenter fighting for the same window: measured at
+                // twelve to eighteen OpenGL swaps a second interleaved at arbitrary moments
+                // between a hundred and forty-four evenly paced Vulkan presents.
+                //
+                // Nothing is lost by dropping it. The mod is presenting two frames for
+                // every one it takes, so the picture is being replaced far faster than this
+                // frame could have improved it, and its content is a fraction of a step
+                // away from frames that do reach the screen.
+                //
+                // When generation is off this does not apply: then the mod presents nothing
+                // at all, OpenGL owns the window outright, and the swap must go ahead.
+                return active.generating();
             }
 
             readIntoSharedBuffer(target.frameBufferId, active.finalGlBuffer(), width, height);
