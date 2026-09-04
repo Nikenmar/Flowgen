@@ -318,7 +318,7 @@ final class PresentThread implements AutoCloseable {
         lastOutputStep = job.stepNanos();
         lastPeriod = job.periodNanos();
         lastInterpolate = job.interpolate();
-        lastPaced = requestPacing && swapchain.paced();
+        lastPaced = requestPacing && (swapchain.paced() || swapchain.displaySynced());
         lastTimestep = job.timesteps().length > 0 ? job.timesteps()[0] : 1.0f;
         boolean submitted = false;
         try {
@@ -329,7 +329,8 @@ final class PresentThread implements AutoCloseable {
             if (job.reportProbe()) {
                 owner.reportProbe();
             }
-            int reportMultiplier = requestPacing && swapchain.paced() && job.interpolate()
+            int reportMultiplier = requestPacing && job.interpolate()
+                    && (swapchain.paced() || swapchain.displaySynced())
                     ? effectiveMultiplier : 1;
             long reportStep = Math.max(
                     1L, job.stepNanos() * job.multiplier() / reportMultiplier);
@@ -444,8 +445,13 @@ final class PresentThread implements AutoCloseable {
     }
 
     private void presentOutputs(PresentJob job, long value) {
-        boolean paced = requestPacing && swapchain.paced() && job.interpolate();
-        int outputs = paced ? Math.max(1, Math.min(effectiveMultiplier, job.generatedCount() + 1)) : 1;
+        // Whether a rendered frame may carry a whole batch, and separately whether this
+        // thread is the one spacing it. Under display sync the batch goes out back to back
+        // and the panel does the spacing.
+        boolean batched = requestPacing && job.interpolate()
+                && (swapchain.paced() || swapchain.displaySynced());
+        boolean paced = batched && swapchain.paced();
+        int outputs = batched ? Math.max(1, Math.min(effectiveMultiplier, job.generatedCount() + 1)) : 1;
         // The output interval as the clock planned it. Rescaling it by the multiplier and
         // the number of outputs is a leftover from when the ratio was a whole number: with
         // one output it doubles the interval, and it disagrees with the clock the offsets

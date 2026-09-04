@@ -79,6 +79,7 @@ public final class VkSwapchain implements AutoCloseable {
     private final int height;
     private final boolean vsync;
     private final boolean paced;
+    private final boolean displaySynced;
     /** Whether this swapchain was created with latency mode declared. */
     private final boolean latencyEnabled;
     private final int surfaceMinImageCount;
@@ -93,6 +94,7 @@ public final class VkSwapchain implements AutoCloseable {
             int height,
             boolean vsync,
             boolean paced,
+            boolean displaySynced,
             int surfaceMinImageCount,
             boolean latencyEnabled
     ) {
@@ -106,6 +108,7 @@ public final class VkSwapchain implements AutoCloseable {
         this.height = height;
         this.vsync = vsync;
         this.paced = paced;
+        this.displaySynced = displaySynced;
         this.surfaceMinImageCount = surfaceMinImageCount;
     }
 
@@ -157,6 +160,11 @@ public final class VkSwapchain implements AutoCloseable {
             int surfaceFormat = chooseFormat(context, surface, stack);
             int presentMode = choosePresentMode(context, surface, vsync, paced, stack);
             boolean pacingAvailable = paced && presentMode == pacedPresentMode(vsync);
+            // A FIFO chain still carries a whole batch; the panel spaces it rather than
+            // this mod's clock. Kept apart from pacingAvailable, which answers a different
+            // question: how many presents a rendered frame may have.
+            boolean displaySynced = paced && !pacingAvailable
+                    && presentMode == VK_PRESENT_MODE_FIFO_KHR;
 
             int surfaceMinImageCount = capabilities.minImageCount();
             int requestedImages = surfaceMinImageCount + 1 + Math.max(0, extraImages);
@@ -263,6 +271,7 @@ public final class VkSwapchain implements AutoCloseable {
                     height,
                     vsync,
                     pacingAvailable,
+                    displaySynced,
                     surfaceMinImageCount,
                     wantsLatency
             );
@@ -310,6 +319,28 @@ public final class VkSwapchain implements AutoCloseable {
             // FIFO is the only mode guaranteed to exist, and it is what vsync means.
             return VK_PRESENT_MODE_FIFO_KHR;
         }
+
+        // Let the panel follow us, when the panel can.
+        //
+        // A variable-refresh display holds each frame for exactly as long as the
+        // application asks, which is what makes a generated frame land where it was meant
+        // to. It engages on a FIFO chain: the driver then paces the panel to our rate
+        // instead of pacing us to a fixed one, so the usual objection to FIFO - that a
+        // present blocks until the next boundary - does not apply while we stay under the
+        // panel's ceiling.
+        //
+        // Lossless Scaling runs this way on this machine (GsyncSupport in its settings),
+        // with the same multiplier and the same flow scale as this mod, and the person
+        // testing reports its result feels different at identical frame rates. This is the
+        // one difference between the two that is not about the interpolation.
+        //
+        // Off by default because it has to be measured, not argued: if the panel is not in
+        // variable-refresh mode, FIFO is exactly the blocking present the objection
+        // describes.
+        if (com.nknmr.lsfgmine.config.LsfgConfig.displaySync()) {
+            return VK_PRESENT_MODE_FIFO_KHR;
+        }
+
         IntBuffer count = stack.mallocInt(1);
         VkUtil.check(
                 vkGetPhysicalDeviceSurfacePresentModesKHR(context.physicalDevice(), surface, count, null),
@@ -348,6 +379,11 @@ public final class VkSwapchain implements AutoCloseable {
             return VK_PRESENT_MODE_IMMEDIATE_KHR;
         }
         return mailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;
+    }
+
+    /** Whether the panel is spacing the batch because this mod asked it to. */
+    public boolean displaySynced() {
+        return displaySynced;
     }
 
     private static int pacedPresentMode(boolean vsync) {

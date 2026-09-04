@@ -41,6 +41,7 @@ public final class LsfgConfig {
     private static final String KEY_VALIDATION = "debug_validation";
     private static final String KEY_LOW_LATENCY = "low_latency";
     private static final String KEY_SKEW = "interpolation_skew";
+    private static final String KEY_DISPLAY_SYNC = "display_sync";
     private static final String KEY_DUMP_FRAMES = "debug_dump_frames";
 
     public static final int MIN_MULTIPLIER = 2;
@@ -62,6 +63,8 @@ public final class LsfgConfig {
     private static String lowLatency = "off";
     /** How far the generated frame leans toward the newer of the two frames it sits between. */
     private static double interpolationSkew;
+    /** Whether the panel is asked to follow our rate rather than the other way round. */
+    private static boolean displaySync;
 
     private LsfgConfig() {
     }
@@ -93,6 +96,7 @@ public final class LsfgConfig {
         String mode = properties.getProperty(KEY_LOW_LATENCY, "off").trim().toLowerCase(java.util.Locale.ROOT);
         lowLatency = mode.equals("on") || mode.equals("boost") || mode.equals("always") ? mode : "off";
         interpolationSkew = clamp(readDouble(properties, KEY_SKEW, 0.0), 0.0, 1.0);
+        displaySync = readBoolean(properties, KEY_DISPLAY_SYNC, false);
     }
 
     public static synchronized void save() {
@@ -108,6 +112,7 @@ public final class LsfgConfig {
         properties.setProperty(KEY_DUMP_FRAMES, Integer.toString(dumpFrames));
         properties.setProperty(KEY_LOW_LATENCY, lowLatency);
         properties.setProperty(KEY_SKEW, Double.toString(interpolationSkew));
+        properties.setProperty(KEY_DISPLAY_SYNC, Boolean.toString(displaySync));
         try {
             Path parent = FILE.getParent();
             if (parent != null) {
@@ -237,6 +242,24 @@ public final class LsfgConfig {
     public static synchronized void setInterpolationSkew(double value) {
         load();
         interpolationSkew = clamp(value, 0.0, 1.0);
+    }
+
+    /**
+     * Ask the display to follow the mod's rate instead of the mod chasing the display.
+     * <p>
+     * On a variable-refresh panel this is what makes a generated frame last exactly as long
+     * as it was meant to: the driver paces the panel to us. Without one it is a plain FIFO
+     * chain and a present waits for the next boundary, which is a different and worse
+     * trade, so it stays off until someone has looked.
+     */
+    public static synchronized boolean displaySync() {
+        load();
+        return displaySync;
+    }
+
+    public static synchronized void setDisplaySync(boolean enabled) {
+        load();
+        displaySync = enabled;
     }
 
     public static synchronized String lowLatency() {
