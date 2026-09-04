@@ -178,6 +178,9 @@ public final class VulkanPresenter implements AutoCloseable {
     private boolean presentThreadCaptures;
     private boolean presentThreadPaced;
     private boolean restartPresentThread;
+    /** When the interpolation graph was last attempted, so a failure is retried but not spun on. */
+    private long lastGraphAttemptNanos;
+    private static final long GRAPH_RETRY_NANOS = 5_000_000_000L;
     /** The display-sync setting the live swapchain was built for. */
     private boolean displaySyncWanted = LsfgConfig.displaySync();
     private boolean worldCaptured;
@@ -351,8 +354,27 @@ public final class VulkanPresenter implements AutoCloseable {
         // presenting through Vulkan, and then nothing: not one paced frame until the world
         // was left. It also explains a resize behaving the same way.
         int multiplier = Math.max(1, LsfgConfig.multiplier());
+        // A graph that failed to build is asked for again, because otherwise it is never
+        // asked for again at all.
+        //
+        // It is built in one place, from one caller: the resource test just below, which
+        // fires only when the buffers are missing, the size changed, or the multiplier
+        // changed. After a failed build the buffers exist, the size matches and the
+        // multiplier is unchanged, so nothing ever asks a second time - and everything
+        // downstream reads as healthy. wantsWorld returns false on a null graph before it
+        // reaches the policy, so the policy stops being consulted; the worker runs unpaced;
+        // every counter reports a contented 1.0x. The player sees the mod load, the log say
+        // it is presenting through Vulkan, and the ratio never move, with the one build
+        // error scrolled far out of sight in a modpack's log.
+        //
+        // This is the same shape as the stand-down door found earlier today - the question
+        // that could clear the state sat behind the state - one level up. A few seconds
+        // between attempts, so a graph that cannot build does not try on every frame.
+        boolean graphMissing = lsfgPipelines != null && lsfgGraph == null
+                && System.nanoTime() - lastGraphAttemptNanos > GRAPH_RETRY_NANOS;
         if (worldCapture[0] == null || !worldCapture[0].matches(width, height)
-                || resourceMultiplier != multiplier) {
+                || resourceMultiplier != multiplier || graphMissing) {
+            lastGraphAttemptNanos = System.nanoTime();
             recreateCapture(width, height, multiplier);
         }
         if (worldCapture[captureSlot] == null || finalCapture[captureSlot] == null
