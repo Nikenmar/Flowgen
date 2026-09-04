@@ -89,11 +89,26 @@ final class PresentThread implements AutoCloseable {
     private VkSwapchain swapchain;
     private FrameRing frameRing;
     private TimelineSemaphore timeline;
-    private VkCommandBuffer computeCommandBuffer;
+    /**
+     * Two command buffers in rotation, for the same reason there are two capture sets.
+     * <p>
+     * A command buffer cannot be re-recorded while the device is still executing it, so with
+     * one of them every interpolation had to wait for the previous one to finish before it
+     * could even be written down. That wait is what the log called the worker's wait:
+     * 17 to 19 ms against a graph costing 3. It was not the interpolation being slow, it
+     * was the next one having nowhere to be recorded - and it set the worker's throughput
+     * at about 54 jobs a second while the game was offering 90, which is why a third of
+     * every second's frames went back to OpenGL and the ratio sat near one.
+     * <p>
+     * With two, a recording waits on the submission two back rather than the one just made,
+     * and that one finished long ago.
+     */
+    private static final int COMPUTE_BUFFERS = 2;
+    private final VkCommandBuffer[] computeCommandBuffers = new VkCommandBuffer[COMPUTE_BUFFERS];
     /** Two device timestamps around the interpolation, or zero when it has no counter. */
     private long queryPool;
     private double timestampPeriod;
-    private boolean queryPending;
+    private final boolean[] queryPending = new boolean[COMPUTE_BUFFERS];
     private long graphNanosTotal;
     private int graphSamples;
     private long graphNanosWorst;
@@ -242,7 +257,9 @@ final class PresentThread implements AutoCloseable {
                                 + "device does not report");
             }
             timeline = TimelineSemaphore.create(context);
-            computeCommandBuffer = allocateCommandBuffer();
+            for (int i = 0; i < COMPUTE_BUFFERS; i++) {
+                computeCommandBuffers[i] = allocateCommandBuffer();
+            }
             createGraphTimer();
             owner.initialiseOwnedImages();
         }
@@ -307,7 +324,11 @@ final class PresentThread implements AutoCloseable {
     }
 
     private long submitCompute(PresentJob job) {
-        if (timeline != null && timelineValue > 0L) {
+        // Which buffer this recording goes into, and which submission last used it.
+        int index = (int) (timelineValue % COMPUTE_BUFFERS);
+        long reusable = timelineValue - (COMPUTE_BUFFERS - 1);
+        VkCommandBuffer computeCommandBuffer = computeCommandBuffers[index];
+        if (timeline != null && reusable > 0L) {
             // How long this blocks is the number the engagement rule needs. Not how long an
             // interpolation takes - that cannot be had from here, because by the time the
             // next job arrives the GPU has usually long finished - but whether it finished
@@ -315,7 +336,7 @@ final class PresentThread implements AutoCloseable {
             // the graph fits inside a rendered frame. If it did not, the wait is exactly
             // the amount by which it overran.
             long waitedFrom = System.nanoTime();
-            while (!stopping && !timeline.await(timelineValue, POLL_NANOS)) {
+            while (!stopping && !timeline.await(reusable, POLL_NANOS)) {
                 // Bounded so teardown cannot strand this daemon in a driver wait.
             }
             owner.noteInterpolationOverrun(System.nanoTime() - waitedFrom);
@@ -326,7 +347,7 @@ final class PresentThread implements AutoCloseable {
             // stop instead: the caller has not marked the job submitted, so it drains the
             // handover semaphore, and teardown waits the device idle before anything is
             // destroyed. Giving up a frame during shutdown costs nothing.
-            if (!timeline.await(timelineValue, 0L)) {
+            if (!timeline.await(reusable, 0L)) {
                 throw new VkUtil.VulkanException(
                         "Stopped while the previous interpolation was still running");
             }
@@ -343,22 +364,25 @@ final class PresentThread implements AutoCloseable {
             // finished - so the wait is zero on a fast machine whatever the graph cost.
             // These two ticks are the duration itself, and the timeline wait just above
             // guarantees the previous pair's ticks are already readable.
+            // Its own three slots, read before they are reset. The submission that wrote
+            // them is the one just waited for, so the results are there.
+            final int base = index * 3;
             if (queryPool != 0L) {
-                readGraphTime(stack);
-                vkCmdResetQueryPool(computeCommandBuffer, queryPool, 0, 3);
+                readGraphTime(stack, index);
+                vkCmdResetQueryPool(computeCommandBuffer, queryPool, base, 3);
                 vkCmdWriteTimestamp(computeCommandBuffer,
-                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool, 0);
+                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool, base);
             }
             owner.recordCompute(stack, computeCommandBuffer, job, buffer -> {
                 if (queryPool != 0L) {
                     vkCmdWriteTimestamp(
-                            buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, 1);
+                            buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, base + 1);
                 }
             });
             if (queryPool != 0L) {
                 vkCmdWriteTimestamp(computeCommandBuffer,
-                        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, 2);
-                queryPending = true;
+                        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, base + 2);
+                queryPending[index] = true;
             }
             VkUtil.check(vkEndCommandBuffer(computeCommandBuffer), "vkEndCommandBuffer");
 
@@ -860,7 +884,8 @@ final class PresentThread implements AutoCloseable {
     }
 
     private void destroyVulkanState() {
-        if (swapchain == null && frameRing == null && timeline == null && computeCommandBuffer == null
+        if (swapchain == null && frameRing == null && timeline == null
+                && computeCommandBuffers[0] == null
                 && queryPool == 0L) {
             return;
         }
@@ -875,9 +900,12 @@ final class PresentThread implements AutoCloseable {
         } catch (Throwable throwable) {
             fail(throwable);
         }
-        if (computeCommandBuffer != null) {
-            vkFreeCommandBuffers(context.device(), context.commandPool(), computeCommandBuffer);
-            computeCommandBuffer = null;
+        for (int i = 0; i < COMPUTE_BUFFERS; i++) {
+            if (computeCommandBuffers[i] != null) {
+                vkFreeCommandBuffers(
+                        context.device(), context.commandPool(), computeCommandBuffers[i]);
+                computeCommandBuffers[i] = null;
+            }
         }
         if (timeline != null) {
             timeline.close();
@@ -929,7 +957,7 @@ final class PresentThread implements AutoCloseable {
                     org.lwjgl.vulkan.VkQueryPoolCreateInfo.calloc(stack)
                             .sType(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO)
                             .queryType(VK_QUERY_TYPE_TIMESTAMP)
-                            .queryCount(3);
+                            .queryCount(3 * COMPUTE_BUFFERS);
             long[] pool = new long[1];
             if (vkCreateQueryPool(context.device(), info, null, pool) == 0) {
                 queryPool = pool[0];
@@ -938,14 +966,15 @@ final class PresentThread implements AutoCloseable {
     }
 
     /** Reads the previous pair's ticks, which the timeline wait has already guaranteed. */
-    private void readGraphTime(MemoryStack stack) {
-        if (!queryPending) {
+    private void readGraphTime(MemoryStack stack, int index) {
+        if (!queryPending[index]) {
             return;
         }
-        queryPending = false;
+        queryPending[index] = false;
         java.nio.LongBuffer results = stack.mallocLong(3);
         int status = vkGetQueryPoolResults(
-                context.device(), queryPool, 0, 3, results, Long.BYTES, VK_QUERY_RESULT_64_BIT);
+                context.device(), queryPool, index * 3, 3, results, Long.BYTES,
+                VK_QUERY_RESULT_64_BIT);
         if (status != 0) {
             return;
         }
