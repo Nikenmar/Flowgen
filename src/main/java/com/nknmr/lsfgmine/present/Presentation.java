@@ -669,8 +669,12 @@ public final class Presentation {
             LSFGMine.LOGGER.error(
                     "The Vulkan device is still in use and is being left alone. Frame "
                             + "generation is off for this session; the game continues.");
-            unavailable = true;
-            unavailableReason = "the present thread would not stop";
+            // Deliberately not latched. The takeover is gone either way, and the frames
+            // are back with the game; refusing to try again for the rest of the session
+            // turns one stubborn shutdown into a mod that cannot be switched on, which is
+            // exactly the complaint this whole path exists to answer. A retry allocates a
+            // fresh device beside the one that leaked, which is worth it for a switch that
+            // works.
             lsfg = null;
             context = null;
             surface = 0L;

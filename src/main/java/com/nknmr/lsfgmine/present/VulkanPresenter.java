@@ -2090,6 +2090,11 @@ public final class VulkanPresenter implements AutoCloseable {
      */
     public boolean closeAndReport() {
         cancelPendingClaim();
+        // Before the worker is asked to stop, not after. The wait sitting in OpenGL's
+        // stream is satisfied by work on the very queue the worker is about to wait idle
+        // on: release it first and both sides finish, release it afterwards and the worker
+        // has already spent its five seconds while OpenGL was still stuck.
+        releaseOpenGlWaits();
         if (!stopPresentThread()) {
             // The worker is still inside a device wait. Nothing it touches may be freed,
             // and that includes the device itself - destroying it from here is undefined,
@@ -2097,7 +2102,6 @@ public final class VulkanPresenter implements AutoCloseable {
             // its sound still playing. That is what switching frame generation off did.
             return false;
         }
-        releaseOpenGlWaits();
         destroyCapture();
         for (int slot = 0; slot < SLOTS; slot++) {
             if (glFinished[slot] != null) {
