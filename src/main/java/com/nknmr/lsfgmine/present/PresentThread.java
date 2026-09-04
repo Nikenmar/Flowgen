@@ -147,6 +147,8 @@ final class PresentThread implements AutoCloseable {
     private long lastOutputStep;
     private long lastPeriod;
     private boolean lastInterpolate;
+    /** The instant the last generated frame depicted, which is the one taste control. */
+    private float lastTimestep;
     private boolean lastPaced;
 
     PresentThread(
@@ -317,6 +319,7 @@ final class PresentThread implements AutoCloseable {
         lastPeriod = job.periodNanos();
         lastInterpolate = job.interpolate();
         lastPaced = requestPacing && swapchain.paced();
+        lastTimestep = job.timesteps().length > 0 ? job.timesteps()[0] : 1.0f;
         boolean submitted = false;
         try {
             long value = submitCompute(job);
@@ -883,12 +886,12 @@ final class PresentThread implements AutoCloseable {
         LSFGMine.LOGGER.info(
                 "Present pacing: shown={}, rendered={}, multiplier={}, step={} ms, jitter={} ms, "
                         + "dropped={}, swapchain rebuilds={}, planned={} gen, outputStep={} ms, "
-                        + "period={} ms, interpolate={}, paced={}{}",
+                        + "period={} ms, interpolate={}, paced={}, t={}{}",
                 shown - shownAtReport, rendered - renderedAtReport, effectiveMultiplier,
                 stepNanos / 1_000_000.0d, jitterMs, dropped - droppedAtReport,
                 rebuilds - rebuildsAtReport, lastPlannedGenerated,
                 lastOutputStep / 1_000_000.0d, lastPeriod / 1_000_000.0d,
-                lastInterpolate, lastPaced,
+                lastInterpolate, lastPaced, lastTimestep,
                 graphTimeReport() + dropReport() + context.memoryReport()
         );
         shownAtReport = shown;
