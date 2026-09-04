@@ -109,8 +109,8 @@ final class PresentThread implements AutoCloseable {
      * reasoning about which was firing, wrongly, twice. They are counted separately now
      * because the answer costs three integers and the guessing has cost far more.
      */
-    private int dropsNewerJob;
-    private int dropsLate;
+    /** Extras that ran past their moment and were shown anyway, which is the right thing. */
+    private int lateShown;
     private int dropsPresentFailed;
     /** How far past its moment the last late frame was, which says whether it was close. */
     private long lastLatenessNanos;
@@ -282,7 +282,7 @@ final class PresentThread implements AutoCloseable {
         lastOutputStep = job.stepNanos();
         lastPeriod = job.periodNanos();
         lastInterpolate = job.interpolate();
-        lastPaced = requestPacing && swapchain.paced();
+        lastPaced = requestPacing && (swapchain.paced() || swapchain.displayPaced());
         boolean submitted = false;
         try {
             long value = submitCompute(job);
@@ -292,7 +292,8 @@ final class PresentThread implements AutoCloseable {
             if (job.reportProbe()) {
                 owner.reportProbe();
             }
-            int reportMultiplier = requestPacing && swapchain.paced() && job.interpolate()
+            int reportMultiplier = requestPacing && job.interpolate()
+                    && (swapchain.paced() || swapchain.displayPaced())
                     ? effectiveMultiplier : 1;
             long reportStep = Math.max(
                     1L, job.stepNanos() * job.multiplier() / reportMultiplier);
@@ -400,8 +401,14 @@ final class PresentThread implements AutoCloseable {
     }
 
     private void presentOutputs(PresentJob job, long value) {
-        boolean paced = requestPacing && swapchain.paced() && job.interpolate();
-        int outputs = paced ? Math.max(1, Math.min(effectiveMultiplier, job.generatedCount() + 1)) : 1;
+        // Whether a rendered frame may carry a whole batch, and separately whether this
+        // thread is the one that spaces it. Under display pacing the batch is submitted
+        // back to back and the panel does the spacing, so the outputs are planned exactly
+        // as before and every deadline is now.
+        boolean batched = requestPacing && job.interpolate()
+                && (swapchain.paced() || swapchain.displayPaced());
+        boolean paced = batched && swapchain.paced();
+        int outputs = batched ? Math.max(1, Math.min(effectiveMultiplier, job.generatedCount() + 1)) : 1;
         // The output interval as the clock planned it. Rescaling it by the multiplier and
         // the number of outputs is a leftover from when the ratio was a whole number: with
         // one output it doubles the interval, and it disagrees with the clock the offsets
@@ -487,35 +494,31 @@ final class PresentThread implements AutoCloseable {
                     ? job.offsets()[step]
                     : job.realOffset();
             long deadline = paced ? base + offset : System.nanoTime();
-            // Late by half a step, not merely past a moment that is by construction now.
-            //
-            // A generated frame's offset within its pair is zero - FramePacer.plan spaces
-            // the batch from the pair's start, so the first output is due the instant the
-            // batch begins - and the microseconds spent computing the anchor are already
-            // enough to put "now" past it. So this read every batch as late and cancelled
-            // every generated frame, which is what the counters said once they were split
-            // apart: newer job 44, late 0, present failed 0, every second.
-            //
-            // Half a step is the same slack the test below the wait uses, and the two are
-            // asking the same question.
-            if (cell.get() != null && step < last
-                    && System.nanoTime() - deadline > stepNanos / 2L) {
-                dropsNewerJob += last - step;
-                owner.noteDroppedFrames(last - step);
-                step = last;
-                deadline = System.nanoTime();
-            }
             waitUntil(deadline, stepNanos);
             long now = System.nanoTime();
-            // Lateness may drop a generated frame; it may not drop the real one.
+            // A late frame is shown late. It is not thrown away.
+            //
+            // This used to cancel a generated frame that had missed its moment, and cancel
+            // the rest of a batch when a newer job was waiting. Neither is what anyone else
+            // in this field does: Lossless Scaling, lsfg-vk and NVIDIA's own generator all
+            // hold the real frame back further and show the generated one late, and none of
+            // them cancels a batch because the game produced another frame. Cancelling is
+            // strictly worse than being late - the interpolation has already been computed
+            // and paid for in full by the time this is decided, so dropping it spends the
+            // whole cost and shows nothing for it, and it is the picture between two real
+            // frames, so leaving it out is a visible gap rather than a small mistiming.
+            //
+            // Counted, because how late the extras run is worth reading even when none of
+            // them are lost.
             if (paced && step < last && now - deadline > stepNanos / 2L) {
-                dropsLate++;
+                lateShown++;
                 lastLatenessNanos = now - deadline;
-                owner.noteDroppedFrames(1);
+                // Far enough behind that the anchor is describing a schedule that no longer
+                // exists. Move it to where the batch actually is rather than dragging the
+                // rest of the pair through a past that cannot be caught up with.
                 if (now - deadline > stepNanos * 4L) {
                     base = now - (long) (step + 1) * stepNanos;
                 }
-                continue;
             }
             if (!presentOne(job, step, outputs, value)) {
                 dropsPresentFailed += outputs - step;
@@ -971,14 +974,13 @@ final class PresentThread implements AutoCloseable {
 
     /** Which condition dropped the generated frames, since all three report the same total. */
     private String dropReport() {
-        if (dropsNewerJob == 0 && dropsLate == 0 && dropsPresentFailed == 0) {
+        if (lateShown == 0 && dropsPresentFailed == 0) {
             return "";
         }
         String text = String.format(
-                ", dropped by: newer job %d, late %d (last by %.2f ms), present failed %d",
-                dropsNewerJob, dropsLate, lastLatenessNanos / 1.0e6, dropsPresentFailed);
-        dropsNewerJob = 0;
-        dropsLate = 0;
+                ", %d shown late (last by %.2f ms), %d lost to a failed present",
+                lateShown, lastLatenessNanos / 1.0e6, dropsPresentFailed);
+        lateShown = 0;
         dropsPresentFailed = 0;
         return text;
     }

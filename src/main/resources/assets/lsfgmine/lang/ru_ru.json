@@ -8,6 +8,8 @@
   "lsfgmine.options.flow_scale.tooltip": "Разрешение расчёта движения. Ниже — быстрее и более размыто в движении.",
   "lsfgmine.options.performance": "Режим производительности",
   "lsfgmine.options.performance.tooltip": "Облегчённые варианты шейдеров. Быстрее, интерполяция чуть хуже.",
+  "lsfgmine.options.display_paced": "Ритм от монитора",
+  "lsfgmine.options.display_paced.tooltip": "Расстановкой кадров занимается монитор, а не мод. Кадры передаются вместе и выходят на границах развёртки панели, отчего ход получается ровным без собственных часов мода. Показ при этом ждёт панель, так что это обмен небольшой задержки на ровность. Стоит попробовать, если картинка идёт неровно.",
   "lsfgmine.options.hdr": "HDR",
   "lsfgmine.options.dll.found": "Lossless Scaling: найден",
   "lsfgmine.options.dll.missing": "Lossless Scaling: не найден",

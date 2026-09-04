@@ -40,6 +40,7 @@ public final class LsfgConfig {
     private static final String KEY_PRESENT_TEST = "debug_present_test";
     private static final String KEY_VALIDATION = "debug_validation";
     private static final String KEY_LOW_LATENCY = "low_latency";
+    private static final String KEY_DISPLAY_PACED = "display_paced";
     private static final String KEY_DUMP_FRAMES = "debug_dump_frames";
 
     public static final int MIN_MULTIPLIER = 2;
@@ -59,6 +60,8 @@ public final class LsfgConfig {
     private static boolean validation;
     private static int dumpFrames;
     private static String lowLatency = "off";
+    /** Whether the display engine lays the frames out instead of this mod's own clock. */
+    private static boolean displayPaced;
 
     private LsfgConfig() {
     }
@@ -89,6 +92,7 @@ public final class LsfgConfig {
         dumpFrames = clamp(readInt(properties, KEY_DUMP_FRAMES, 0), 0, 16);
         String mode = properties.getProperty(KEY_LOW_LATENCY, "off").trim().toLowerCase(java.util.Locale.ROOT);
         lowLatency = mode.equals("on") || mode.equals("boost") || mode.equals("always") ? mode : "off";
+        displayPaced = readBoolean(properties, KEY_DISPLAY_PACED, false);
     }
 
     public static synchronized void save() {
@@ -103,6 +107,7 @@ public final class LsfgConfig {
         properties.setProperty(KEY_VALIDATION, Boolean.toString(validation));
         properties.setProperty(KEY_DUMP_FRAMES, Integer.toString(dumpFrames));
         properties.setProperty(KEY_LOW_LATENCY, lowLatency);
+        properties.setProperty(KEY_DISPLAY_PACED, Boolean.toString(displayPaced));
         try {
             Path parent = FILE.getParent();
             if (parent != null) {
@@ -219,6 +224,26 @@ public final class LsfgConfig {
      * having somewhere to put a generated frame. {@code boost} additionally keeps the GPU
      * clocks up while the thread is held, which costs power for a little more consistency.
      */
+    /**
+     * Hand the spacing of the frames to the display engine rather than keeping it here.
+     * <p>
+     * FIFO presents are released at the panel's own boundaries, so the extras land on the
+     * refresh grid without this mod computing a deadline for each one. lsfg-vk does exactly
+     * this and does no pacing of its own at all. The trade is that a present now blocks
+     * until the panel is ready, so the worker's own rhythm is set by the display and a
+     * generated frame that is not ready in time waits a whole refresh rather than a
+     * fraction of a step.
+     */
+    public static synchronized boolean displayPaced() {
+        load();
+        return displayPaced;
+    }
+
+    public static synchronized void setDisplayPaced(boolean enabled) {
+        load();
+        displayPaced = enabled;
+    }
+
     public static synchronized String lowLatency() {
         load();
         return lowLatency;

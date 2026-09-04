@@ -8,6 +8,8 @@
   "lsfgmine.options.flow_scale.tooltip": "Resolution of the motion estimation pass. Lower is faster and blurrier in motion.",
   "lsfgmine.options.performance": "Performance Mode",
   "lsfgmine.options.performance.tooltip": "Uses the lighter shader variants. Faster, slightly worse interpolation.",
+  "lsfgmine.options.display_paced": "Display pacing",
+  "lsfgmine.options.display_paced.tooltip": "Let the monitor space the generated frames instead of the mod. Frames are handed over together and released at the panel's own refresh boundaries, which gives an even cadence without a clock of the mod's own. Presenting then waits for the panel, so this trades a little latency for evenness. Worth trying if the picture is uneven.",
   "lsfgmine.options.hdr": "HDR",
   "lsfgmine.options.dll.found": "Lossless Scaling: found",
   "lsfgmine.options.dll.missing": "Lossless Scaling: not found",

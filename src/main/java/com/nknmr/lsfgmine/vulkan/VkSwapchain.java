@@ -79,6 +79,7 @@ public final class VkSwapchain implements AutoCloseable {
     private final int height;
     private final boolean vsync;
     private final boolean paced;
+    private final boolean displayPaced;
     /** Whether this swapchain was created with latency mode declared. */
     private final boolean latencyEnabled;
     private final int surfaceMinImageCount;
@@ -93,6 +94,7 @@ public final class VkSwapchain implements AutoCloseable {
             int height,
             boolean vsync,
             boolean paced,
+            boolean displayPaced,
             int surfaceMinImageCount,
             boolean latencyEnabled
     ) {
@@ -106,6 +108,7 @@ public final class VkSwapchain implements AutoCloseable {
         this.height = height;
         this.vsync = vsync;
         this.paced = paced;
+        this.displayPaced = displayPaced;
         this.surfaceMinImageCount = surfaceMinImageCount;
     }
 
@@ -157,6 +160,12 @@ public final class VkSwapchain implements AutoCloseable {
             int surfaceFormat = chooseFormat(context, surface, stack);
             int presentMode = choosePresentMode(context, surface, vsync, paced, stack);
             boolean pacingAvailable = paced && presentMode == pacedPresentMode(vsync);
+            // The chain still carries a whole batch; what it does not carry is a clock of
+            // ours. Kept apart from pacingAvailable because that flag decides two different
+            // things - how many presents a rendered frame may have, and who decides when
+            // each of them goes out - and the display engine answers only the second.
+            boolean displayPaced = paced && !pacingAvailable
+                    && presentMode == VK_PRESENT_MODE_FIFO_KHR;
 
             int surfaceMinImageCount = capabilities.minImageCount();
             int requestedImages = surfaceMinImageCount + 1 + Math.max(0, extraImages);
@@ -263,6 +272,7 @@ public final class VkSwapchain implements AutoCloseable {
                     height,
                     vsync,
                     pacingAvailable,
+                    displayPaced,
                     surfaceMinImageCount,
                     wantsLatency
             );
@@ -310,6 +320,18 @@ public final class VkSwapchain implements AutoCloseable {
             // FIFO is the only mode guaranteed to exist, and it is what vsync means.
             return VK_PRESENT_MODE_FIFO_KHR;
         }
+        // The display engine lays the frames out, and this mod computes no deadlines.
+        //
+        // FIFO releases each present at a refresh boundary, so a batch submitted back to
+        // back is spread across consecutive boundaries by the panel itself - which is what
+        // an even cadence is, arrived at without a clock of our own. lsfg-vk does precisely
+        // this and paces nothing on the processor; every scheduling fault found in this
+        // file tonight is a fault that architecture cannot have. It is offered rather than
+        // imposed because it also blocks the worker on the panel, which is a different
+        // trade in latency and has to be judged by playing rather than by argument.
+        if (com.nknmr.lsfgmine.config.LsfgConfig.displayPaced()) {
+            return VK_PRESENT_MODE_FIFO_KHR;
+        }
 
         IntBuffer count = stack.mallocInt(1);
         VkUtil.check(
@@ -349,6 +371,11 @@ public final class VkSwapchain implements AutoCloseable {
             return VK_PRESENT_MODE_IMMEDIATE_KHR;
         }
         return mailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;
+    }
+
+    /** Whether the panel is spacing the batch because this mod asked it to. */
+    public boolean displayPaced() {
+        return displayPaced;
     }
 
     private static int pacedPresentMode(boolean vsync) {
