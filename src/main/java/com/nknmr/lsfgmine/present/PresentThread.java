@@ -842,6 +842,10 @@ final class PresentThread implements AutoCloseable {
             return;
         }
         long nanos = (long) (ticks * timestampPeriod);
+        // The engagement policy needs this, not the wall time this thread spends waiting.
+        // The two disagree by a factor of twenty-five and only this one is a measurement of
+        // the interpolation.
+        owner.noteGraphCost(nanos);
         graphNanosTotal += nanos;
         graphSamples++;
         graphNanosWorst = Math.max(graphNanosWorst, nanos);

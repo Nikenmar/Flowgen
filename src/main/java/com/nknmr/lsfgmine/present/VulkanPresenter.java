@@ -414,12 +414,12 @@ public final class VulkanPresenter implements AutoCloseable {
                 LSFGMine.LOGGER.info(
                         "Not interpolating: level={}, paused={}, screen={}, graph={}, "
                                 + "realFrames={}, worldCaptured={}, multiplier={}, "
-                                + "period={} ms, refresh={} ms, overrun={} ms, generating={}",
+                                + "period={} ms, refresh={} ms, graph={} ms, generating={}",
                         client.level != null, client.isPaused(),
                         client.screen == null ? "none" : client.screen.getClass().getSimpleName(),
                         lsfgGraph != null, realFrames, worldCaptured, multiplier,
                         pacer.periodNanos() / 1.0e6, refreshPeriodNanos() / 1.0e6,
-                        interpolationOverrunNanos / 1.0e6, generating);
+                        graphCostNanos / 1.0e6, generating);
             }
         }
         if (inWorld && !interpolate) {
@@ -1084,6 +1084,9 @@ public final class VulkanPresenter implements AutoCloseable {
      */
     private long interpolationOverrunNanos;
     private int overrunSamples;
+    /** The device time one interpolation costs, which is what decides whether it fits. */
+    private long graphCostNanos;
+    private int graphCostSamples;
     private long conditionsHeldSince;
     private boolean generating;
     /** Set once the policy has decided against generating, which also stops the capture. */
@@ -1102,6 +1105,30 @@ public final class VulkanPresenter implements AutoCloseable {
      */
     private static final long RETRY_AFTER_NANOS = 5_000_000_000L;
     private static final long RETRY_CEILING_NANOS = 60_000_000_000L;
+
+    /**
+     * What the interpolation actually cost the device, read from a timestamp bracket around
+     * the compute buffer.
+     * <p>
+     * This is the number the engagement policy gates on. It used to gate on how long the
+     * present worker blocked waiting for the previous submission, on the reasoning that a
+     * wait of zero proves the graph finished before the game drew its next frame. The
+     * reasoning holds only if waiting is the only thing that thread does between
+     * submissions, and it is not - it also paces, and a pacing sleep is charged to the wait
+     * that follows it. Measured within the same second: the wait read 19.2 ms against a
+     * rendered period of 20.9, and 18.7 against 22.8, and 20.5 against 21.6. It was
+     * reporting the frame period, which no threshold expressed as a fraction of the frame
+     * period can ever pass. The GPU said 0.75 ms.
+     * <p>
+     * So generation engaged, gathered its eight samples of "one period", stood down, waited
+     * for the evidence to expire, engaged, and stood down again, every few seconds, for as
+     * long as the mod was running. Nothing was wrong with the interpolation.
+     */
+    void noteGraphCost(long nanos) {
+        long previous = graphCostNanos;
+        graphCostNanos = graphCostSamples == 0 ? nanos : previous + (nanos - previous) / 5L;
+        graphCostSamples = Math.min(graphCostSamples + 1, 16);
+    }
 
     void noteInterpolationOverrun(long nanos) {
         if (nanos < 0L || nanos > 500_000_000L) {
@@ -1139,7 +1166,9 @@ public final class VulkanPresenter implements AutoCloseable {
         long now = System.nanoTime();
         long retryAfter = Math.min(RETRY_CEILING_NANOS,
                 RETRY_AFTER_NANOS << Math.min(4, Math.max(0, refusalsInARow - 1)));
-        if (stoodDown && overrunSamples > 0 && now - stoodDownAt > retryAfter) {
+        if (stoodDown && graphCostSamples > 0 && now - stoodDownAt > retryAfter) {
+            graphCostSamples = 0;
+            graphCostNanos = 0L;
             overrunSamples = 0;
             interpolationOverrunNanos = 0L;
             overrun = 0L;
@@ -1150,7 +1179,10 @@ public final class VulkanPresenter implements AutoCloseable {
             ratioSamples = 0;
             achievedRatio = 1.0d;
         }
-        boolean fits = overrunSamples < 8 || overrun < period / 10L;
+        // A tenth of a rendered period of device time. The game's own rendering fills most
+        // of that period, so what is being asked is whether the interpolation can be
+        // slipped into the margin rather than whether it would fit if the card were idle.
+        boolean fits = graphCostSamples < 8 || graphCostNanos < period / 10L;
         // And whether any of it is reaching the screen. Fitting inside a rendered frame is
         // not the same as being shown: under contention from outside the game the schedule
         // stops matching where rendered frames land and the generated ones are cancelled as
@@ -1211,9 +1243,9 @@ public final class VulkanPresenter implements AutoCloseable {
         }
         LSFGMine.LOGGER.info(
                 "Frame generation {}: rendered period {} ms, wanted period {} ms, "
-                        + "interpolation overran by {} ms",
+                        + "interpolation costs {} ms on the device (worker waited {} ms)",
                 wanted ? "engaged" : "stood down",
-                period / 1.0e6, target / 1.0e6, overrun / 1.0e6);
+                period / 1.0e6, target / 1.0e6, graphCostNanos / 1.0e6, overrun / 1.0e6);
         return generating;
     }
 
