@@ -1929,13 +1929,15 @@ public final class VulkanPresenter implements AutoCloseable {
         presentFailure.compareAndSet(null, throwable);
     }
 
-    private void stopPresentThread() {
+    /**
+     * @return whether the worker stopped, which decides whether its Vulkan objects may be
+     *         destroyed
+     */
+    private boolean stopPresentThread() {
         PresentThread thread = presentThread;
         presentThread = null;
-        if (thread != null) {
-            thread.close();
-        }
         presentThreadCaptures = false;
+        return thread == null || thread.closeAndReport();
     }
 
     private void cancelPendingClaim() {
@@ -2045,10 +2047,18 @@ public final class VulkanPresenter implements AutoCloseable {
         vkCmdPipelineBarrier(commandBuffer, srcStage, dstStage, 0, null, null, barrier);
     }
 
-    @Override
-    public void close() {
+    /**
+     * @return whether everything this presenter owned was actually destroyed
+     */
+    public boolean closeAndReport() {
         cancelPendingClaim();
-        stopPresentThread();
+        if (!stopPresentThread()) {
+            // The worker is still inside a device wait. Nothing it touches may be freed,
+            // and that includes the device itself - destroying it from here is undefined,
+            // and in practice the render thread never returns and the game freezes with
+            // its sound still playing. That is what switching frame generation off did.
+            return false;
+        }
         destroyCapture();
         for (int slot = 0; slot < SLOTS; slot++) {
             if (glFinished[slot] != null) {
@@ -2060,5 +2070,11 @@ public final class VulkanPresenter implements AutoCloseable {
                 vulkanFinished[slot] = null;
             }
         }
+        return true;
+    }
+
+    @Override
+    public void close() {
+        closeAndReport();
     }
 }

@@ -975,8 +975,11 @@ final class PresentThread implements AutoCloseable {
      * daemon, it will not hold the process open, and everything it owns is destroyed on
      * its own thread as it unwinds - which is the only thread that may destroy them.
      */
-    @Override
-    public void close() {
+    /**
+     * @return whether the worker actually stopped, which decides whether anything it was
+     *         using may be destroyed
+     */
+    public boolean closeAndReport() {
         accepting = false;
         stopping = true;
         LockSupport.unpark(thread);
@@ -985,13 +988,28 @@ final class PresentThread implements AutoCloseable {
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
             LSFGMine.LOGGER.warn("Interrupted while stopping the present thread");
-            return;
+            return false;
         }
         if (thread.isAlive()) {
-            LSFGMine.LOGGER.warn(
-                    "The present thread did not stop within five seconds; leaving it to "
-                            + "unwind on its own. It is a daemon and will not hold the game open.");
+            // Nothing this worker touches may be destroyed now.
+            //
+            // It is inside vkDeviceWaitIdle, waiting for work that has not finished, and
+            // destroying the device under it is undefined - in practice the render thread
+            // then waits forever and the game freezes with its sound still playing, which
+            // is exactly what turning frame generation off did. Leaking a device is
+            // survivable; freezing the game is not, so the caller keeps everything and
+            // says so.
+            LSFGMine.LOGGER.error(
+                    "The present thread did not stop within five seconds. Its Vulkan objects "
+                            + "are being left alone rather than destroyed underneath it.");
+            return false;
         }
+        return true;
+    }
+
+    @Override
+    public void close() {
+        closeAndReport();
     }
 
     /** Opaque reservation token; only the presenter that acquired it may commit it. */

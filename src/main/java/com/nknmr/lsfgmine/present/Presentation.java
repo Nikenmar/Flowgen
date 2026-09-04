@@ -652,7 +652,31 @@ public final class Presentation {
         // through the very handler that exists to hand the frame back to OpenGL - the blit
         // then never happens, the swap never happens, and a recoverable miss becomes a
         // frozen window and a crashed client.
-        closeQuietly(active, "the presenter");
+        boolean released = true;
+        if (active != null) {
+            try {
+                released = active.closeAndReport();
+            } catch (Throwable throwable) {
+                released = false;
+                LSFGMine.LOGGER.error("Could not close the presenter; carrying on", throwable);
+            }
+        }
+        if (!released) {
+            // The worker did not stop, so the device is still in use and must not be
+            // destroyed under it. Everything below is skipped and leaked: a leaked device
+            // costs memory until the game exits, and destroying one out from under a thread
+            // waiting on it costs the game itself.
+            LSFGMine.LOGGER.error(
+                    "The Vulkan device is still in use and is being left alone. Frame "
+                            + "generation is off for this session; the game continues.");
+            unavailable = true;
+            unavailableReason = "the present thread would not stop";
+            lsfg = null;
+            context = null;
+            surface = 0L;
+            instance = null;
+            return;
+        }
         closeQuietly(lsfg, "the frame generation pipelines");
         lsfg = null;
         // Ordered: the device has to be gone before the surface, and the surface before the
