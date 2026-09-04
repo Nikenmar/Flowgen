@@ -292,25 +292,17 @@ public final class Presentation {
             // Everything able to decline this frame happens inside beginFrame, before any
             // OpenGL work is committed, so a refusal here costs nothing but a fallback.
             if (active.beginFrame(width, height, false) == 0) {
-                // While extra frames are being made, a refused one is dropped rather than
-                // handed to OpenGL.
+                // A refused frame goes back to OpenGL, and the mod does not try to be
+                // clever about it.
                 //
-                // The window can have one presenter. DXGI binds a handle to a single
-                // swapchain, and a WGL buffer swap takes the composition source away from
-                // the Vulkan chain, which comes back as OUT_OF_DATE and a rebuild. Letting
-                // the odd refused frame swap for itself is not a graceful fallback in that
-                // state, it is a second presenter fighting for the same window: measured at
-                // twelve to eighteen OpenGL swaps a second interleaved at arbitrary moments
-                // between a hundred and forty-four evenly paced Vulkan presents.
-                //
-                // Nothing is lost by dropping it. The mod is presenting two frames for
-                // every one it takes, so the picture is being replaced far faster than this
-                // frame could have improved it, and its content is a fraction of a step
-                // away from frames that do reach the screen.
-                //
-                // When generation is off this does not apply: then the mod presents nothing
-                // at all, OpenGL owns the window outright, and the swap must go ahead.
-                return active.presentingNow();
+                // It was briefly dropped instead, to keep a single presenter on the window
+                // - the argument being that a WGL swap takes the composition source from
+                // the Vulkan chain. The argument is sound and the remedy was not: a frame
+                // nobody presents is a frame nobody presents, and the two attempts at it
+                // produced a still picture the first time and a black flicker the second.
+                // Whatever the mod is doing, the game's own presentation is the floor it
+                // must never fall through.
+                return false;
             }
 
             readIntoSharedBuffer(target.frameBufferId, active.finalGlBuffer(), width, height);
