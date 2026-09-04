@@ -46,7 +46,7 @@ public final class LsfgOptionsScreen extends OptionsSubScreen {
         // display that would show it, so offering a switch for it is an invitation to find
         // out the hard way; it stays readable from the properties file for whoever wants to.
         this.list.addSmall(performanceOption(), skewOption());
-        this.list.addSmall(lowLatencyOption(), null);
+        this.list.addSmall(lowLatencyOption(), displaySyncOption());
     }
 
     private static OptionInstance<Boolean> enabledOption() {
@@ -55,7 +55,12 @@ public final class LsfgOptionsScreen extends OptionsSubScreen {
                 OptionInstance.cachedConstantTooltip(
                         Component.translatable("lsfgmine.options.enabled.tooltip")
                 ),
-                Presentation.engaged(),
+                // The setting, not the outcome. Reading Presentation.engaged() here showed
+                // the switch off whenever the takeover had not come up yet - during a menu
+                // load, after a failure, before a world - so a player with the mod switched
+                // on in the file saw it off in the screen, and switching it on again was a
+                // no-op that looked like a broken toggle.
+                LsfgConfig.enabled(),
                 value -> {
                     LsfgConfig.setEnabled(value);
                     LsfgConfig.save();
@@ -64,10 +69,25 @@ public final class LsfgOptionsScreen extends OptionsSubScreen {
         );
     }
 
+    /** Whether the panel is asked to follow this mod's rate rather than the reverse. */
+    private static OptionInstance<Boolean> displaySyncOption() {
+        return OptionInstance.createBoolean(
+                "lsfgmine.options.display_sync",
+                OptionInstance.cachedConstantTooltip(
+                        Component.translatable("lsfgmine.options.display_sync.tooltip")),
+                LsfgConfig.displaySync(),
+                value -> {
+                    LsfgConfig.setDisplaySync(value);
+                    LsfgConfig.save();
+                }
+        );
+    }
+
     private static OptionInstance<Integer> multiplierOption() {
         return new OptionInstance<>(
                 "lsfgmine.options.multiplier",
-                OptionInstance.noTooltip(),
+                OptionInstance.cachedConstantTooltip(
+                        Component.translatable("lsfgmine.options.multiplier.tooltip")),
                 (caption, value) -> Component.literal(value + "x"),
                 // Applied on release rather than per drag step, so a sweep across the
                 // slider does not rebuild the pipeline once per pixel.
