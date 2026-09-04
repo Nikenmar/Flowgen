@@ -819,10 +819,6 @@ public final class VulkanPresenter implements AutoCloseable {
 
     private void recreateCapture(int width, int height, int multiplier) {
         cancelPendingClaim();
-        // The same order, and the same reason, as the teardown below: OpenGL's outstanding
-        // wait is satisfied by work on the queue the worker is about to wait idle on, so
-        // it is released before the worker is asked to stop rather than after.
-        releaseOpenGlWaits();
         if (!stopPresentThread()) {
             // Everything here is still in use by a worker that has not finished, and this
             // method's whole body is destruction followed by allocation. It used to run
@@ -834,6 +830,7 @@ public final class VulkanPresenter implements AutoCloseable {
             return;
         }
         destroyCapture();
+        renewInterop();
         epoch++;
         pacer.reset();
         worldCaptured = false;
@@ -1568,7 +1565,6 @@ public final class VulkanPresenter implements AutoCloseable {
         }
         PresentThread thread = presentThread;
         if (thread != null && (thread.outOfDate() || thread.failure() != null || !thread.alive())) {
-            releaseOpenGlWaits();
             stopPresentThread();
         }
         if (!wasAway) {
@@ -1960,6 +1956,25 @@ public final class VulkanPresenter implements AutoCloseable {
         if (thread == null || thread.closeAndReport()) {
             return true;
         }
+        // Only now, and never on a stop that went normally.
+        //
+        // A worker that stops normally drains whatever was committed to it, and that drain
+        // consumes OpenGL's signal and produces the one OpenGL is waiting for: the
+        // handshake balances itself, and there is nothing to release. Signalling anyway
+        // leaves a signal outstanding that no wait will ever consume, and from then on
+        // every wait is satisfied by the previous frame's signal - so OpenGL walks into a
+        // buffer Vulkan is still reading, which is a picture in torn blocks, and the count
+        // stays one out until both sides are waiting on each other for good.
+        //
+        // That is what a rebuild did today: a resize releases nothing that was stuck, so
+        // all it did was break the handshake. What is left here is the case the release
+        // was written for - a worker inside a device wait that cannot finish because
+        // OpenGL is stuck behind it - where the semaphores are already beyond saving.
+        LSFGMine.LOGGER.warn("The present thread would not stop; releasing OpenGL's waits and asking again");
+        releaseOpenGlWaits();
+        if (thread.closeAndReport()) {
+            return true;
+        }
         // It is still running, so it still owns its swapchain, its command buffers and
         // every semaphore it waits on. It is kept here rather than forgotten: forgetting
         // it means the next frame builds a second swapchain on the same surface beside a
@@ -1983,6 +1998,39 @@ public final class VulkanPresenter implements AutoCloseable {
         LSFGMine.LOGGER.info("The stranded present thread finished; presentation can be set up again");
         strandedThread = null;
         return true;
+    }
+
+    /**
+     * Starts the handshake over: new semaphores, and the counts they are kept by back at
+     * zero.
+     * <p>
+     * The semaphores are binary, and a rebuild almost never finds the pair level. A job in
+     * flight when the resize arrives is drained by the worker on its way out, and that
+     * drain signals the semaphore OpenGL was going to wait on - except OpenGL is about to
+     * throw those buffers away and never waits. The signal stays. It is then the first
+     * thing the next size's first wait finds, so that wait returns at once, and OpenGL
+     * writes into a buffer Vulkan is still reading: the picture arrives in torn blocks,
+     * one frame stale, and the count stays one out until both sides are waiting on each
+     * other for good.
+     * <p>
+     * Carrying the old ones over saved two semaphore allocations beside six images and
+     * four transport buffers. It is not a saving worth a handshake nobody can reason
+     * about, so a rebuild gets a clean pair and clean counts.
+     */
+    private void renewInterop() {
+        committedInteropJobs.set(0L);
+        submittedInteropJobs.set(0L);
+        returnedInteropJobs = 0L;
+        for (int slot = 0; slot < SLOTS; slot++) {
+            if (glFinished[slot] != null) {
+                glFinished[slot].close();
+                glFinished[slot] = null;
+            }
+            if (vulkanFinished[slot] != null) {
+                vulkanFinished[slot].close();
+                vulkanFinished[slot] = null;
+            }
+        }
     }
 
     private void cancelPendingClaim() {
@@ -2134,11 +2182,6 @@ public final class VulkanPresenter implements AutoCloseable {
      */
     public boolean closeAndReport() {
         cancelPendingClaim();
-        // Before the worker is asked to stop, not after. The wait sitting in OpenGL's
-        // stream is satisfied by work on the very queue the worker is about to wait idle
-        // on: release it first and both sides finish, release it afterwards and the worker
-        // has already spent its five seconds while OpenGL was still stuck.
-        releaseOpenGlWaits();
         if (!stopPresentThread()) {
             // The worker is still inside a device wait. Nothing it touches may be freed,
             // and that includes the device itself - destroying it from here is undefined,
