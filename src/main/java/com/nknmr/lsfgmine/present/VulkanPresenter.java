@@ -327,6 +327,7 @@ public final class VulkanPresenter implements AutoCloseable {
         }
         if (worldCapture[captureSlot] == null || finalCapture[captureSlot] == null
                 || history == null) {
+            declineInWorld("no capture resources");
             return 0;
         }
         // While nothing is being generated, the window belongs to OpenGL alone.
@@ -350,6 +351,7 @@ public final class VulkanPresenter implements AutoCloseable {
         // would with the mod uninstalled.
         boolean testing = !LsfgConfig.presentTest().equals("off");
         if (!forWorldCapture && !generating && !testing) {
+            declineInWorld("not generating");
             return 0;
         }
         // A frame is claimed once, where the world is captured. If that did not happen -
@@ -363,6 +365,7 @@ public final class VulkanPresenter implements AutoCloseable {
         // free a moment later, so the mod presented every frame and generated none of them,
         // and said 1.0x while doing it.
         if (!forWorldCapture && Minecraft.getInstance().level != null && !worldCaptured) {
+            declineInWorld("the world was not captured");
             return 0;
         }
         ensurePresentThread(true, multiplier);
@@ -427,6 +430,7 @@ public final class VulkanPresenter implements AutoCloseable {
         }
         if (claim == null) {
             claimsRefused++;
+            declineInWorld("no handoff slot");
             reportRenderThreadWaits();
             return 0;
         }
@@ -1466,6 +1470,32 @@ public final class VulkanPresenter implements AutoCloseable {
         long silence = System.nanoTime() - last;
         return silence < Math.max(2L * pacer.periodNanos(), 33_000_000L);
     }
+
+    /**
+     * Says, once a second, why a frame drawn in a world was left to OpenGL.
+     * <p>
+     * The refusal diagnostic lived in endFrame, which only runs on a frame this method
+     * accepted - so the one state worth explaining, the mod declining every frame, was the
+     * one state it could not report. Measured: a session where the debug line went back to
+     * vanilla the moment the world appeared and the log said nothing at all after
+     * ReceivingLevelScreen.
+     */
+    private void declineInWorld(String reason) {
+        if (Minecraft.getInstance().level == null) {
+            return;
+        }
+        long now = System.nanoTime();
+        if (now < declineReportAt) {
+            return;
+        }
+        declineReportAt = now + 1_000_000_000L;
+        LSFGMine.LOGGER.info(
+                "Leaving the frame to OpenGL: {} (generating={}, stoodDown={}, graph={}, "
+                        + "captureSlot={}, worldCaptured={})",
+                reason, generating, stoodDown, lsfgGraph != null, captureSlot, worldCaptured);
+    }
+
+    private long declineReportAt;
 
     public boolean wantsWorld() {
         if (lsfgGraph == null) {
