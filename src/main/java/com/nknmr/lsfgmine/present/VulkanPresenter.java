@@ -1560,7 +1560,7 @@ public final class VulkanPresenter implements AutoCloseable {
     /** The display's refresh period, or zero when it cannot be read. */
     private long refreshPeriodNanos() {
         try {
-            long monitor = org.lwjgl.glfw.GLFW.glfwGetPrimaryMonitor();
+            long monitor = monitorUnderTheWindow();
             if (monitor == 0L) {
                 return 0L;
             }
@@ -1572,6 +1572,58 @@ public final class VulkanPresenter implements AutoCloseable {
         } catch (Throwable throwable) {
             return 0L;
         }
+    }
+
+    /**
+     * The monitor the window is actually on, falling back to the primary one.
+     * <p>
+     * The refresh rate decides whether a generated frame has anywhere to go, and it used to
+     * be read from the primary monitor whatever screen the game was on. On a desk with a
+     * 180 Hz panel beside a 60 Hz one that is not a small error: the mod would plan for
+     * three times the frames the display can show, or refuse to generate on a fast screen
+     * because a slow one is plugged in.
+     * <p>
+     * GLFW reports a monitor directly only for a fullscreen window, and this mod requires a
+     * borderless one, so the answer comes from geometry: the monitor whose work area
+     * contains the middle of the window.
+     */
+    private long monitorUnderTheWindow() {
+        long window = Minecraft.getInstance().getWindow().getWindow();
+        long primary = org.lwjgl.glfw.GLFW.glfwGetPrimaryMonitor();
+        if (window == 0L) {
+            return primary;
+        }
+        try {
+            int[] windowX = new int[1];
+            int[] windowY = new int[1];
+            int[] windowWidth = new int[1];
+            int[] windowHeight = new int[1];
+            org.lwjgl.glfw.GLFW.glfwGetWindowPos(window, windowX, windowY);
+            org.lwjgl.glfw.GLFW.glfwGetWindowSize(window, windowWidth, windowHeight);
+            int centreX = windowX[0] + windowWidth[0] / 2;
+            int centreY = windowY[0] + windowHeight[0] / 2;
+            org.lwjgl.PointerBuffer monitors = org.lwjgl.glfw.GLFW.glfwGetMonitors();
+            if (monitors == null) {
+                return primary;
+            }
+            for (int i = 0; i < monitors.limit(); i++) {
+                long monitor = monitors.get(i);
+                int[] monitorX = new int[1];
+                int[] monitorY = new int[1];
+                org.lwjgl.glfw.GLFW.glfwGetMonitorPos(monitor, monitorX, monitorY);
+                org.lwjgl.glfw.GLFWVidMode mode = org.lwjgl.glfw.GLFW.glfwGetVideoMode(monitor);
+                if (mode == null) {
+                    continue;
+                }
+                if (centreX >= monitorX[0] && centreX < monitorX[0] + mode.width()
+                        && centreY >= monitorY[0] && centreY < monitorY[0] + mode.height()) {
+                    return monitor;
+                }
+            }
+        } catch (Throwable ignored) {
+            // Any of this failing means the window is somewhere GLFW will not describe.
+        }
+        return primary;
     }
 
     void noteVulkanSubmission() {
