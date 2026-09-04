@@ -197,6 +197,9 @@ public final class VulkanPresenter implements AutoCloseable {
     private int awaitCount;
     private long awaitWorst;
     private int claimsRefused;
+    /** What waiting for the handoff costs the render thread, which is the trade being made. */
+    private long slotWaitNanos;
+    private long slotWaitWorst;
     private int framesOffered;
     private long threadReportAt;
     /** Shown against rendered over the last second, and how many seconds have been seen. */
@@ -358,6 +361,35 @@ public final class VulkanPresenter implements AutoCloseable {
 
         framesOffered++;
         PresentThread.Claim claim = presentThread.tryClaim();
+        if (claim == null && generating) {
+            // Wait for the slot rather than abandoning the frame.
+            //
+            // This coupling used to exist by accident and it was the better arrangement. A
+            // single interop buffer blocked the render thread until the worker released it,
+            // which held the game to exactly the rate the mod could carry: measured at the
+            // 1.0 beta, the game drew 70 frames a second, the mod took all 70 and showed
+            // 140, and the jitter was 3.8 to 5.7 ms. Giving the game its own second capture
+            // set removed the block, the game ran away to 86, and the seventeen frames a
+            // second the mod could not take went out through OpenGL at arbitrary moments
+            // between our own evenly paced presents - the same 138 frames on the screen,
+            // with the jitter at 10.5 to 12 ms and the ratio reading 1.6 because the
+            // denominator had grown.
+            //
+            // So the coupling is kept and the unconditional block is not. The second
+            // capture set still does its work - the render thread no longer waits on the
+            // interop at all, 0.02 ms a second against 309 - and this waits only for the
+            // handoff, only while extra frames are actually being made, and only for as
+            // long as a batch could reasonably still be running.
+            long deadline = System.nanoTime() + Math.max(1_000_000L, pacer.periodNanos());
+            long waitedFrom = System.nanoTime();
+            while (claim == null && System.nanoTime() < deadline) {
+                Thread.onSpinWait();
+                claim = presentThread.tryClaim();
+            }
+            long waited = System.nanoTime() - waitedFrom;
+            slotWaitNanos += waited;
+            slotWaitWorst = Math.max(slotWaitWorst, waited);
+        }
         if (claim == null) {
             claimsRefused++;
             reportRenderThreadWaits();
@@ -1580,9 +1612,11 @@ public final class VulkanPresenter implements AutoCloseable {
         threadReportAt = now + 1_000_000_000L;
         LSFGMine.LOGGER.info(
                 "Render thread: {} frames offered, {} refused a slot, waited {} ms total "
-                        + "over {} waits, {} ms worst",
+                        + "over {} waits, {} ms worst, held for a slot {} ms ({} ms worst)",
                 framesOffered, claimsRefused, awaitNanos / 1.0e6, awaitCount,
-                awaitWorst / 1.0e6);
+                awaitWorst / 1.0e6, slotWaitNanos / 1.0e6, slotWaitWorst / 1.0e6);
+        slotWaitNanos = 0L;
+        slotWaitWorst = 0L;
         framesOffered = 0;
         claimsRefused = 0;
         awaitNanos = 0L;
