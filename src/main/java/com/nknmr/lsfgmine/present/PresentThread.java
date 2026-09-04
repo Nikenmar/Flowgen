@@ -486,20 +486,26 @@ final class PresentThread implements AutoCloseable {
         // because this runs on one thread and a batch is only begun when a job is in hand;
         // the anchor is only here to stop the cadence resetting at every pair.
         long startedAt = System.nanoTime();
-        // The anchor may sit ahead of now by as long as the interpolation takes, and no
-        // longer.
+        // The anchor does not wait for the interpolation, because nothing here needs it to.
         //
-        // A quarter of a step was chosen when this was tuned, against a graph that was
-        // cheaper relative to the step than it is now: the step here is 5.66 ms and the
-        // interpolation costs 3.00, so a quarter is 1.41 and the anchor was pinned 1.6 ms
-        // short of the moment the frame could physically exist. The first output is due at
-        // the anchor - FramePacer.plan spaces a batch from the pair's start - so it was due
-        // before it could be made, on every batch.
+        // It was briefly set to the graph's measured cost, on the reasoning that the first
+        // output is due at the anchor and cannot exist before the graph has made it. True,
+        // and irrelevant: the present blit waits on the compute through a timeline
+        // semaphore, so the ordering is the device's business and correct whatever this
+        // thread believes. What the lead actually did was hold this thread still for the
+        // length of an interpolation on every batch - and this thread holding still is
+        // exactly what refuses the game's next frame, because the handoff cell is not free
+        // again until the batch is done.
         //
-        // Measured rather than guessed at, because the right amount is exactly what the
-        // interpolation costs and that is a number this thread already has. A whole step is
-        // the ceiling: past that the anchor stops being an anchor and starts being drift.
-        long lead = Math.min(stepNanos, Math.max(stepNanos / 4L, graphNanosRecent));
+        // Measured with it at the graph's cost: the worker's cycle 14.5 ms against a game
+        // drawing every 11.6, sixty-nine frames taken of eighty-seven offered, seventeen
+        // refused for a full cell every second, and a ratio of 1.6 where the mod was
+        // showing a clean two-times of everything it took. The lead was three milliseconds
+        // of that gap.
+        //
+        // A quarter of a step remains, which is what it was tuned to: enough for the anchor
+        // to carry a cadence across pairs, not enough to be a delay.
+        long lead = Math.max(1L, stepNanos / 4L);
         long base = Math.max(startedAt, Math.min(previousRealTarget, startedAt + lead));
         int last = outputs - 1;
         for (int step = 0; step < outputs; step++) {
