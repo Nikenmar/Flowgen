@@ -39,3 +39,23 @@ type = "required"
 versionRange = "[1.21.1,1.21.2)"
 ordering = "NONE"
 side = "CLIENT"
+
+# Required, because exclusive fullscreen breaks this mod and nothing here can fix it.
+#
+# Windows re-partitions the card's memory budget when a window takes exclusive fullscreen.
+# Measured on a 12 GB card: the budget fell from 11229 MB to 8286 while usage barely moved,
+# and one second later the interpolation went from 3.35 ms to 23.96 and a plain
+# buffer-to-image copy from 0.78 to 4.35 - the frame rate sliding from eighty to fifteen
+# over twenty seconds with nothing failing and nothing leaking. It cost several days,
+# because it looks exactly like a fault in this mod's own scheduling and it never happens in
+# a window.
+#
+# Cubes Without Borders keeps the game borderless, which is the whole of the fix. It is
+# declared required rather than suggested because the failure is silent, gradual, and
+# indistinguishable from the mod simply being bad.
+[[dependencies.lsfgmine]]
+modId = "cubes_without_borders"
+type = "required"
+versionRange = "[3.0.0,)"
+ordering = "NONE"
+side = "CLIENT"

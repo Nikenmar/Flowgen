@@ -383,16 +383,29 @@ public final class VulkanPresenter implements AutoCloseable {
             // long as a batch could reasonably still be running.
             long waitedFrom = System.nanoTime();
             long deadline = waitedFrom + Math.max(1_000_000L, pacer.periodNanos());
-            // Spun for a moment, then parked. The wait is most of a step on a good frame
-            // and this is the render thread, so burning a core through it would take back
-            // in the game's own rendering whatever the coupling buys. The park is short
-            // enough that the slot is claimed within a few microseconds of coming free.
-            long spinUntil = waitedFrom + 200_000L;
+            // Spun through the part of the wait that is worth spinning through, then
+            // parked.
+            //
+            // The whole point of waiting here is to keep the game's frames on the mod's
+            // cadence, and a park hands the thread to the scheduler, which returns it when
+            // it pleases. Measured: parking after 200 us held the median jitter near 2 ms
+            // but put seconds of 11 and 18 ms between the good ones, where the pure spin it
+            // replaced ran 1.6 to 2.4 throughout. A person watching called the difference
+            // small and real.
+            //
+            // So the spin covers a whole output step, which is as long as a slot can
+            // reasonably take to come free when the pipeline is healthy, and the park is
+            // there for when something is wrong rather than merely busy. Measured at the
+            // same time: this wait is entered about six times a second and costs about
+            // 7 ms in total, so spinning through it is a small fraction of one core rather
+            // than the 350 to 670 ms a second an unbounded spin was costing.
+            long spinUntil = waitedFrom + Math.min(
+                    pacer.periodNanos(), Math.max(500_000L, pacer.outputStepNanos(2)));
             while (claim == null && System.nanoTime() < deadline) {
                 if (System.nanoTime() < spinUntil) {
                     Thread.onSpinWait();
                 } else {
-                    java.util.concurrent.locks.LockSupport.parkNanos(50_000L);
+                    java.util.concurrent.locks.LockSupport.parkNanos(20_000L);
                 }
                 claim = presentThread.tryClaim();
             }
