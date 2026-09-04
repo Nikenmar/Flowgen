@@ -252,6 +252,35 @@ public final class VulkanPresenter implements AutoCloseable {
         if (worldCapture == null || finalCapture == null || history == null) {
             return 0;
         }
+        // While nothing is being generated, the window belongs to OpenGL alone.
+        //
+        // A refused frame is swapped by Minecraft, because the buffer-swap hook only stands
+        // aside for frames this mod actually presented. So a stretch where some frames are
+        // taken and others refused is not a mod that occasionally steps back: it is two
+        // presentation engines driving one window in alternation, vkQueuePresentKHR and
+        // glfwSwapBuffers, every other frame between them.
+        //
+        // Measured: the game drawing about a hundred frames a second, the mod presenting
+        // forty-eight of them and the rest going out through OpenGL, which is what the
+        // frame rate line was reporting as 0.5x. Nothing was wrong with either path. They
+        // were simply both running.
+        //
+        // The claim is not the place to decide this, because whether a slot happens to be
+        // free at the capture point is a race, and a race is exactly what must not choose
+        // which engine owns the window. Generation is a state that holds for seconds, so it
+        // decides instead: while it is off there is no feature to pay for, the two
+        // full-screen readbacks a frame buy nothing, and the game presents for itself as it
+        // would with the mod uninstalled.
+        boolean testing = !LsfgConfig.presentTest().equals("off");
+        if (!forWorldCapture && !generating && !testing) {
+            // The period still has to be measured, or the policy that would switch
+            // generation back on is reading a rate from whenever it last presented. This is
+            // the one point reached on every frame whether or not the frame is taken.
+            if (Minecraft.getInstance().level != null) {
+                pacer.sample(System.nanoTime());
+            }
+            return 0;
+        }
         // A frame is claimed once, where the world is captured. If that did not happen -
         // the worker was still busy with the last batch when the world was drawn - then
         // there is nothing to interpolate this frame, and taking the slot now would put an
@@ -331,13 +360,10 @@ public final class VulkanPresenter implements AutoCloseable {
         // while a large opaque panel sits over it - and that is where the composite has the
         // hardest time telling a panel from a tint. It uses a stricter classifier there.
         boolean screenOpen = client.screen != null;
-        // The policy is asked on every frame a world is drawn, and deliberately not behind
-        // the other tests. Standing down stops the world being captured, so asking it only
-        // where the capture had happened made standing down a one-way door: the answer set
-        // the flag, the flag stopped the capture, the missing capture short-circuited the
-        // question, and nothing ever asked again. The mod fell silent for the rest of the
-        // session and the frame generation button did nothing.
-        boolean worthwhile = inWorld && generationWorthwhile(multiplier);
+        // The decision, not the deciding. The policy is asked once a frame from
+        // wantsWorld(), which is the one call a stand-down cannot silence; asking it a
+        // second time here would run its holds and its log line twice for one frame.
+        boolean worthwhile = inWorld && generating;
         // Both halves of the pair have to be the frames the interpolation thinks they are.
         //
         // The world is copied into one of two slots chosen by the frame's parity, and only
@@ -1200,7 +1226,27 @@ public final class VulkanPresenter implements AutoCloseable {
      * rather than merely stop generating.
      */
     public boolean wantsWorld() {
-        return lsfgGraph != null && !stoodDown;
+        if (lsfgGraph == null) {
+            return false;
+        }
+        // The policy is asked here, and this is the only place it can be asked from.
+        //
+        // It used to be asked in endFrame, above every other test, with a comment saying
+        // that this was deliberate so standing down could not become a one-way door. The
+        // reasoning was right and the position was wrong: endFrame runs only on a frame
+        // that beginFrame accepted, beginFrame refuses a frame whose world was not
+        // captured, and the world is not captured while stood down. The answer set the
+        // flag, the flag stopped the capture, the missing capture refused the frame, the
+        // refused frame skipped endFrame, and endFrame held the only question that could
+        // have cleared the flag. The door was built around its own handle.
+        //
+        // Measured: eight consecutive seconds of "103 frames offered, 103 refused a slot"
+        // without a single line from the policy, because nothing asked it.
+        //
+        // This call runs before anything can decline the frame, on every frame that draws a
+        // world, so there is no state the mod can reach where it stops asking.
+        generationWorthwhile(Math.max(1, resourceMultiplier));
+        return !stoodDown;
     }
 
     /** The display's refresh period, or zero when it cannot be read. */
