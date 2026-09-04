@@ -56,6 +56,12 @@ neoForge {
 // Minecraft ships LWJGL core/glfw/opengl but not the Vulkan bindings, so they travel
 // inside our jar. Vulkan itself is loaded from the system (vulkan-1.dll); this artifact
 // is pure Java bindings with no natives of its own.
+// Holds the shaderc native library so its contents can be unpacked into this jar rather
+// than nested as a jar of its own; see the comment on the dependency below.
+val shadercNatives: Configuration by configurations.creating {
+    isTransitive = false
+}
+
 dependencies {
     compileOnly("net.caffeinemc:sodium-neoforge-mod:${prop("sodium_version")}")
 
@@ -74,13 +80,13 @@ dependencies {
             prefer(prop("lwjgl_version"))
         }
     })
-    jarJar(implementation("org.lwjgl:lwjgl-shaderc:${prop("lwjgl_version")}:natives-windows") {
-        isTransitive = false
-        version {
-            strictly("[${prop("lwjgl_version")},4.0)")
-            prefer(prop("lwjgl_version"))
-        }
-    })
+    // The natives are NOT nested. NeoForge's jar-in-jar names a nested jar by its group
+    // and artifact and nothing else, so the bindings and their natives - same module, one
+    // with a classifier - arrive under the same name, and the loader keeps one of them.
+    // It kept the natives, and the game refused to start with "org.lwjgl.shaderc not
+    // found, required by org.lwjgl.shaderc.natives". The library itself is unpacked into
+    // this jar instead, at the path LWJGL looks for on the classpath.
+    shadercNatives("org.lwjgl:lwjgl-shaderc:${prop("lwjgl_version")}:natives-windows")
 
     jarJar(implementation("org.lwjgl:lwjgl-vulkan:${prop("lwjgl_version")}") {
         isTransitive = false
@@ -89,6 +95,14 @@ dependencies {
             prefer(prop("lwjgl_version"))
         }
     })
+}
+
+// LWJGL finds a native by asking the classpath for windows/x64/org/lwjgl/<name>, so the
+// library only has to be at that path inside some jar on the classpath. Ours will do.
+tasks.named<Jar>("jar") {
+    from(provider { shadercNatives.map(::zipTree) }) {
+        include("windows/**")
+    }
 }
 
 tasks.withType<JavaCompile>().configureEach {
