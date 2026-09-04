@@ -200,6 +200,30 @@ public final class LsfgOptionsScreen extends OptionsSubScreen {
             return;
         }
 
+        // A stand-down is not a fault, so it never reached the line above - and it is the
+        // other half of the answer to "the switch is on and nothing happens". The strings
+        // for it have been in the language file all along; nothing ever drew them.
+        String environment = Presentation.environmentReason();
+        if (environment != null) {
+            boolean warning = Presentation.environmentIsWarning();
+            graphics.drawCenteredString(
+                    this.font,
+                    Component.translatable(
+                                    warning
+                                            ? "lsfgmine.options.unverified"
+                                            : "lsfgmine.options.stood_down",
+                                    environment)
+                            .withStyle(warning ? ChatFormatting.YELLOW : ChatFormatting.GOLD),
+                    this.width / 2,
+                    line,
+                    0xFFFFFF
+            );
+            if (!warning) {
+                return;
+            }
+            line += 11;
+        }
+
         Path dll = LosslessLocator.find();
         Component status = dll != null
                 ? Component.translatable("lsfgmine.options.dll.found").withStyle(ChatFormatting.GREEN)

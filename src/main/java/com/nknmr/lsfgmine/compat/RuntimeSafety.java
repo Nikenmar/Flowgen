@@ -52,7 +52,8 @@ public final class RuntimeSafety {
     }
 
     static final String PACK_REASON = "Enable an Iris shader pack";
-    static final String EXCLUSIVE_REASON = "Use Cubes Without Borders: Borderless";
+    static final String EXCLUSIVE_REASON =
+            "Pick a borderless fullscreen type in Cubes Without Borders, not Exclusive";
     static final String PACK_UNVERIFIABLE =
             "Could not read whether an Iris shader pack is active";
     static final String WINDOW_UNVERIFIABLE =
@@ -112,25 +113,69 @@ public final class RuntimeSafety {
         Handles h = handles();
         if (h.fullscreenInstance != null && h.fullscreenMode != null) {
             try {
-                Object mode = h.fullscreenMode.invoke(h.fullscreenInstance);
-                if (mode != null) {
-                    String name = mode instanceof Enum<?> enumerated
-                            ? enumerated.name()
-                            : String.valueOf(mode);
-                    if ("ON".equals(name)) {
-                        return WindowMode.EXCLUSIVE;
-                    }
-                    if ("BORDERLESS".equals(name) || "OFF".equals(name)) {
-                        return WindowMode.SAFE;
-                    }
+                String mode = nameOf(h.fullscreenMode.invoke(h.fullscreenInstance));
+                if ("OFF".equals(mode)) {
+                    return WindowMode.SAFE;
                 }
-                return WindowMode.UNVERIFIABLE;
+                if (mode != null) {
+                    return fromType("BORDERLESS".equals(mode));
+                }
             } catch (Throwable throwable) {
-                // Fall through to GLFW. A ClassCastException here is the mixin
-                // not applying; that is unverifiable CWB, not "CWB absent".
+                // A ClassCastException here is the mixin not applying; that is
+                // unverifiable CWB, not "CWB absent".
             }
+            return WindowMode.UNVERIFIABLE;
         }
         return glfwExclusive() ? WindowMode.EXCLUSIVE : WindowMode.UNVERIFIABLE;
+    }
+
+    /**
+     * The mode says whether the window is fullscreen; the type says how, and only the
+     * type decides whether this is safe.
+     * <p>
+     * Read as a plain enum, {@code ON} looks like exclusive fullscreen and used to be
+     * treated as one. It is not: Cubes Without Borders 3 sizes the window itself and
+     * hands GLFW a null monitor for every one of its own types, so {@code ON} with
+     * {@code windows:windowed} - the shipped default, and what this machine runs - is a
+     * window with its border taken off and nothing more. Blocking it turned frame
+     * generation off for anyone who presses F11 with the mod configured the ordinary
+     * way: one warning at world join, and no generation for the rest of the session.
+     * <p>
+     * Two types do give the display away. {@code minecraft:default} does nothing at all
+     * and leaves vanilla to call {@code glfwSetWindowMonitor} with a real monitor;
+     * {@code windows:exclusive} sizes the window to exactly the monitor, which is what
+     * Windows looks for before it takes composition away from the desktop. An id we do
+     * not know is left to GLFW rather than guessed at.
+     */
+    private static WindowMode fromType(boolean borderlessMode) {
+        Handles h = handles();
+        Method reader = borderlessMode ? h.borderlessType : h.fullscreenType;
+        if (h.configInstance == null || reader == null || h.typeId == null) {
+            return WindowMode.UNVERIFIABLE;
+        }
+        String id;
+        try {
+            Object type = reader.invoke(h.configInstance);
+            if (type == null) {
+                return WindowMode.UNVERIFIABLE;
+            }
+            id = String.valueOf(h.typeId.invoke(type));
+        } catch (Throwable throwable) {
+            return WindowMode.UNVERIFIABLE;
+        }
+        return switch (id) {
+            case "minecraft:default", "windows:exclusive" -> WindowMode.EXCLUSIVE;
+            case "windows:windowed", "windows:borderless",
+                 "linux:borderless", "macos:borderless" -> WindowMode.SAFE;
+            default -> glfwExclusive() ? WindowMode.EXCLUSIVE : WindowMode.UNVERIFIABLE;
+        };
+    }
+
+    private static String nameOf(Object value) {
+        if (value == null) {
+            return null;
+        }
+        return value instanceof Enum<?> enumerated ? enumerated.name() : String.valueOf(value);
     }
 
     /**
@@ -180,10 +225,14 @@ public final class RuntimeSafety {
             Object packInstance,
             Method packInUse,
             Object fullscreenInstance,
-            Method fullscreenMode
+            Method fullscreenMode,
+            Object configInstance,
+            Method fullscreenType,
+            Method borderlessType,
+            Method typeId
     ) {
         static Handles unresolved() {
-            return new Handles(false, null, null, null, null);
+            return new Handles(false, null, null, null, null, null, null, null, null);
         }
 
         static Handles resolve() {
@@ -208,7 +257,26 @@ public final class RuntimeSafety {
                 fullscreen = null;
                 fullscreenMode = null;
             }
-            return new Handles(true, pack, packInUse, fullscreen, fullscreenMode);
+            Object config = null;
+            Method fullscreenType = null;
+            Method borderlessType = null;
+            Method typeId = null;
+            try {
+                Class<?> settings = Class.forName(
+                        "dev.kir.cubeswithoutborders.client.config.CubesWithoutBordersConfig");
+                config = settings.getMethod("getInstance").invoke(null);
+                fullscreenType = settings.getMethod("getFullscreenType");
+                borderlessType = settings.getMethod("getBorderlessFullscreenType");
+                typeId = Class.forName("dev.kir.cubeswithoutborders.client.FullscreenType")
+                        .getMethod("id");
+            } catch (Throwable throwable) {
+                config = null;
+                fullscreenType = null;
+                borderlessType = null;
+                typeId = null;
+            }
+            return new Handles(true, pack, packInUse, fullscreen, fullscreenMode,
+                    config, fullscreenType, borderlessType, typeId);
         }
     }
 }
