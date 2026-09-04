@@ -68,6 +68,13 @@ public final class Presentation {
     /** True between a successful present and the buffer swap it replaces. */
     private static boolean framePresented;
 
+    /** The window the surface was made for; a different one needs a different surface. */
+    private static long surfaceWindow;
+    /** When the next attempt to engage may be made, after one the driver refused. */
+    private static long retryNotBeforeNanos;
+    /** How long to leave the window alone after the driver said it was still busy. */
+    private static final long WINDOW_BUSY_BACKOFF_NANOS = 3_000_000_000L;
+
     /** Set after a failure, so a setup known to be broken is not retried every frame. */
     private static boolean unavailable;
     /** How many mid-frame failures are absorbed before the mod believes them. */
@@ -287,7 +294,7 @@ public final class Presentation {
             }
             return;
         }
-        if (LsfgConfig.enabled() && !engaged()) {
+        if (LsfgConfig.enabled() && !engaged() && System.nanoTime() >= retryNotBeforeNanos) {
             engage();
         }
     }
@@ -319,8 +326,26 @@ public final class Presentation {
             // more off-heap stack than the render thread has left. The surface stays here
             // between them because it belongs to the window, and it has to exist before a
             // device can be checked for the ability to present to it.
-            instance = LargeStack.call("creating the Vulkan instance", VkContext::createInstance);
-            surface = createSurface(instance, window);
+            // Both outlive a teardown, on purpose.
+            //
+            // Handing the window back and then asking for it again is what did not work:
+            // the second surface on the same HWND was refused with
+            // VK_ERROR_NATIVE_WINDOW_IN_USE_KHR, a minute after the first was destroyed and
+            // for the rest of the session. Switching frame generation off and on again is
+            // an ordinary thing to do, so the window is claimed once and kept - it costs an
+            // instance and a surface, neither of which holds any of the card - and only the
+            // device, the images and the worker come and go with the switch.
+            if (instance == null) {
+                instance = LargeStack.call("creating the Vulkan instance", VkContext::createInstance);
+            }
+            if (surface == 0L || surfaceWindow != window) {
+                if (surface != 0L) {
+                    KHRSurface.vkDestroySurfaceKHR(instance, surface, null);
+                    surface = 0L;
+                }
+                surface = createSurface(instance, window);
+                surfaceWindow = window;
+            }
             VkInstance createdInstance = instance;
             long createdSurface = surface;
             context = LargeStack.call(
@@ -590,8 +615,23 @@ public final class Presentation {
         }
     }
 
+    /**
+     * The end of the window, and the only place the surface and the instance are released.
+     * <p>
+     * Everywhere else they are kept across a teardown on purpose: see engage(). Here the
+     * window itself is going, so there is nothing left to hold and nothing to give back to.
+     */
     public static void shutdown() {
         teardown();
+        if (surface != 0L && instance != null) {
+            KHRSurface.vkDestroySurfaceKHR(instance, surface, null);
+        }
+        surface = 0L;
+        surfaceWindow = 0L;
+        if (instance != null) {
+            VkContext.destroyInstance(instance);
+            instance = null;
+        }
     }
 
     /** Closes one thing, and says so rather than throwing when it will not close. */
@@ -624,6 +664,21 @@ public final class Presentation {
      */
     private static void absorbMidFrameFailure(Throwable throwable, String what) {
         long now = System.nanoTime();
+        // Not a fault of ours, and not one to spend a life on.
+        //
+        // The driver hands the window back on its own schedule, and until it does, every
+        // swapchain on it is refused. Four of those inside a second and a half is all it
+        // took to spend the whole budget and switch the mod off for the session - four
+        // devices created, four graphs compiled out of Lossless.dll, and a switch that
+        // then did nothing. It is a wait, so it is waited out.
+        if (VkUtil.causedBy(throwable, KHRSurface.VK_ERROR_NATIVE_WINDOW_IN_USE_KHR)) {
+            retryNotBeforeNanos = now + WINDOW_BUSY_BACKOFF_NANOS;
+            LSFGMine.LOGGER.warn(
+                    "{}: the driver has not released the window yet, trying again in {} seconds",
+                    what, WINDOW_BUSY_BACKOFF_NANOS / 1_000_000_000L);
+            teardown();
+            return;
+        }
         if (now - firstRecentFailureNanos > FAILURE_WINDOW_NANOS) {
             firstRecentFailureNanos = now;
             recentFailures = 0;
@@ -677,25 +732,16 @@ public final class Presentation {
             // works.
             lsfg = null;
             context = null;
-            surface = 0L;
-            instance = null;
             return;
         }
         closeQuietly(lsfg, "the frame generation pipelines");
         lsfg = null;
-        // Ordered: the device has to be gone before the surface, and the surface before the
-        // instance it was created from.
+        // The device goes; the surface and the instance stay. See engage() for why - a
+        // window given back is not reliably given again, and neither of the two that stay
+        // holds any video memory.
         if (context != null) {
             context.close();
             context = null;
-        }
-        if (surface != 0L && instance != null) {
-            KHRSurface.vkDestroySurfaceKHR(instance, surface, null);
-        }
-        surface = 0L;
-        if (instance != null) {
-            VkContext.destroyInstance(instance);
-            instance = null;
         }
     }
 
