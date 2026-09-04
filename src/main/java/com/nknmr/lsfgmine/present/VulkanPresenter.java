@@ -997,8 +997,23 @@ public final class VulkanPresenter implements AutoCloseable {
                 .baseArrayLayer(0).layerCount(1));
         blit.get(0).srcOffsets(0).set(0, source.height(), 0);
         blit.get(0).srcOffsets(1).set(source.width(), 0, 1);
-        blit.get(0).dstOffsets(0).set(0, 0, 0);
-        blit.get(0).dstOffsets(1).set(swapchain.width(), swapchain.height(), 1);
+        // The one diagnostic that answers "is this frame on the screen at all".
+        //
+        // Every other test here swaps what is presented, which proves the mod chose the
+        // right picture and proves nothing about whether the picture arrives. Measured
+        // everything and still could not tell: a clean 2.0x, an even cadence, a dump
+        // showing generated frames genuinely halfway between their neighbours - and a
+        // person seeing no difference between sixty real frames and a hundred and twenty
+        // with half of them generated.
+        //
+        // A generated frame shifted forty pixels sideways cannot be mistaken. If the
+        // picture shakes, they are reaching the screen and the question is what they look
+        // like. If it does not, they are not, and every counter that says otherwise is
+        // counting a present that never became a photon.
+        int shake = "shake".equals(LsfgConfig.presentTest())
+                && job.interpolate() && step < totalSteps - 1 ? 40 : 0;
+        blit.get(0).dstOffsets(0).set(shake, 0, 0);
+        blit.get(0).dstOffsets(1).set(swapchain.width() + shake, swapchain.height(), 1);
         vkCmdBlitImage(
                 commandBuffer, source.image(), VK_IMAGE_LAYOUT_GENERAL,
                 swapchainImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, blit, VK_FILTER_LINEAR);
