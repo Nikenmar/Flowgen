@@ -237,14 +237,12 @@ public final class Presentation {
      * Turns the takeover on or off. Safe to call at any time from the render thread,
      * including from a settings screen with the game running behind it.
      */
+    /**
+     * The switch. Its argument is already in the config by the time this is called, and
+     * the environment check below is the one place that decides what to do about it - so
+     * the switch does nothing here but ask that question a frame early.
+     */
     public static void setEnabled(boolean enabled) {
-        if (!enabled) {
-            if (engaged()) {
-                teardown();
-                LSFGMine.LOGGER.info("Presentation handed back to OpenGL");
-            }
-            return;
-        }
         applyEnvironment();
     }
 
@@ -288,13 +286,17 @@ public final class Presentation {
         }
         environmentReason = reason;
         environmentIsWarning = warning;
-        if (decision.blocked()) {
-            if (engaged()) {
-                teardown();
-            }
+        // Nothing here tears the takeover down any more - not the switch, not a stand
+        // down. The window is claimed once and kept: see VulkanPresenter.setParked for what
+        // giving it back actually costs. Only a real failure, or the window closing, ends
+        // it now.
+        boolean wanted = LsfgConfig.enabled() && !decision.blocked();
+        VulkanPresenter active = presenter;
+        if (active != null) {
+            active.setParked(!wanted);
             return;
         }
-        if (LsfgConfig.enabled() && !engaged() && System.nanoTime() >= retryNotBeforeNanos) {
+        if (wanted && System.nanoTime() >= retryNotBeforeNanos) {
             engage();
         }
     }

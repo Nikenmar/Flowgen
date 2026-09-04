@@ -177,6 +177,8 @@ public final class VulkanPresenter implements AutoCloseable {
     private PresentThread presentThread;
     /** A worker that did not stop when asked; nothing may be built while it is here. */
     private PresentThread strandedThread;
+    /** Generation switched off while the takeover, and the window, are kept. */
+    private boolean parked;
     private PresentThread.Claim pendingClaim;
     private boolean presentThreadCaptures;
     private boolean presentThreadPaced;
@@ -259,6 +261,54 @@ public final class VulkanPresenter implements AutoCloseable {
 
     public void setFrameGeneration(LsfgPipelines pipelines) {
         lsfgPipelines = pipelines;
+    }
+
+    /**
+     * Switches generation off without giving the window back.
+     * <p>
+     * Handing it back is the thing that does not work. Once a swapchain has existed on
+     * this window and then stopped existing, the picture stops moving until the window is
+     * resized, and every later swapchain on it is refused with
+     * VK_ERROR_NATIVE_WINDOW_IN_USE_KHR - for the rest of the session, whether the surface
+     * is kept or remade, whether the device is kept or remade. Both were tried; neither is
+     * the variable. What the window survives is a worker that stays alive with its
+     * swapchain while nothing is generated, because that is what every stand-down already
+     * does, several times a minute, with the game visibly fine.
+     * <p>
+     * So the switch parks instead of tearing down. Frames go out through OpenGL, exactly
+     * as they do while the engagement policy has stood down; the worker sits on an empty
+     * cell holding its chain. It costs a daemon thread and the images - the mod goes on
+     * holding its video memory while the box is unticked, which is the honest price of a
+     * switch that can be used twice.
+     */
+    public void setParked(boolean value) {
+        if (parked == value) {
+            return;
+        }
+        parked = value;
+        if (parked) {
+            stopGenerating();
+        }
+        LSFGMine.LOGGER.info(
+                parked
+                        ? "Frame generation off; the window stays with Vulkan so it can be "
+                                + "switched on again"
+                        : "Frame generation on again");
+    }
+
+    public boolean parked() {
+        return parked;
+    }
+
+    private void stopGenerating() {
+        generating = false;
+        everEngaged = false;
+        conditionsHeldSince = 0L;
+        worldCaptured = false;
+        cancelPendingClaim();
+        if (reflex != null) {
+            reflex.setGenerating(false);
+        }
     }
 
     public int worldGlBuffer() {
@@ -1659,6 +1709,15 @@ public final class VulkanPresenter implements AutoCloseable {
     private long declineReportAt;
 
     public boolean wantsWorld() {
+        if (parked) {
+            // Asked before the policy, and it answers for it: a parked presenter is off by
+            // the player's own decision, not because the card could not keep up, and the
+            // policy has no say in that.
+            if (generating) {
+                stopGenerating();
+            }
+            return false;
+        }
         if (lsfgGraph == null) {
             return false;
         }
