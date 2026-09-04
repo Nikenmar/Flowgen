@@ -175,6 +175,8 @@ public final class VulkanPresenter implements AutoCloseable {
     private final List<CompositePass> maskComposites = new ArrayList<>();
 
     private PresentThread presentThread;
+    /** A worker that did not stop when asked; nothing may be built while it is here. */
+    private PresentThread strandedThread;
     private PresentThread.Claim pendingClaim;
     private boolean presentThreadCaptures;
     private boolean presentThreadPaced;
@@ -801,6 +803,9 @@ public final class VulkanPresenter implements AutoCloseable {
         if (presentThread != null) {
             return;
         }
+        if (!noStrandedWorker()) {
+            return;
+        }
         restartPresentThread = false;
         presentThreadCaptures = captures;
         presentThreadPaced = paced;
@@ -814,7 +819,20 @@ public final class VulkanPresenter implements AutoCloseable {
 
     private void recreateCapture(int width, int height, int multiplier) {
         cancelPendingClaim();
-        stopPresentThread();
+        // The same order, and the same reason, as the teardown below: OpenGL's outstanding
+        // wait is satisfied by work on the queue the worker is about to wait idle on, so
+        // it is released before the worker is asked to stop rather than after.
+        releaseOpenGlWaits();
+        if (!stopPresentThread()) {
+            // Everything here is still in use by a worker that has not finished, and this
+            // method's whole body is destruction followed by allocation. It used to run
+            // regardless, which freed images out from under a live worker and took the
+            // device with them; that is the freeze on a resize, and pressing F11 is a
+            // resize. The frame goes out through OpenGL and the rebuild is tried again in
+            // a few seconds, by which time the worker has almost always unwound.
+            lastAttemptFailed = true;
+            return;
+        }
         destroyCapture();
         epoch++;
         pacer.reset();
@@ -1550,6 +1568,7 @@ public final class VulkanPresenter implements AutoCloseable {
         }
         PresentThread thread = presentThread;
         if (thread != null && (thread.outOfDate() || thread.failure() != null || !thread.alive())) {
+            releaseOpenGlWaits();
             stopPresentThread();
         }
         if (!wasAway) {
@@ -1938,7 +1957,32 @@ public final class VulkanPresenter implements AutoCloseable {
         PresentThread thread = presentThread;
         presentThread = null;
         presentThreadCaptures = false;
-        return thread == null || thread.closeAndReport();
+        if (thread == null || thread.closeAndReport()) {
+            return true;
+        }
+        // It is still running, so it still owns its swapchain, its command buffers and
+        // every semaphore it waits on. It is kept here rather than forgotten: forgetting
+        // it means the next frame builds a second swapchain on the same surface beside a
+        // worker that is still presenting through the first one.
+        strandedThread = thread;
+        return false;
+    }
+
+    /**
+     * @return whether no worker is stranded, which is the condition for touching Vulkan at
+     *         all - a worker that outlived its stop destroys everything it owns on its own
+     *         thread as it unwinds, and that is the only thread allowed to
+     */
+    private boolean noStrandedWorker() {
+        if (strandedThread == null) {
+            return true;
+        }
+        if (strandedThread.alive()) {
+            return false;
+        }
+        LSFGMine.LOGGER.info("The stranded present thread finished; presentation can be set up again");
+        strandedThread = null;
+        return true;
     }
 
     private void cancelPendingClaim() {
