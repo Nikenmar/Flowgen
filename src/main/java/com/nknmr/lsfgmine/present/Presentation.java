@@ -346,12 +346,28 @@ public final class Presentation {
                 surface = createSurface(instance, window);
                 surfaceWindow = window;
             }
-            VkInstance createdInstance = instance;
-            long createdSurface = surface;
-            context = LargeStack.call(
-                    "selecting the Vulkan device",
-                    () -> VkContext.create(createdInstance, createdSurface, deviceUuid)
-            );
+            // The device is kept as well, and this is the one that mattered.
+            //
+            // A worker restart - which happens on every resize, every out-of-date
+            // swapchain, every change of multiplier - builds a new swapchain on the same
+            // surface and the same device, and has never once been refused. Switching the
+            // mod off and on again did exactly the same thing except that the device was
+            // destroyed in between, and every swapchain after that was refused with
+            // VK_ERROR_NATIVE_WINDOW_IN_USE_KHR for the rest of the session. The window
+            // binding outlives the device that made it on this driver, so the device that
+            // made it stays.
+            //
+            // It holds a command pool and nothing else; the images, the transport buffers
+            // and the twenty-six passes are still freed when the switch goes off, which is
+            // where all one hundred and ninety-five megabytes were.
+            if (context == null) {
+                VkInstance createdInstance = instance;
+                long createdSurface = surface;
+                context = LargeStack.call(
+                        "selecting the Vulkan device",
+                        () -> VkContext.create(createdInstance, createdSurface, deviceUuid)
+                );
+            }
 
             VulkanPresenter created = new VulkanPresenter(context, surface);
 
@@ -623,6 +639,10 @@ public final class Presentation {
      */
     public static void shutdown() {
         teardown();
+        if (context != null) {
+            context.close();
+            context = null;
+        }
         if (surface != 0L && instance != null) {
             KHRSurface.vkDestroySurfaceKHR(instance, surface, null);
         }
@@ -731,18 +751,12 @@ public final class Presentation {
             // fresh device beside the one that leaked, which is worth it for a switch that
             // works.
             lsfg = null;
-            context = null;
             return;
         }
         closeQuietly(lsfg, "the frame generation pipelines");
         lsfg = null;
-        // The device goes; the surface and the instance stay. See engage() for why - a
-        // window given back is not reliably given again, and neither of the two that stay
-        // holds any video memory.
-        if (context != null) {
-            context.close();
-            context = null;
-        }
+        // The device, the surface and the instance all stay: see engage(). What was
+        // costing memory has already gone with the presenter above.
     }
 
     /**
