@@ -449,45 +449,30 @@ public final class VulkanPresenter implements AutoCloseable {
             declineInWorld("no capture resources");
             return 0;
         }
-        // While nothing is being generated, the window belongs to OpenGL alone.
+        // Once a swapchain exists on this window, every frame goes through it. There is
+        // no falling back to OpenGL for a frame here and there.
         //
-        // A refused frame is swapped by Minecraft, because the buffer-swap hook only stands
-        // aside for frames this mod actually presented. So a stretch where some frames are
-        // taken and others refused is not a mod that occasionally steps back: it is two
-        // presentation engines driving one window in alternation, vkQueuePresentKHR and
-        // glfwSwapBuffers, every other frame between them.
+        // The rule used to be the opposite: while nothing was being generated the window
+        // "belonged to OpenGL alone", and the frame was handed back. It was written to stop
+        // two presentation engines driving one window in alternation, which was real and
+        // was measured. What was never checked is whether the frames handed back arrive.
         //
-        // Measured: the game drawing about a hundred frames a second, the mod presenting
-        // forty-eight of them and the rest going out through OpenGL, which is what the
-        // frame rate line was reporting as 0.5x. Nothing was wrong with either path. They
-        // were simply both running.
+        // They do not. Measured today: the switch was unticked, the render thread went on
+        // looping at full speed - one decline logged per second for thirty seconds - the
+        // blit and the buffer swap ran on every one of those frames, and the picture on
+        // the screen did not move once. A window that has a Vulkan swapchain on it does not
+        // show what OpenGL swaps into it, whatever the mod believes it has handed back.
         //
-        // The claim is not the place to decide this, because whether a slot happens to be
-        // free at the capture point is a race, and a race is exactly what must not choose
-        // which engine owns the window. Generation is a state that holds for seconds, so it
-        // decides instead: while it is off there is no feature to pay for, the two
-        // full-screen readbacks a frame buy nothing, and the game presents for itself as it
-        // would with the mod uninstalled.
-        // Empty is the off position for this setting, not the word "off". Comparing against
-        // the word made this true on a default install, so the rule below - that while
-        // nothing is being generated the window belongs to OpenGL alone - never once
-        // applied. It was written, committed, reasoned about at length, and dead.
-        boolean testing = !LsfgConfig.presentTest().isEmpty();
-        if (!forWorldCapture && !generating && !testing) {
-            declineInWorld("not generating");
-            return 0;
-        }
-        // A frame is claimed once, where the world is captured. If that did not happen -
-        // the worker was still busy with the last batch when the world was drawn - then
-        // there is nothing to interpolate this frame, and taking the slot now would put an
-        // uninterpolated frame through Vulkan while still holding the game to the worker's
-        // pace. All cost, no feature. The whole frame goes back to OpenGL instead.
-        //
-        // This is what a very high frame rate looked like: at nine hundred rendered frames
-        // a second the slot was almost never free at the capture point and almost always
-        // free a moment later, so the mod presented every frame and generated none of them,
-        // and said 1.0x while doing it.
-        if (!forWorldCapture && Minecraft.getInstance().level != null && !worldCaptured) {
+        // So the old rule did not avoid the alternation, it just made every second frame
+        // invisible - which is a frozen picture when generation is off, and half the frames
+        // missing when it is on. The frame goes through Vulkan; whether anything is
+        // interpolated is decided in endFrame, where a plain 1:1 present is already the
+        // answer for a screen being open.
+        // A frame that captured no world simply carries no interpolation. It used to be
+        // refused here on the grounds that presenting it uninterpolated was all cost and no
+        // feature - true of the cost, and the cost is a readback, not a frozen window.
+        if (!forWorldCapture && Minecraft.getInstance().level != null
+                && generating && !worldCaptured) {
             declineInWorld("the world was not captured");
             return 0;
         }
