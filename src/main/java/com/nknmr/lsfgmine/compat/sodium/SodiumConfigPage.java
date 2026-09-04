@@ -124,12 +124,7 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
                         .setDefaultValue(false)
                         .setBinding(LsfgConfig::setDisplaySync, LsfgConfig::displaySync)
                         .setStorageHandler(LsfgConfig::save))
-                .addOption(builder.createBooleanOption(id("hdr"))
-                        .setName(Component.translatable("lsfgmine.options.hdr"))
-                        .setTooltip(Component.translatable("lsfgmine.options.hdr.tooltip"))
-                        .setDefaultValue(false)
-                        .setBinding(LsfgConfig::setHdr, LsfgConfig::hdr)
-                        .setStorageHandler(LsfgConfig::save))
+
                 // A range rather than an enum: the four modes are ordered - off, on, on
                 // with the clock boost, and on even while generating - and a slider over
                 // them needs nothing of Sodium's API beyond what the other options here
@@ -148,6 +143,10 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
                         .setStorageHandler(LsfgConfig::save))
 ;
     }
+
+    // HDR is not offered here. The sixteen-bit path exists and has never been run on a
+    // display that would show it, so a toggle for it is an invitation to find out the hard
+    // way. It stays readable from the properties file for whoever wants to try.
 
     /** In the order the slider walks them. */
     private static final String[] LOW_LATENCY_MODES = {"off", "on", "boost", "always"};

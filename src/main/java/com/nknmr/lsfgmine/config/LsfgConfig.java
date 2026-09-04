@@ -53,7 +53,15 @@ public final class LsfgConfig {
 
     private static boolean enabled;
     private static int multiplier = 2;
-    private static double flowScale = 1.0D;
+    /**
+     * How much of the frame the flow search looks at.
+     * <p>
+     * Eight tenths, which is both what the measured working session ran and what Lossless
+     * Scaling itself uses on this machine. Full resolution is the largest search, not the
+     * best-looking result, and it costs the whole difference at a resolution where the
+     * graph already takes three milliseconds of a six millisecond step.
+     */
+    private static double flowScale = 0.8D;
     private static boolean performance;
     private static boolean hdr;
     private static String dllPath = "";
@@ -86,7 +94,7 @@ public final class LsfgConfig {
         }
         enabled = readBoolean(properties, KEY_ENABLED, false);
         multiplier = clamp(readInt(properties, KEY_MULTIPLIER, 2), MIN_MULTIPLIER, MAX_MULTIPLIER);
-        flowScale = clamp(readDouble(properties, KEY_FLOW_SCALE, 1.0D), MIN_FLOW_SCALE, MAX_FLOW_SCALE);
+        flowScale = clamp(readDouble(properties, KEY_FLOW_SCALE, 0.8D), MIN_FLOW_SCALE, MAX_FLOW_SCALE);
         performance = readBoolean(properties, KEY_PERFORMANCE, false);
         hdr = readBoolean(properties, KEY_HDR, false);
         dllPath = properties.getProperty(KEY_DLL_PATH, "").trim();

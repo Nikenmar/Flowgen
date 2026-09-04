@@ -42,7 +42,10 @@ public final class LsfgOptionsScreen extends OptionsSubScreen {
         }
         this.list.addBig(enabledOption());
         this.list.addSmall(multiplierOption(), flowScaleOption());
-        this.list.addSmall(performanceOption(), hdrOption());
+        // HDR is deliberately absent. The sixteen-bit path exists and has never run on a
+        // display that would show it, so offering a switch for it is an invitation to find
+        // out the hard way; it stays readable from the properties file for whoever wants to.
+        this.list.addSmall(performanceOption(), skewOption());
         this.list.addSmall(lowLatencyOption(), null);
     }
 
@@ -135,12 +138,23 @@ public final class LsfgOptionsScreen extends OptionsSubScreen {
         );
     }
 
-    private static OptionInstance<Boolean> hdrOption() {
-        return OptionInstance.createBoolean(
-                "lsfgmine.options.hdr",
-                LsfgConfig.hdr(),
+    /**
+     * How far a generated frame leans toward the newer of the two it sits between.
+     * <p>
+     * Zero is the true middle and the honest answer. It is also, at a high frame rate, too
+     * subtle for a person to see - which is the whole reason this is a knob and not a
+     * constant.
+     */
+    private static OptionInstance<Integer> skewOption() {
+        return new OptionInstance<>(
+                "lsfgmine.options.skew",
+                OptionInstance.cachedConstantTooltip(
+                        Component.translatable("lsfgmine.options.skew.tooltip")),
+                (caption, value) -> Component.literal(value + "%"),
+                new OptionInstance.IntRange(0, 20).xmap(step -> step * 5, value -> value / 5),
+                (int) Math.round(LsfgConfig.interpolationSkew() * 100.0D),
                 value -> {
-                    LsfgConfig.setHdr(value);
+                    LsfgConfig.setInterpolationSkew(value / 100.0D);
                     LsfgConfig.save();
                 }
         );
