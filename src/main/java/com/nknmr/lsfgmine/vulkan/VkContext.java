@@ -91,6 +91,54 @@ import static org.lwjgl.vulkan.VK12.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2
  */
 public final class VkContext implements AutoCloseable {
     private static final int API_VERSION = VK_API_VERSION_1_2;
+    private static final String MEMORY_BUDGET_EXTENSION = "VK_EXT_memory_budget";
+    private static boolean memoryBudgetAvailable;
+
+    /**
+     * What the driver says the card's local memory is doing, or an empty string.
+     * <p>
+     * Reported rather than acted on. When the budget is exceeded the operating system moves
+     * pages to system memory and everything that reads them slows down without anything
+     * failing, which from inside this process is indistinguishable from a scheduling fault -
+     * and several hours have gone into scheduling faults that were not there.
+     */
+    public String memoryReport() {
+        if (!memoryBudgetAvailable) {
+            return "";
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            org.lwjgl.vulkan.VkPhysicalDeviceMemoryBudgetPropertiesEXT budget =
+                    org.lwjgl.vulkan.VkPhysicalDeviceMemoryBudgetPropertiesEXT.calloc(stack)
+                            .sType(org.lwjgl.vulkan.EXTMemoryBudget
+                                    .VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT);
+            org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties2 properties =
+                    org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties2.calloc(stack)
+                            .sType(org.lwjgl.vulkan.VK11
+                                    .VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2)
+                            .pNext(budget.address());
+            org.lwjgl.vulkan.VK11.vkGetPhysicalDeviceMemoryProperties2(physicalDevice, properties);
+            org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties memory = properties.memoryProperties();
+            long usedMb = 0L;
+            long budgetMb = 0L;
+            for (int heap = 0; heap < memory.memoryHeapCount(); heap++) {
+                boolean deviceLocal = (memory.memoryHeaps(heap).flags()
+                        & org.lwjgl.vulkan.VK10.VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+                if (!deviceLocal) {
+                    continue;
+                }
+                usedMb += budget.heapUsage(heap) / (1024L * 1024L);
+                budgetMb += budget.heapBudget(heap) / (1024L * 1024L);
+            }
+            if (budgetMb == 0L) {
+                return "";
+            }
+            return String.format(
+                    ", card memory %d/%d MB%s",
+                    usedMb, budgetMb, usedMb > budgetMb ? " OVER BUDGET" : "");
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
     private static final String VALIDATION_LAYER = "VK_LAYER_KHRONOS_validation";
 
     private final VkInstance instance;
@@ -425,6 +473,19 @@ public final class VkContext implements AutoCloseable {
                 required.add(NvLowLatency.EXTENSION_NAME);
                 required.add(NvLowLatency.PRESENT_ID_EXTENSION_NAME);
             }
+            // What the driver thinks of the card's memory, which is the one thing this mod
+            // has never been able to see. A shader pack fills most of a twelve gigabyte
+            // card on its own, and when the total goes over, Windows starts moving pages to
+            // system memory: nothing fails, nothing leaks, and every shader that touches an
+            // evicted page runs several times slower. That is indistinguishable from the
+            // inside - which is why a plain buffer-to-image copy measured 0.73 ms healthy
+            // and 8.52 ms during a collapse, a figure no scheduling fault can produce.
+            // Optional, like the rest: a driver without it simply reports nothing.
+            boolean budget = present.contains(MEMORY_BUDGET_EXTENSION);
+            if (budget) {
+                required.add(MEMORY_BUDGET_EXTENSION);
+            }
+            memoryBudgetAvailable = budget;
             PointerBuffer extensionNames = stack.mallocPointer(required.size());
             for (String extension : required) {
                 extensionNames.put(stack.UTF8(extension));

@@ -888,7 +888,8 @@ final class PresentThread implements AutoCloseable {
                 stepNanos / 1_000_000.0d, jitterMs, dropped - droppedAtReport,
                 rebuilds - rebuildsAtReport, lastPlannedGenerated,
                 lastOutputStep / 1_000_000.0d, lastPeriod / 1_000_000.0d,
-                lastInterpolate, lastPaced, graphTimeReport() + dropReport()
+                lastInterpolate, lastPaced,
+                graphTimeReport() + dropReport() + context.memoryReport()
         );
         shownAtReport = shown;
         renderedAtReport = rendered;
