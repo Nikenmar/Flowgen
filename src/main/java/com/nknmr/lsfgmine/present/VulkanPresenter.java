@@ -201,6 +201,11 @@ public final class VulkanPresenter implements AutoCloseable {
     private long awaitWorst;
     private int claimsRefused;
     /** What waiting for the handoff costs the render thread, which is the trade being made. */
+    private long lastDrawnAt;
+    private long drawMin = Long.MAX_VALUE;
+    private long drawMax;
+    private long drawTotal;
+    private int drawCount;
     private long slotWaitNanos;
     private long slotWaitWorst;
     private int slotWaitCount;
@@ -269,7 +274,26 @@ public final class VulkanPresenter implements AutoCloseable {
         //
         // This is the one call every rendered frame makes before anything can decline it.
         if (!forWorldCapture && Minecraft.getInstance().level != null) {
-            pacer.sample(System.nanoTime());
+            long drawnAt = System.nanoTime();
+            // How evenly the game itself is producing frames.
+            //
+            // Everything else here measures how evenly the mod puts frames on the screen,
+            // and that has been the number chased all night. It is only half of what a
+            // person sees. Minecraft places the camera by real time, so a frame drawn late
+            // depicts a later instant - and a run of frames drawn unevenly judders however
+            // perfectly they are then presented. Since the render thread began waiting for
+            // a handoff slot, this thread stops at moments of the mod's choosing, so the
+            // mod is now in a position to make the game's own frames uneven while its
+            // presentation counters read beautifully.
+            if (lastDrawnAt != 0L) {
+                long interval = drawnAt - lastDrawnAt;
+                drawMin = Math.min(drawMin, interval);
+                drawMax = Math.max(drawMax, interval);
+                drawTotal += interval;
+                drawCount++;
+            }
+            lastDrawnAt = drawnAt;
+            pacer.sample(drawnAt);
         }
         if (presentFailure.get() != null) {
             cancelPendingClaim();
@@ -1581,10 +1605,17 @@ public final class VulkanPresenter implements AutoCloseable {
         LSFGMine.LOGGER.info(
                 "Render thread: {} frames offered, {} refused a slot, waited {} ms total "
                         + "over {} waits, {} ms worst, held for a slot {} times, {} ms "
-                        + "total ({} ms worst)",
+                        + "total ({} ms worst); the game drew every {} ms on average, "
+                        + "{} shortest, {} longest",
                 framesOffered, claimsRefused, awaitNanos / 1.0e6, awaitCount,
                 awaitWorst / 1.0e6, slotWaitCount, slotWaitNanos / 1.0e6,
-                slotWaitWorst / 1.0e6);
+                slotWaitWorst / 1.0e6,
+                drawCount == 0 ? 0.0 : drawTotal / (double) drawCount / 1.0e6,
+                drawMin == Long.MAX_VALUE ? 0.0 : drawMin / 1.0e6, drawMax / 1.0e6);
+        drawMin = Long.MAX_VALUE;
+        drawMax = 0L;
+        drawTotal = 0L;
+        drawCount = 0;
         slotWaitNanos = 0L;
         slotWaitWorst = 0L;
         slotWaitCount = 0;
