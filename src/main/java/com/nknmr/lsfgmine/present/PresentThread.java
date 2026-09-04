@@ -430,19 +430,30 @@ final class PresentThread implements AutoCloseable {
             // So when a newer frame arrives, skip straight to the real one and show it now.
             // Pacing degrades to one present per rendered frame, which is what the machine
             // can do; it does not degrade to showing the wrong frame.
-            if (cell.get() != null && step < last) {
-                owner.noteDroppedFrames(last - step);
-                step = last;
-            }
-            // Generated frames are due where the output clock put them, which under an
-            // adaptive rate is not a whole multiple of anything. The real frame closes the
-            // pair a period after it began.
+            //
+            // But a job waiting in the cell is not evidence of that. It is the normal
+            // resting state of a pipeline: the render thread claims a slot the moment one
+            // frees and commits at the end of its frame, so by the time a batch reaches its
+            // first step the next job is usually already in hand. Testing for it alone made
+            // the cancellation unconditional - every batch, every generated frame, the full
+            // cost of the interpolation paid and the result thrown away. The counters said
+            // so plainly: shown=45, dropped=45, one of each per rendered frame, exactly the
+            // reading this passage was written to cure. And with the ratio then stuck at
+            // one, the engagement policy concluded that nothing was reaching the screen and
+            // stood generation down, every few seconds, for the life of the session.
+            //
+            // So lateness has to be part of the test. A newer frame cancels the rest of the
+            // batch when this step's moment has already gone by; while the batch is still
+            // on schedule the newer frame simply waits its turn, which is what it is for.
             long offset = step < last && step < job.offsets().length
                     ? job.offsets()[step]
                     : job.realOffset();
-            long deadline = paced && cell.get() == null
-                    ? base + offset
-                    : System.nanoTime();
+            long deadline = paced ? base + offset : System.nanoTime();
+            if (cell.get() != null && step < last && System.nanoTime() > deadline) {
+                owner.noteDroppedFrames(last - step);
+                step = last;
+                deadline = System.nanoTime();
+            }
             waitUntil(deadline, stepNanos);
             long now = System.nanoTime();
             // Lateness may drop a generated frame; it may not drop the real one.

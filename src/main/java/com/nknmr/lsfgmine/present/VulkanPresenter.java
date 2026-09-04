@@ -1179,10 +1179,18 @@ public final class VulkanPresenter implements AutoCloseable {
             ratioSamples = 0;
             achievedRatio = 1.0d;
         }
-        // A tenth of a rendered period of device time. The game's own rendering fills most
-        // of that period, so what is being asked is whether the interpolation can be
-        // slipped into the margin rather than whether it would fit if the card were idle.
-        boolean fits = graphCostSamples < 8 || graphCostNanos < period / 10L;
+        // The interpolation has to be finished by the time the frame it produces is due,
+        // and that frame is due one output step after the pair began - a rendered period
+        // divided by the multiplier. Anything inside that is in time; anything beyond it
+        // cannot be shown where it belongs however cheap it looks.
+        //
+        // The old threshold was a tenth of a period, which was never a considered figure:
+        // it was chosen against a measurement that always read one whole period, so it
+        // rejected everything and no value of it would have behaved differently. Measured
+        // with a shader pack at 3440x1440, the graph costs 3.3 to 5.1 ms against a 22 ms
+        // period - comfortably inside an 11 ms step, and three times outside a 2.2 ms tenth.
+        long stepBudget = period / Math.max(1, multiplier);
+        boolean fits = graphCostSamples < 8 || graphCostNanos < stepBudget;
         // And whether any of it is reaching the screen. Fitting inside a rendered frame is
         // not the same as being shown: under contention from outside the game the schedule
         // stops matching where rendered frames land and the generated ones are cancelled as
