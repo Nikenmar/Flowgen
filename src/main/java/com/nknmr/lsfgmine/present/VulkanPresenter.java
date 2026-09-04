@@ -89,6 +89,24 @@ public final class VulkanPresenter implements AutoCloseable {
     private final AtomicReference<Throwable> presentFailure = new AtomicReference<>();
     private final AtomicLong shownFrames = new AtomicLong();
     private final AtomicLong shownFramesSinceRead = new AtomicLong();
+    /**
+     * Frames shown in the last completed one-second window, with that window's start.
+     * <p>
+     * This is a rate for readers, kept apart from {@link #getAndResetShownFrames} on
+     * purpose: that counter is drained by its one legitimate reader, the debug line, and
+     * a second reader of a draining counter would split the presents between them and
+     * both report half the truth. Reading a rate costs the counter nothing.
+     * <p>
+     * The window closes when a present lands after its second has run out, so it is
+     * marginally longer than a second and steps with the frame times rather than the
+     * wall clock - the same approximation the debug line makes against Minecraft's own
+     * tick. Present thread only; the reader's side of the bargain lives in
+     * {@link #shownFramesPerSecond()}.
+     */
+    private final AtomicLong shownFramesPerSecond = new AtomicLong();
+    private final AtomicLong rateWindowStartNanos = new AtomicLong(System.nanoTime());
+    /** The cumulative count when the current window opened. */
+    private long rateWindowStartTotal;
     /** When this mod last actually put something on the screen. */
     private final AtomicLong lastShownNanos = new AtomicLong();
     private final AtomicLong renderedFrames = new AtomicLong();
@@ -348,7 +366,11 @@ public final class VulkanPresenter implements AutoCloseable {
         // decides instead: while it is off there is no feature to pay for, the two
         // full-screen readbacks a frame buy nothing, and the game presents for itself as it
         // would with the mod uninstalled.
-        boolean testing = !LsfgConfig.presentTest().equals("off");
+        // Empty is the off position for this setting, not the word "off". Comparing against
+        // the word made this true on a default install, so the rule below - that while
+        // nothing is being generated the window belongs to OpenGL alone - never once
+        // applied. It was written, committed, reasoned about at length, and dead.
+        boolean testing = !LsfgConfig.presentTest().isEmpty();
         if (!forWorldCapture && !generating && !testing) {
             declineInWorld("not generating");
             return 0;
@@ -773,27 +795,6 @@ public final class VulkanPresenter implements AutoCloseable {
                     VkImage2D.create(context, width, height, FrameImage.FORMAT),
                     VkImage2D.create(context, width, height, FrameImage.FORMAT)
             };
-            int dumpFrames = 0;
-            if (dumpFrames > 0) {
-                // The diagnostics present something that is not a frame - a flat colour, an
-                // intermediate of the chain - and writing those down measures nothing. The
-                // exception is raw, which presents the interpolated world itself, and that
-                // is the one comparison worth having: dumped in both modes over the same
-                // scene, the pair says exactly what the composite adds to a generated frame
-                // and what was already there when it arrived.
-                String test = LsfgConfig.presentTest();
-                if (test.isEmpty() || test.equals("raw")) {
-                    try {
-                        frameDump = FrameDump.create(context, width, height, dumpFrames);
-                        dumpArmedAt = System.nanoTime();
-                    } catch (Throwable throwable) {
-                        LSFGMine.LOGGER.error("Could not arm the debug frame dump", throwable);
-                    }
-                } else {
-                    LSFGMine.LOGGER.warn(
-                            "debug_dump_frames is ignored while debug_present_test is {}", test);
-                }
-            }
             buildFrameGeneration(width, height, multiplier);
         } catch (Throwable throwable) {
             LSFGMine.LOGGER.error("Could not allocate the {}x{} frame transport", width, height, throwable);
@@ -1300,7 +1301,8 @@ public final class VulkanPresenter implements AutoCloseable {
     private long graphCostNanos;
     private int graphCostSamples;
     private long conditionsHeldSince;
-    private boolean generating;
+    /** Volatile because the public status answers from threads this class does not own. */
+    private volatile boolean generating;
     /** Set once the policy has decided against generating, which also stops the capture. */
     private boolean stoodDown;
     /** When that happened, so the cost measurement that refused can be allowed to expire. */
@@ -1577,9 +1579,15 @@ public final class VulkanPresenter implements AutoCloseable {
     }
 
     void noteShownFrame() {
-        shownFrames.incrementAndGet();
+        long total = shownFrames.incrementAndGet();
         shownFramesSinceRead.incrementAndGet();
-        lastShownNanos.set(System.nanoTime());
+        long now = System.nanoTime();
+        lastShownNanos.set(now);
+        long windowStart = rateWindowStartNanos.get();
+        if (now - windowStart >= 1_000_000_000L && rateWindowStartNanos.compareAndSet(windowStart, now)) {
+            shownFramesPerSecond.set(total - rateWindowStartTotal);
+            rateWindowStartTotal = total;
+        }
     }
 
     /**
@@ -1735,6 +1743,25 @@ public final class VulkanPresenter implements AutoCloseable {
 
     public int getAndResetShownFrames() {
         return Math.toIntExact(shownFramesSinceRead.getAndSet(0L));
+    }
+
+    /**
+     * The frames shown in the last completed second, without draining anything.
+     * <p>
+     * A window still open well past its second was never closed by a present, which is
+     * the mod having stopped showing frames; zero says that, where repeating the last
+     * closed window's figure would keep reporting a picture nobody is receiving.
+     */
+    public int shownFramesPerSecond() {
+        if (System.nanoTime() - rateWindowStartNanos.get() > 1_500_000_000L) {
+            return 0;
+        }
+        return (int) shownFramesPerSecond.get();
+    }
+
+    /** Whether the interpolation is producing frames beyond the ones the game drew. */
+    public boolean isGenerating() {
+        return generating;
     }
 
     void publishFailure(Throwable throwable) {

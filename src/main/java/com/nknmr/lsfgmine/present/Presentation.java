@@ -98,6 +98,30 @@ public final class Presentation {
     }
 
     /**
+     * The frames shown over the last completed second, for readers outside this mod.
+     * <p>
+     * This is deliberately a different well from the one {@link #decorateFrameRate} drinks
+     * from. That counter is drained by whoever reads it, which is correct where exactly one
+     * reader resets it against Minecraft's own one-second tick, and ruinous where two
+     * readers share it: each would see a share of the presents and both would report half
+     * the truth. The rate keeps its own window, so an overlay reading it costs the debug
+     * line nothing.
+     */
+    public static int shownFramesPerSecond() {
+        VulkanPresenter active = presenter;
+        return active == null ? 0 : active.shownFramesPerSecond();
+    }
+
+    /**
+     * Whether the interpolation is producing frames beyond the ones the game drew, as
+     * opposed to merely passing the game's own through the Vulkan swapchain.
+     */
+    public static boolean isGenerating() {
+        VulkanPresenter active = presenter;
+        return active != null && active.isGenerating();
+    }
+
+    /**
      * Rewrites Minecraft's frame rate line to separate what was drawn from what was shown.
      * <p>
      * The two stop being the same number the moment interpolation is on, and that

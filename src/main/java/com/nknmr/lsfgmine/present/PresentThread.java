@@ -114,8 +114,6 @@ final class PresentThread implements AutoCloseable {
     private long graphNanosWorst;
     /** Of the bracket, what went on moving captured screens rather than interpolating. */
     private long copyNanosTotal;
-    /** A smoothed graph cost the anchor can consult, since it must not wait for a report. */
-    private long graphNanosRecent;
     /**
      * Which of the three places a generated frame can die actually killed it.
      * <p>
@@ -1018,10 +1016,6 @@ final class PresentThread implements AutoCloseable {
         // The two disagree by a factor of twenty-five and only this one is a measurement of
         // the interpolation.
         owner.noteGraphCost(nanos);
-        // Kept separately from the reporting total, which is emptied every second. The
-        // anchor needs a number that is always there.
-        graphNanosRecent = graphNanosRecent == 0L ? nanos
-                : graphNanosRecent + (nanos - graphNanosRecent) / 4L;
         graphNanosTotal += nanos;
         graphSamples++;
         graphNanosWorst = Math.max(graphNanosWorst, nanos);
