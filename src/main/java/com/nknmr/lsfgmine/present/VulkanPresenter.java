@@ -200,6 +200,7 @@ public final class VulkanPresenter implements AutoCloseable {
     /** What waiting for the handoff costs the render thread, which is the trade being made. */
     private long slotWaitNanos;
     private long slotWaitWorst;
+    private int slotWaitCount;
     private int framesOffered;
     private long threadReportAt;
     /** Shown against rendered over the last second, and how many seconds have been seen. */
@@ -380,15 +381,25 @@ public final class VulkanPresenter implements AutoCloseable {
             // interop at all, 0.02 ms a second against 309 - and this waits only for the
             // handoff, only while extra frames are actually being made, and only for as
             // long as a batch could reasonably still be running.
-            long deadline = System.nanoTime() + Math.max(1_000_000L, pacer.periodNanos());
             long waitedFrom = System.nanoTime();
+            long deadline = waitedFrom + Math.max(1_000_000L, pacer.periodNanos());
+            // Spun for a moment, then parked. The wait is most of a step on a good frame
+            // and this is the render thread, so burning a core through it would take back
+            // in the game's own rendering whatever the coupling buys. The park is short
+            // enough that the slot is claimed within a few microseconds of coming free.
+            long spinUntil = waitedFrom + 200_000L;
             while (claim == null && System.nanoTime() < deadline) {
-                Thread.onSpinWait();
+                if (System.nanoTime() < spinUntil) {
+                    Thread.onSpinWait();
+                } else {
+                    java.util.concurrent.locks.LockSupport.parkNanos(50_000L);
+                }
                 claim = presentThread.tryClaim();
             }
             long waited = System.nanoTime() - waitedFrom;
             slotWaitNanos += waited;
             slotWaitWorst = Math.max(slotWaitWorst, waited);
+            slotWaitCount++;
         }
         if (claim == null) {
             claimsRefused++;
@@ -1612,11 +1623,14 @@ public final class VulkanPresenter implements AutoCloseable {
         threadReportAt = now + 1_000_000_000L;
         LSFGMine.LOGGER.info(
                 "Render thread: {} frames offered, {} refused a slot, waited {} ms total "
-                        + "over {} waits, {} ms worst, held for a slot {} ms ({} ms worst)",
+                        + "over {} waits, {} ms worst, held for a slot {} times, {} ms "
+                        + "total ({} ms worst)",
                 framesOffered, claimsRefused, awaitNanos / 1.0e6, awaitCount,
-                awaitWorst / 1.0e6, slotWaitNanos / 1.0e6, slotWaitWorst / 1.0e6);
+                awaitWorst / 1.0e6, slotWaitCount, slotWaitNanos / 1.0e6,
+                slotWaitWorst / 1.0e6);
         slotWaitNanos = 0L;
         slotWaitWorst = 0L;
+        slotWaitCount = 0;
         framesOffered = 0;
         claimsRefused = 0;
         awaitNanos = 0L;

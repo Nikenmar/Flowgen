@@ -127,7 +127,6 @@ final class PresentThread implements AutoCloseable {
     /** Extras that ran past their moment and were shown anyway, which is the right thing. */
     private int lateShown;
     private int refusedNotReady;
-    private int refusedCellFull;
     private int refusedClaimHeld;
     private int refusedRaced;
     private int dropsPresentFailed;
@@ -186,7 +185,9 @@ final class PresentThread implements AutoCloseable {
             return null;
         }
         if (cell.get() != null) {
-            refusedCellFull++;
+            // Counted once for the frame, not once for every look. The render thread now
+            // waits here rather than giving up, so a poll loop was reporting eleven million
+            // refusals a second and saying nothing at all.
             return null;
         }
         if (!claimed.compareAndSet(false, true)) {
@@ -1026,19 +1027,18 @@ final class PresentThread implements AutoCloseable {
 
     /** Which condition dropped the generated frames, since all three report the same total. */
     private String dropReport() {
-        int refused = refusedNotReady + refusedCellFull + refusedClaimHeld + refusedRaced;
+        int refused = refusedNotReady + refusedClaimHeld + refusedRaced;
         if (lateShown == 0 && dropsPresentFailed == 0 && refused == 0) {
             return "";
         }
         String text = String.format(
                 ", %d shown late (last by %.2f ms), %d lost to a failed present, "
-                        + "refused: not ready %d, cell full %d, claim held %d, raced %d",
+                        + "refused: not ready %d, claim held %d, raced %d",
                 lateShown, lastLatenessNanos / 1.0e6, dropsPresentFailed,
-                refusedNotReady, refusedCellFull, refusedClaimHeld, refusedRaced);
+                refusedNotReady, refusedClaimHeld, refusedRaced);
         lateShown = 0;
         dropsPresentFailed = 0;
         refusedNotReady = 0;
-        refusedCellFull = 0;
         refusedClaimHeld = 0;
         refusedRaced = 0;
         return text;
