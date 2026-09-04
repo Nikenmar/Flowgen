@@ -65,6 +65,8 @@ final class PresentThread implements AutoCloseable {
     private static final long POLL_NANOS = 1_000_000L;
     private static final long SPIN_MARGIN_NANOS = 2_000_000L;
     private static final long SHUTDOWN_TIMEOUT_MILLIS = 5_000L;
+    /** How long a present may wait on the driver before the frame is written off. */
+    private static final long PRESENT_GIVE_UP_NANOS = 100_000_000L;
 
     private final VulkanPresenter owner;
     private final VkContext context;
@@ -617,10 +619,34 @@ final class PresentThread implements AutoCloseable {
         VkUtil.check(vkBeginCommandBuffer(frame.commandBuffer(), begin), "vkBeginCommandBuffer");
     }
 
+    /**
+     * Waits for this ring slot to come free, and abandons the frame only if it never does.
+     * <p>
+     * Both of these waits used to give up the moment a job appeared in the handoff cell, on
+     * the same belief that governed the batch loop: that work arriving means the worker has
+     * fallen behind and the frame in hand is no longer worth showing. It is the resting
+     * state of a pipeline. The render thread commits at the end of every frame, so a job is
+     * nearly always waiting by the time a present reaches the fence - and the present was
+     * therefore abandoned for the ordinary reason that the game was still running.
+     * <p>
+     * That is where the generated frames were dying. Counted per condition rather than
+     * inferred: over a minute of generation, not one frame dropped for lateness and not one
+     * for a newer job, and every single one - forty-seven in a second against forty-eight
+     * rendered - dropped because the present gave up here. The interpolation was computed
+     * in full and thrown away at the last step before the screen.
+     * <p>
+     * The bound is a real deadline instead. These waits are microseconds when the swapchain
+     * is healthy; a tenth of a second means something is wrong rather than busy, and giving
+     * up then keeps a stalled driver from stranding the worker.
+     */
     private boolean waitForFrame(FrameRing.FrameSync frame) {
-        while (!stopping && cell.get() == null) {
+        long giveUpAt = System.nanoTime() + PRESENT_GIVE_UP_NANOS;
+        while (!stopping) {
             int result = vkWaitForFences(context.device(), frame.fence(), true, POLL_NANOS);
             if (result == VK_TIMEOUT) {
+                if (System.nanoTime() > giveUpAt) {
+                    return false;
+                }
                 continue;
             }
             VkUtil.check(result, "vkWaitForFences");
@@ -630,9 +656,13 @@ final class PresentThread implements AutoCloseable {
     }
 
     private int acquire(FrameRing.FrameSync frame) {
-        while (!stopping && cell.get() == null) {
+        long giveUpAt = System.nanoTime() + PRESENT_GIVE_UP_NANOS;
+        while (!stopping) {
             int imageIndex = swapchain.acquire(frame.imageAvailable(), POLL_NANOS);
             if (imageIndex == VkSwapchain.TIMEOUT) {
+                if (System.nanoTime() > giveUpAt) {
+                    return -1;
+                }
                 continue;
             }
             if (imageIndex == VkSwapchain.OUT_OF_DATE) {
