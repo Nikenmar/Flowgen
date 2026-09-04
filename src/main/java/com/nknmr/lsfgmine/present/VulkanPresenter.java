@@ -290,6 +290,23 @@ public final class VulkanPresenter implements AutoCloseable {
         // presenting through Vulkan, and then nothing: not one paced frame until the world
         // was left. It also explains a resize behaving the same way.
         int multiplier = Math.max(1, LsfgConfig.multiplier());
+        // Give the memory back when the card has none left.
+        //
+        // Over the driver's budget, Windows moves pages to system memory and everything
+        // that reads them runs several times slower - nothing fails, nothing leaks, and
+        // from inside this process it is indistinguishable from the mod being slow.
+        // Measured here: the budget fell to 8286 MB against 8392 in use, and one second
+        // later the interpolation went from 3.35 ms to 23.96 while a plain buffer copy went
+        // from 0.78 to 4.35. The overshoot was 106 MB. This mod was holding 162.
+        //
+        // So it is the one participant that can end it, and the only thing that ever did
+        // was a full teardown - which is exactly this, arrived at by accident. Held for
+        // several seconds first, because the figure moves when a menu opens or a chunk
+        // loads, and a mod that let go at every flicker would be worse than one that never
+        // let go at all.
+        if (checkMemoryPressure()) {
+            return 0;
+        }
         if (worldCapture[0] == null || !worldCapture[0].matches(width, height)
                 || resourceMultiplier != multiplier) {
             recreateCapture(width, height, multiplier);
@@ -1159,6 +1176,10 @@ public final class VulkanPresenter implements AutoCloseable {
     private boolean stoodDown;
     /** When that happened, so the cost measurement that refused can be allowed to expire. */
     private long stoodDownAt;
+    /** While the card is full, the mod stays out of the way rather than adding to it. */
+    private long resourcesHeldOffUntil;
+    private long overBudgetSince;
+    private long budgetCheckedAt;
     /** Consecutive refusals, which lengthen the wait before the next attempt. */
     private int refusalsInARow;
     /**
@@ -1321,6 +1342,54 @@ public final class VulkanPresenter implements AutoCloseable {
                 wanted ? "engaged" : "stood down",
                 period / 1.0e6, target / 1.0e6, graphCostNanos / 1.0e6, overrun / 1.0e6);
         return generating;
+    }
+
+    /**
+     * Releases what this mod holds on the card once the card has been full for a while,
+     * and stays away long enough for the pressure to have changed.
+     *
+     * @return whether this frame should simply be left to OpenGL
+     */
+    private boolean checkMemoryPressure() {
+        long now = System.nanoTime();
+        if (now < resourcesHeldOffUntil) {
+            return true;
+        }
+        // Asked once a second: the query walks the heaps and this is the render thread.
+        if (now - budgetCheckedAt < 1_000_000_000L) {
+            return false;
+        }
+        budgetCheckedAt = now;
+        if (!context.overBudget()) {
+            overBudgetSince = 0L;
+            return false;
+        }
+        if (overBudgetSince == 0L) {
+            overBudgetSince = now;
+            return false;
+        }
+        if (now - overBudgetSince < 3_000_000_000L) {
+            return false;
+        }
+        overBudgetSince = 0L;
+        resourcesHeldOffUntil = now + 30_000_000_000L;
+        long held = com.nknmr.lsfgmine.vulkan.VkImage2D.residentBytes() / (1024L * 1024L);
+        LSFGMine.LOGGER.info(
+                "The card has run out of local memory, so the mod is giving back the {} MB "
+                        + "it holds and standing aside for thirty seconds. What is paged out "
+                        + "to system memory runs several times slower, which looks exactly "
+                        + "like the game slowing down for no reason.", held);
+        cancelPendingClaim();
+        stopPresentThread();
+        destroyCapture();
+        generating = false;
+        stoodDown = true;
+        stoodDownAt = now;
+        worldCaptured = false;
+        if (reflex != null) {
+            reflex.setGenerating(false);
+        }
+        return true;
     }
 
     /**
