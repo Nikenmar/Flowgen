@@ -126,6 +126,10 @@ final class PresentThread implements AutoCloseable {
      */
     /** Extras that ran past their moment and were shown anyway, which is the right thing. */
     private int lateShown;
+    private int refusedNotReady;
+    private int refusedCellFull;
+    private int refusedClaimHeld;
+    private int refusedRaced;
     private int dropsPresentFailed;
     /** How far past its moment the last late frame was, which says whether it was close. */
     private long lastLatenessNanos;
@@ -174,12 +178,24 @@ final class PresentThread implements AutoCloseable {
 
     /** Reserves the only handoff slot. Null means this frame must stay with OpenGL. */
     Claim tryClaim() {
-        if (!ready || !accepting || outOfDate || failure != null || cell.get() != null
-                || !claimed.compareAndSet(false, true)) {
+        // Which condition refused, because "a slot was not free" has three quite different
+        // causes and the arithmetic does not obviously favour any of them: a batch lasts
+        // half a rendered period, so the cell ought to be empty when the next frame asks.
+        if (!ready || !accepting || outOfDate || failure != null) {
+            refusedNotReady++;
+            return null;
+        }
+        if (cell.get() != null) {
+            refusedCellFull++;
+            return null;
+        }
+        if (!claimed.compareAndSet(false, true)) {
+            refusedClaimHeld++;
             return null;
         }
         if (!ready || !accepting || outOfDate || failure != null || cell.get() != null) {
             claimed.set(false);
+            refusedRaced++;
             return null;
         }
         return new Claim(epoch);
@@ -1003,14 +1019,21 @@ final class PresentThread implements AutoCloseable {
 
     /** Which condition dropped the generated frames, since all three report the same total. */
     private String dropReport() {
-        if (lateShown == 0 && dropsPresentFailed == 0) {
+        int refused = refusedNotReady + refusedCellFull + refusedClaimHeld + refusedRaced;
+        if (lateShown == 0 && dropsPresentFailed == 0 && refused == 0) {
             return "";
         }
         String text = String.format(
-                ", %d shown late (last by %.2f ms), %d lost to a failed present",
-                lateShown, lastLatenessNanos / 1.0e6, dropsPresentFailed);
+                ", %d shown late (last by %.2f ms), %d lost to a failed present, "
+                        + "refused: not ready %d, cell full %d, claim held %d, raced %d",
+                lateShown, lastLatenessNanos / 1.0e6, dropsPresentFailed,
+                refusedNotReady, refusedCellFull, refusedClaimHeld, refusedRaced);
         lateShown = 0;
         dropsPresentFailed = 0;
+        refusedNotReady = 0;
+        refusedCellFull = 0;
+        refusedClaimHeld = 0;
+        refusedRaced = 0;
         return text;
     }
 
