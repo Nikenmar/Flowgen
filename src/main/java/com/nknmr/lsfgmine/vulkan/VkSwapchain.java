@@ -247,7 +247,11 @@ public final class VkSwapchain implements AutoCloseable {
                         paced, pacingAvailable
                 );
             }
-            if (paced && !pacingAvailable) {
+            // Not a complaint when FIFO was the point. Display sync asks for it on
+            // purpose, and the chain still carries a whole batch - the panel spaces it
+            // instead of this mod's clock - so warning that pacing was refused says the
+            // opposite of what happened.
+            if (paced && !pacingAvailable && !displaySynced) {
                 LSFGMine.LOGGER.warn(
                         "Vulkan frame pacing was requested but {} is unavailable for vsync={}; "
                                 + "this swapchain is unpaced with {}",

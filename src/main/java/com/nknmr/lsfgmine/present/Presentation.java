@@ -70,6 +70,11 @@ public final class Presentation {
 
     /** Set after a failure, so a setup known to be broken is not retried every frame. */
     private static boolean unavailable;
+    /** How many mid-frame failures are absorbed before the mod believes them. */
+    private static final int MAX_RECENT_FAILURES = 4;
+    private static final long FAILURE_WINDOW_NANOS = 30_000_000_000L;
+    private static int recentFailures;
+    private static long firstRecentFailureNanos;
     /** A reversible reason to stand aside; never written into {@link #unavailable}. */
     private static String environmentReason;
     private static boolean environmentIsWarning;
@@ -437,9 +442,34 @@ public final class Presentation {
             // stack as OutOfMemoryError, which is mod-local and recoverable despite the
             // type. Letting one escape turns a feature that could simply switch itself off
             // into a dead game, which is the one outcome this mod must never produce.
-            unavailable = true;
-            unavailableReason = String.valueOf(throwable.getMessage());
-            LSFGMine.LOGGER.error("Presentation failed mid-frame; handing back to OpenGL", throwable);
+            // Torn down, but not written off. A single failure here is usually a race
+            // against something that was already being rebuilt - a swapchain going out of
+            // date, a worker stopped mid-frame because a setting changed - and the next
+            // frame builds it again cleanly. Latching on the first one meant that toggling
+            // anything which rebuilds the chain switched frame generation off for the rest
+            // of the session, with the button that should turn it back on doing nothing,
+            // because engage() returns immediately once the latch is set.
+            //
+            // Repetition is a different matter: a fault that returns every time this is
+            // rebuilt is a broken setup, and retrying it forever would be a stutter with no
+            // end. So a few are absorbed and the rest is believed.
+            long now = System.nanoTime();
+            if (now - firstRecentFailureNanos > FAILURE_WINDOW_NANOS) {
+                firstRecentFailureNanos = now;
+                recentFailures = 0;
+            }
+            recentFailures++;
+            LSFGMine.LOGGER.error(
+                    "Presentation failed mid-frame; handing back to OpenGL (failure {} of {})",
+                    recentFailures, MAX_RECENT_FAILURES, throwable);
+            if (recentFailures >= MAX_RECENT_FAILURES) {
+                unavailable = true;
+                unavailableReason = String.valueOf(throwable.getMessage());
+                LSFGMine.LOGGER.error(
+                        "Presentation has failed {} times in {} seconds and is switching "
+                                + "itself off for this session",
+                        recentFailures, FAILURE_WINDOW_NANOS / 1_000_000_000L);
+            }
             teardown();
             return false;
         }

@@ -855,9 +855,25 @@ final class PresentThread implements AutoCloseable {
         }
     }
 
+    /**
+     * Records why the worker stopped, and tells the owner only when it is a real fault.
+     * <p>
+     * Being asked to stop is not one. The compute wait is bounded so a stop can interrupt
+     * it, and giving up a frame at that moment is the correct behaviour - but it arrived
+     * here as an exception like any other, was published as a failure, and the render
+     * thread then latched the whole mod as permanently unavailable. That latch is meant
+     * for a setup known to be broken; here it fired on an ordinary restart, so toggling
+     * anything that rebuilds the swapchain - display sync, vsync, a resize - switched
+     * frame generation off for the rest of the session, and turning it back on did
+     * nothing at all, because engage() returns immediately once the latch is set.
+     */
     private void fail(Throwable throwable) {
         failure = throwable;
         accepting = false;
+        if (stopping) {
+            LSFGMine.LOGGER.debug("The present thread stopped mid-frame, as asked", throwable);
+            return;
+        }
         owner.publishFailure(throwable);
     }
 
