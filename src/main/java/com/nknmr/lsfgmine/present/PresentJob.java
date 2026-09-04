@@ -12,6 +12,8 @@ package com.nknmr.lsfgmine.present;
 /** Immutable handoff of one rendered frame from OpenGL to the present thread. */
 record PresentJob(
         long epoch,
+        /** Which of the two capture sets this frame was read into. */
+        int captureSlot,
         long capturedAtNanos,
         int historyIndex,
         int frameSequence,
@@ -43,7 +45,7 @@ record PresentJob(
 ) {
     static PresentJob solid(long epoch, long capturedAtNanos) {
         return new PresentJob(
-                epoch, capturedAtNanos, 0, 0, false, false, 1,
+                epoch, 0, capturedAtNanos, 0, 0, false, false, 1,
                 FramePacer.DEFAULT_PERIOD_NANOS, FramePacer.DEFAULT_PERIOD_NANOS, new float[0], new long[0], 0, FramePacer.DEFAULT_PERIOD_NANOS, -1, -1, -1, false, false, false, false, true, 0L
         );
     }

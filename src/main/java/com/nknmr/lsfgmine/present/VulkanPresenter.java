@@ -92,13 +92,41 @@ public final class VulkanPresenter implements AutoCloseable {
     private final AtomicLong renderedFrames = new AtomicLong();
     private final AtomicLong droppedFrames = new AtomicLong();
     private final AtomicLong swapchainRebuilds = new AtomicLong();
+    /** How many capture sets rotate. See the field they belong to for why it is two. */
+    private static final int SLOTS = 2;
+
     private final AtomicLong committedInteropJobs = new AtomicLong();
     private final AtomicLong submittedInteropJobs = new AtomicLong();
 
-    private InteropBuffer worldCapture;
-    private InteropBuffer finalCapture;
-    private InteropSemaphore glFinished;
-    private InteropSemaphore vulkanFinished;
+    /**
+     * Two capture sets in rotation, so OpenGL can read a frame while Vulkan still holds the
+     * one before it.
+     * <p>
+     * With one set the two APIs are in lockstep: the render thread cannot begin reading
+     * frame N+1 until the worker has taken frame N, so it waits, and the game's rate is
+     * bounded by the worker's. Measured with one set at 3440x1440: the render thread spent
+     * 309 to 364 ms of every second blocked here, 3.4 ms of every frame, and the mod took
+     * half the frames the game drew - showing ninety-eight where the game had drawn
+     * ninety-eight, having thrown away forty-nine real frames and put interpolated ones in
+     * their place. A frame generator that hands back exactly what it was given.
+     * <p>
+     * Two is the right number and three is not: a second set is enough for one frame to be
+     * in flight while the next is read, which is all the overlap there is to win, and a
+     * third would only let the game run further ahead of the screen, which is latency for
+     * nothing.
+     * <p>
+     * The semaphores are per set and stay binary. A binary semaphore needs one wait for
+     * every signal, which is exactly what a strict rotation gives: a set cannot be read
+     * again until the worker has waited on it and signalled its return. Timeline semaphores
+     * would be tidier but cannot cross into OpenGL - the cross-vendor extension carries no
+     * counter value, and the one that does is NVIDIA's alone.
+     */
+    private final InteropBuffer[] worldCapture = new InteropBuffer[SLOTS];
+    private final InteropBuffer[] finalCapture = new InteropBuffer[SLOTS];
+    private final InteropSemaphore[] glFinished = new InteropSemaphore[SLOTS];
+    private final InteropSemaphore[] vulkanFinished = new InteropSemaphore[SLOTS];
+    /** The set the render thread is filling now. */
+    private int captureSlot;
     private VkImage2D[] history;
     private VkImage2D realFrame;
     private LsfgPipelines lsfgPipelines;
@@ -193,11 +221,11 @@ public final class VulkanPresenter implements AutoCloseable {
     }
 
     public int worldGlBuffer() {
-        return worldCapture == null ? 0 : worldCapture.glBuffer();
+        return worldCapture[captureSlot] == null ? 0 : worldCapture[captureSlot].glBuffer();
     }
 
     public int finalGlBuffer() {
-        return finalCapture == null ? 0 : finalCapture.glBuffer();
+        return finalCapture[captureSlot] == null ? 0 : finalCapture[captureSlot].glBuffer();
     }
 
     public void markWorldCaptured() {
@@ -245,11 +273,12 @@ public final class VulkanPresenter implements AutoCloseable {
         // presenting through Vulkan, and then nothing: not one paced frame until the world
         // was left. It also explains a resize behaving the same way.
         int multiplier = Math.max(1, LsfgConfig.multiplier());
-        if (worldCapture == null || !worldCapture.matches(width, height)
+        if (worldCapture[0] == null || !worldCapture[0].matches(width, height)
                 || resourceMultiplier != multiplier) {
             recreateCapture(width, height, multiplier);
         }
-        if (worldCapture == null || finalCapture == null || history == null) {
+        if (worldCapture[captureSlot] == null || finalCapture[captureSlot] == null
+                || history == null) {
             return 0;
         }
         // While nothing is being generated, the window belongs to OpenGL alone.
@@ -306,7 +335,11 @@ public final class VulkanPresenter implements AutoCloseable {
             reportRenderThreadWaits();
             return 0;
         }
-        long committed = committedInteropJobs.get();
+        // Only the set about to be written has to be free, and with two of them that is
+        // the one used two frames ago rather than the one used last. So the wait is for
+        // everything up to the previous job, and the previous job may still be in flight -
+        // which is the entire point of the second set.
+        long committed = Math.max(0L, committedInteropJobs.get() - (SLOTS - 1));
         if (committed > returnedInteropJobs) {
             long awaitFrom = System.nanoTime();
             boolean arrived = awaitVulkanSubmission(presentThread, committed);
@@ -320,12 +353,16 @@ public final class VulkanPresenter implements AutoCloseable {
                 return 0;
             }
             // Both buffers in one wait: the semaphore is binary, so one wait per signal.
-            vulkanFinished.waitOnGl(worldCapture.glBuffer(), finalCapture.glBuffer());
+            // The set being waited for is the one about to be written, which is the one
+            // the job two frames back was read into. Naming it by the rotation rather than
+            // by arithmetic on the counter keeps the two from drifting apart.
+            vulkanFinished[captureSlot].waitOnGl(
+                    worldCapture[captureSlot].glBuffer(), finalCapture[captureSlot].glBuffer());
             returnedInteropJobs = committed;
         }
         pendingClaim = claim;
         reportRenderThreadWaits();
-        return worldCapture.glBuffer();
+        return worldGlBuffer();
     }
 
     public boolean presentSolidColour() {
@@ -473,7 +510,7 @@ public final class VulkanPresenter implements AutoCloseable {
         // game, and the phase it carries is the whole mechanism.
         FramePacer.Plan plan = pacer.plan(outputStep, Math.max(1, multiplier - 1));
         PresentJob job = new PresentJob(
-                epoch, capturedAt, sequence % 2, sequence, worldCaptured,
+                epoch, captureSlot, capturedAt, sequence % 2, sequence, worldCaptured,
                 // Eligible, not "has something to generate". A fractional rate leaves some
                 // pairs with nothing to generate, and skipping the graph on those breaks
                 // the temporal history the pyramid and the alpha chains carry: the next
@@ -489,9 +526,12 @@ public final class VulkanPresenter implements AutoCloseable {
 
         boolean signalled = false;
         try {
-            glFinished.signalFromGl(worldCapture.glBuffer(), finalCapture.glBuffer());
+            glFinished[captureSlot].signalFromGl(
+                    worldCapture[captureSlot].glBuffer(), finalCapture[captureSlot].glBuffer());
             signalled = true;
             commitInteropJob(thread, claim, job);
+            // The set is the worker's now; the next frame is read into the other one.
+            captureSlot = (captureSlot + 1) % SLOTS;
             reflexRenderEnd();
         } catch (Throwable throwable) {
             if (signalled) {
@@ -619,13 +659,18 @@ public final class VulkanPresenter implements AutoCloseable {
         imagesInitialised = false;
         resourceMultiplier = multiplier;
 
-        if (glFinished == null) {
-            glFinished = InteropSemaphore.create(context);
-            vulkanFinished = InteropSemaphore.create(context);
+        for (int slot = 0; slot < SLOTS; slot++) {
+            if (glFinished[slot] == null) {
+                glFinished[slot] = InteropSemaphore.create(context);
+                vulkanFinished[slot] = InteropSemaphore.create(context);
+            }
         }
+        captureSlot = 0;
         try {
-            worldCapture = InteropBuffer.create(context, width, height);
-            finalCapture = InteropBuffer.create(context, width, height);
+            for (int slot = 0; slot < SLOTS; slot++) {
+                worldCapture[slot] = InteropBuffer.create(context, width, height);
+                finalCapture[slot] = InteropBuffer.create(context, width, height);
+            }
             realFrame = VkImage2D.create(context, width, height, FrameImage.FORMAT);
             history = new VkImage2D[]{
                     VkImage2D.create(context, width, height, FrameImage.FORMAT),
@@ -737,7 +782,8 @@ public final class VulkanPresenter implements AutoCloseable {
                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
             }
         }
-        recordCaptureCopies(stack, commandBuffer, history[job.historyIndex()], job.worldCaptured());
+        recordCaptureCopies(stack, commandBuffer, history[job.historyIndex()],
+                job.worldCaptured(), job.captureSlot());
         if (!job.interpolate()) {
             return;
         }
@@ -781,7 +827,8 @@ public final class VulkanPresenter implements AutoCloseable {
     }
 
     private void recordCaptureCopies(
-            MemoryStack stack, VkCommandBuffer commandBuffer, VkImage2D world, boolean copyWorld) {
+            MemoryStack stack, VkCommandBuffer commandBuffer, VkImage2D world,
+            boolean copyWorld, int slot) {
         VkBufferImageCopy.Buffer copy = VkBufferImageCopy.calloc(1, stack);
         copy.get(0).bufferOffset(0L).bufferRowLength(0).bufferImageHeight(0);
         copy.get(0).imageSubresource(it -> it
@@ -791,10 +838,12 @@ public final class VulkanPresenter implements AutoCloseable {
         copy.get(0).imageExtent().set(world.width(), world.height(), 1);
         if (copyWorld) {
             vkCmdCopyBufferToImage(
-                    commandBuffer, worldCapture.buffer(), world.image(), VK_IMAGE_LAYOUT_GENERAL, copy);
+                    commandBuffer, worldCapture[slot].buffer(), world.image(),
+                    VK_IMAGE_LAYOUT_GENERAL, copy);
         }
         vkCmdCopyBufferToImage(
-                commandBuffer, finalCapture.buffer(), realFrame.image(), VK_IMAGE_LAYOUT_GENERAL, copy);
+                commandBuffer, finalCapture[slot].buffer(), realFrame.image(),
+                VK_IMAGE_LAYOUT_GENERAL, copy);
         for (long image : new long[]{world.image(), realFrame.image()}) {
             generalBarrier(
                     stack, commandBuffer, image,
@@ -1039,12 +1088,12 @@ public final class VulkanPresenter implements AutoCloseable {
         }
     }
 
-    long glFinishedHandle() {
-        return glFinished.handle();
+    long glFinishedHandle(int slot) {
+        return glFinished[slot].handle();
     }
 
-    long vulkanFinishedHandle() {
-        return vulkanFinished.handle();
+    long vulkanFinishedHandle(int slot) {
+        return vulkanFinished[slot].handle();
     }
 
     private boolean refusalReported;
@@ -1484,13 +1533,15 @@ public final class VulkanPresenter implements AutoCloseable {
             frameDump.close();
             frameDump = null;
         }
-        if (worldCapture != null) {
-            worldCapture.close();
-            worldCapture = null;
-        }
-        if (finalCapture != null) {
-            finalCapture.close();
-            finalCapture = null;
+        for (int slot = 0; slot < SLOTS; slot++) {
+            if (worldCapture[slot] != null) {
+                worldCapture[slot].close();
+                worldCapture[slot] = null;
+            }
+            if (finalCapture[slot] != null) {
+                finalCapture[slot].close();
+                finalCapture[slot] = null;
+            }
         }
         if (realFrame != null) {
             realFrame.close();
@@ -1581,13 +1632,15 @@ public final class VulkanPresenter implements AutoCloseable {
         cancelPendingClaim();
         stopPresentThread();
         destroyCapture();
-        if (glFinished != null) {
-            glFinished.close();
-            glFinished = null;
-        }
-        if (vulkanFinished != null) {
-            vulkanFinished.close();
-            vulkanFinished = null;
+        for (int slot = 0; slot < SLOTS; slot++) {
+            if (glFinished[slot] != null) {
+                glFinished[slot].close();
+                glFinished[slot] = null;
+            }
+            if (vulkanFinished[slot] != null) {
+                vulkanFinished[slot].close();
+                vulkanFinished[slot] = null;
+            }
         }
     }
 }

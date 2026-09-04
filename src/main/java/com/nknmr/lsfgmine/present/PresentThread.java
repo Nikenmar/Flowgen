@@ -295,7 +295,7 @@ final class PresentThread implements AutoCloseable {
             reportIfDue(reportMultiplier, reportStep);
         } catch (Throwable throwable) {
             if (!submitted) {
-                drainInterop();
+                drainInterop(job.captureSlot());
             }
             throw throwable;
         }
@@ -367,7 +367,7 @@ final class PresentThread implements AutoCloseable {
                     // still signalled and a write after present, and it was dismissed as
                     // cosmetic.
                     .waitSemaphoreCount(1)
-                    .pWaitSemaphores(stack.longs(owner.glFinishedHandle()))
+                    .pWaitSemaphores(stack.longs(owner.glFinishedHandle(job.captureSlot())))
                     .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT))
                     .pCommandBuffers(stack.pointers(computeCommandBuffer));
             long value = 0L;
@@ -379,9 +379,10 @@ final class PresentThread implements AutoCloseable {
                         .pSignalSemaphoreValues(stack.longs(value, 0L));
                 submit.pNext(timelineInfo.address())
                         .pSignalSemaphores(stack.longs(
-                                timeline.handle(), owner.vulkanFinishedHandle()));
+                                timeline.handle(), owner.vulkanFinishedHandle(job.captureSlot())));
             } else {
-                submit.pSignalSemaphores(stack.longs(owner.vulkanFinishedHandle()));
+                submit.pSignalSemaphores(
+                        stack.longs(owner.vulkanFinishedHandle(job.captureSlot())));
             }
             VkUtil.check(vkQueueSubmit(context.queue(), submit, 0L), "vkQueueSubmit (frame compute)");
             owner.noteVulkanSubmission();
@@ -721,13 +722,17 @@ final class PresentThread implements AutoCloseable {
      * Every caller owns a non-solid job committed only after {@code signalFromGl}, so this
      * fallback cannot submit its wait before the matching signal either.
      */
-    private void drainInterop() {
+    private void drainInterop(int slot) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkSubmitInfo submit = VkSubmitInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
-                    .pWaitSemaphores(stack.longs(owner.glFinishedHandle()))
+                    // The count, again. Without it this drain waits on nothing, consumes no
+                    // signal, and the binary handshake it exists to preserve is left broken
+                    // by the very code written to preserve it.
+                    .waitSemaphoreCount(1)
+                    .pWaitSemaphores(stack.longs(owner.glFinishedHandle(slot)))
                     .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT))
-                    .pSignalSemaphores(stack.longs(owner.vulkanFinishedHandle()));
+                    .pSignalSemaphores(stack.longs(owner.vulkanFinishedHandle(slot)));
             VkUtil.check(vkQueueSubmit(context.queue(), submit, 0L), "vkQueueSubmit (interop drain)");
             owner.noteVulkanSubmission();
         }
@@ -737,7 +742,7 @@ final class PresentThread implements AutoCloseable {
         PresentJob job = cell.getAndSet(null);
         if (job != null && !job.solidColour()) {
             try {
-                drainInterop();
+                drainInterop(job.captureSlot());
             } catch (Throwable drainFailure) {
                 if (failure != null) {
                     failure.addSuppressed(drainFailure);
