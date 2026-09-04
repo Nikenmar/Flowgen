@@ -528,17 +528,30 @@ public final class Presentation {
         teardown();
     }
 
+    /** Closes one thing, and says so rather than throwing when it will not close. */
+    private static void closeQuietly(AutoCloseable closeable, String what) {
+        if (closeable == null) {
+            return;
+        }
+        try {
+            closeable.close();
+        } catch (Throwable throwable) {
+            LSFGMine.LOGGER.error("Could not close {}; carrying on without it", what, throwable);
+        }
+    }
+
     private static void teardown() {
         VulkanPresenter active = presenter;
         presenter = null;
         framePresented = false;
-        if (active != null) {
-            active.close();
-        }
-        if (lsfg != null) {
-            lsfg.close();
-            lsfg = null;
-        }
+        // Each of these is closed on its own, because a failure in one must not strand the
+        // rest. Teardown is where a broken session walks out, and a throw from here escapes
+        // through the very handler that exists to hand the frame back to OpenGL - the blit
+        // then never happens, the swap never happens, and a recoverable miss becomes a
+        // frozen window and a crashed client.
+        closeQuietly(active, "the presenter");
+        closeQuietly(lsfg, "the frame generation pipelines");
+        lsfg = null;
         // Ordered: the device has to be gone before the surface, and the surface before the
         // instance it was created from.
         if (context != null) {

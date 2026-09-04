@@ -945,6 +945,20 @@ final class PresentThread implements AutoCloseable {
         }
     }
 
+    /**
+     * Stops the worker, and never throws while doing it.
+     *
+     * <p>It used to throw when the join timed out, and that throw came from inside the
+     * handler that exists to hand the frame back to OpenGL: a failure that was meant to
+     * degrade into an unmodified game escaped the catch instead, so the blit never
+     * happened, the buffer swap never happened, and a recoverable miss became a frozen
+     * window and then a crashed client. Teardown is the path a broken session walks out
+     * on. It is the last place that may fail loudly.
+     *
+     * <p>A worker still alive after five seconds is left to its own devices. It is a
+     * daemon, it will not hold the process open, and everything it owns is destroyed on
+     * its own thread as it unwinds - which is the only thread that may destroy them.
+     */
     @Override
     public void close() {
         accepting = false;
@@ -954,10 +968,13 @@ final class PresentThread implements AutoCloseable {
             thread.join(SHUTDOWN_TIMEOUT_MILLIS);
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
-            throw new IllegalStateException("Interrupted while stopping present thread", exception);
+            LSFGMine.LOGGER.warn("Interrupted while stopping the present thread");
+            return;
         }
         if (thread.isAlive()) {
-            throw new IllegalStateException("Present thread did not stop within five seconds");
+            LSFGMine.LOGGER.warn(
+                    "The present thread did not stop within five seconds; leaving it to "
+                            + "unwind on its own. It is a daemon and will not hold the game open.");
         }
     }
 
