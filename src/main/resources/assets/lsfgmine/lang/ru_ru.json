@@ -8,6 +8,8 @@
   "lsfgmine.options.flow_scale.tooltip": "Разрешение расчёта движения. Ниже — быстрее и более размыто в движении.",
   "lsfgmine.options.performance": "Режим производительности",
   "lsfgmine.options.performance.tooltip": "Облегчённые варианты шейдеров. Быстрее, интерполяция чуть хуже.",
+  "lsfgmine.options.skew": "Сдвиг к новому кадру",
+  "lsfgmine.options.skew.tooltip": "Насколько сгенерированный кадр смещён к более новому из двух, между которыми он стоит. Ноль — точная середина: честный ответ, но на высокой частоте он может быть слишком незаметен. Больше — кадр ближе к следующему, движение читается сильнее, но на быстром движении заметнее искажения. Правильного значения нет, подбирается на глаз.",
   "lsfgmine.options.hdr": "HDR",
   "lsfgmine.options.dll.found": "Lossless Scaling: найден",
   "lsfgmine.options.dll.missing": "Lossless Scaling: не найден",

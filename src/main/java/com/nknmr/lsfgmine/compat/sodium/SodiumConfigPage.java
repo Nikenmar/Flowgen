@@ -106,6 +106,18 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
                         .setDefaultValue(false)
                         .setBinding(LsfgConfig::setPerformance, LsfgConfig::performance)
                         .setStorageHandler(LsfgConfig::save))
+                // A percentage, because it is a taste control and there is no right value.
+                .addOption(builder.createIntegerOption(id("skew"))
+                        .setName(Component.translatable("lsfgmine.options.skew"))
+                        .setTooltip(Component.translatable("lsfgmine.options.skew.tooltip"))
+                        .setRange(new Range(0, 100, 5))
+                        .setValueFormatter(value -> Component.literal(value + "%"))
+                        .setDefaultValue(0)
+                        .setBinding(
+                                value -> LsfgConfig.setInterpolationSkew(value / 100.0),
+                                () -> percent(LsfgConfig.interpolationSkew())
+                        )
+                        .setStorageHandler(LsfgConfig::save))
                 .addOption(builder.createBooleanOption(id("hdr"))
                         .setName(Component.translatable("lsfgmine.options.hdr"))
                         .setTooltip(Component.translatable("lsfgmine.options.hdr.tooltip"))

@@ -136,8 +136,30 @@ final class FramePacer {
         // displayed first and depicts the halfway point, because both frames it sits
         // between were captured before the batch began.
         long step = period / (generated + 1);
+        // How far along the pair the generated frame depicts, skewed toward the newer of
+        // the two real frames by however much the player asked for.
+        //
+        // The true midpoint is the honest answer and it is the weak end of the dial. A
+        // person watching this mod at ninety rendered frames a second could not tell a
+        // build that generated from one that presented only real frames; at thirty to sixty
+        // they could. The reason is a threshold, not a fault: the eye discriminates motion
+        // down to about a pixel of displacement per frame, and a correct midpoint at a high
+        // base rate moves things by about that much.
+        //
+        // What made an earlier build feel alive was a synchronisation race that fed the
+        // flow estimate a torn mixture of two frames, so it found displacements larger than
+        // the true motion and put the generated frame further from the frame the eye had
+        // just seen. That is undefined behaviour and it is not coming back. This is the
+        // same effect as a number: the depicted instant slides from the midpoint toward the
+        // next real frame, which is the direction the motion channels prefer.
+        //
+        // At zero this is exactly the arithmetic upstream uses. At one the generated frame
+        // depicts the instant of the real frame that follows it, which is as far as the
+        // warp is defined to go.
+        float skew = (float) com.nknmr.lsfgmine.config.LsfgConfig.interpolationSkew();
         for (int i = 0; i < generated; i++) {
-            timesteps[i] = (float) (i + 1) / (float) (generated + 1);
+            float t = (float) (i + 1) / (float) (generated + 1);
+            timesteps[i] = Math.min(1.0f, t + skew * (1.0f - t));
             offsets[i] = (long) i * step;
         }
         return new Plan(generated, timesteps, offsets, (long) generated * step);
