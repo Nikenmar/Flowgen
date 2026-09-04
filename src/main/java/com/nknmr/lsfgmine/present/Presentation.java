@@ -12,6 +12,7 @@ package com.nknmr.lsfgmine.present;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.nknmr.lsfgmine.LSFGMine;
 import com.nknmr.lsfgmine.config.LosslessLocator;
+import com.nknmr.lsfgmine.compat.RuntimeSafety;
 import com.nknmr.lsfgmine.config.LsfgConfig;
 import com.nknmr.lsfgmine.lsfg.LsfgPipelines;
 import com.nknmr.lsfgmine.vulkan.LargeStack;
@@ -69,6 +70,11 @@ public final class Presentation {
 
     /** Set after a failure, so a setup known to be broken is not retried every frame. */
     private static boolean unavailable;
+    /** A reversible reason to stand aside; never written into {@link #unavailable}. */
+    private static String environmentReason;
+    private static boolean environmentIsWarning;
+    private static String reportedEnvironment;
+    private static boolean reportedEnvironmentWasWarning;
     private static String unavailableReason;
 
     private Presentation() {
@@ -220,15 +226,75 @@ public final class Presentation {
      * including from a settings screen with the game running behind it.
      */
     public static void setEnabled(boolean enabled) {
-        if (enabled == engaged()) {
+        if (!enabled) {
+            if (engaged()) {
+                teardown();
+                LSFGMine.LOGGER.info("Presentation handed back to OpenGL");
+            }
             return;
         }
-        if (enabled) {
-            engage();
-        } else {
-            teardown();
-            LSFGMine.LOGGER.info("Presentation handed back to OpenGL");
+        applyEnvironment();
+    }
+
+    /**
+     * Two things the loader cannot check, asked again on every frame.
+     * <p>
+     * Iris and Cubes Without Borders being installed proves the jars resolved. It proves
+     * nothing about a shader pack being <em>active</em>, and nothing about the window not
+     * being in exclusive fullscreen - and both of those are silent failures. Without a pack
+     * the interpolation is visibly wrong on foliage; in exclusive fullscreen Windows
+     * re-cuts the card's memory budget and everything slows several-fold over twenty
+     * seconds while nothing fails and nothing leaks, which cost days of looking in the
+     * wrong place.
+     * <p>
+     * Both stand the takeover down rather than refusing it. The permanent refusal next door
+     * is for a setup that is known to be broken - no Vulkan, missing extensions, a lost
+     * device - and neither of these is that: both are choices a person can undo in the next
+     * second, and a mod that latches itself off because a shader pack was briefly unloaded
+     * reads as broken. Standing down gives the window back to OpenGL and comes straight
+     * back when the condition clears.
+     * <p>
+     * What cannot be read is reported once and then allowed: refusing on a probe that
+     * failed would disable a working setup for a reason that is our fault, not the
+     * player's.
+     */
+    static void applyEnvironment() {
+        RuntimeSafety.Decision decision = RuntimeSafety.evaluate();
+        String reason = decision.blocked() || decision.warning() ? decision.reason() : null;
+        boolean warning = decision.warning() && !decision.blocked();
+        if (!java.util.Objects.equals(reason, reportedEnvironment)
+                || warning != reportedEnvironmentWasWarning) {
+            reportedEnvironment = reason;
+            reportedEnvironmentWasWarning = warning;
+            if (reason == null) {
+                LSFGMine.LOGGER.info("Presentation is clear to engage");
+            } else if (warning) {
+                LSFGMine.LOGGER.warn("Presentation continuing: {}", reason);
+            } else {
+                LSFGMine.LOGGER.warn("Presentation stood down: {}", reason);
+            }
         }
+        environmentReason = reason;
+        environmentIsWarning = warning;
+        if (decision.blocked()) {
+            if (engaged()) {
+                teardown();
+            }
+            return;
+        }
+        if (LsfgConfig.enabled() && !engaged()) {
+            engage();
+        }
+    }
+
+    /** Why the takeover is standing aside, or null when nothing is in its way. */
+    public static String environmentReason() {
+        return environmentReason;
+    }
+
+    /** Whether that reason is only something this mod could not read. */
+    public static boolean environmentIsWarning() {
+        return environmentIsWarning;
     }
 
     private static void engage() {
@@ -319,6 +385,7 @@ public final class Presentation {
      * otherwise.
      */
     public static void presentOrBlit(RenderTarget target, int windowWidth, int windowHeight) {
+        applyEnvironment();
         if (!present(target)) {
             target.blitToScreen(windowWidth, windowHeight);
         }
