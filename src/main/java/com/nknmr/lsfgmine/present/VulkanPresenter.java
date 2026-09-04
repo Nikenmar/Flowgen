@@ -1358,6 +1358,8 @@ public final class VulkanPresenter implements AutoCloseable {
     private boolean stoodDown;
     /** When that happened, so the cost measurement that refused can be allowed to expire. */
     private long stoodDownAt;
+    /** Last idle sample, so coming back resets the pairing once rather than every frame. */
+    private boolean wasAway;
     /** Consecutive refusals, which lengthen the wait before the next attempt. */
     private int refusalsInARow;
     /**
@@ -1520,6 +1522,62 @@ public final class VulkanPresenter implements AutoCloseable {
                 wanted ? "engaged" : "stood down",
                 period / 1.0e6, target / 1.0e6, graphCostNanos / 1.0e6, overrun / 1.0e6);
         return generating;
+    }
+
+    /**
+     * The window is not being looked at. Give the card back.
+     * <p>
+     * This is not the engagement policy's stand-down. That one backs off for seconds to a
+     * minute because a heavy scene is still the same scene a moment later; a tab-out is
+     * undone the instant the window is focused again, and it must not inherit a minute of
+     * "generation is not worth it". Parking the render thread on a handoff slot while we
+     * are away would also hold the game to a worker that is not going to accept anything.
+     * <p>
+     * The takeover itself stays up. Tearing it down would recompile the interpolation out
+     * of Lossless.dll on the way back, which is the right hitch for exclusive fullscreen
+     * and the wrong one for alt-tab. A worker whose swapchain has already gone out of date
+     * is stopped, so minimising cannot start a new one every frame; a healthy one is left
+     * parked on an empty cell, where it costs a daemon thread and some images rather than
+     * any of the card.
+     */
+    private void enterIdle() {
+        cancelPendingClaim();
+        worldCaptured = false;
+        generating = false;
+        if (reflex != null) {
+            reflex.setGenerating(false);
+        }
+        PresentThread thread = presentThread;
+        if (thread != null && (thread.outOfDate() || thread.failure() != null || !thread.alive())) {
+            stopPresentThread();
+        }
+        if (!wasAway) {
+            wasAway = true;
+            LSFGMine.LOGGER.info("Window unfocused or minimised; leaving presentation to OpenGL");
+        }
+    }
+
+    /**
+     * The first frame back.
+     * <p>
+     * The pair sitting in the history is from before the tab, and interpolating across that
+     * gap is a smear of whatever was on the screen a minute ago. The pacer has not seen a
+     * real frame in as long either, and a throttling mod's one frame a second must not
+     * become the cadence this one schedules against.
+     */
+    private void leaveIdle() {
+        wasAway = false;
+        cancelPendingClaim();
+        worldCaptured = false;
+        generating = false;
+        everEngaged = false;
+        conditionsHeldSince = 0L;
+        historySequence[0] = -1;
+        historySequence[1] = -1;
+        realFrames = 0;
+        pacer.reset();
+        lastDrawnAt = 0L;
+        LSFGMine.LOGGER.info("Window focused; frame generation can engage again");
     }
 
     /**
