@@ -178,8 +178,10 @@ public final class VulkanPresenter implements AutoCloseable {
     private boolean presentThreadCaptures;
     private boolean presentThreadPaced;
     private boolean restartPresentThread;
-    /** When the interpolation graph was last attempted, so a failure is retried but not spun on. */
+    /** When the transport was last attempted, so a failure is retried but not spun on. */
     private long lastGraphAttemptNanos;
+    /** Whether that attempt failed, since only a failure is worth waiting before repeating. */
+    private boolean lastAttemptFailed;
     private static final long GRAPH_RETRY_NANOS = 5_000_000_000L;
     /** The display-sync setting the live swapchain was built for. */
     private boolean displaySyncWanted = LsfgConfig.displaySync();
@@ -372,8 +374,20 @@ public final class VulkanPresenter implements AutoCloseable {
         // between attempts, so a graph that cannot build does not try on every frame.
         boolean graphMissing = lsfgPipelines != null && lsfgGraph == null
                 && System.nanoTime() - lastGraphAttemptNanos > GRAPH_RETRY_NANOS;
-        if (worldCapture[0] == null || !worldCapture[0].matches(width, height)
-                || resourceMultiplier != multiplier || graphMissing) {
+        boolean wantsRebuild = worldCapture[0] == null || !worldCapture[0].matches(width, height)
+                || resourceMultiplier != multiplier || graphMissing;
+        // An allocation that failed waits before it is attempted again.
+        //
+        // A throw in there destroys the capture, which leaves the buffers null, which is
+        // the very condition this test fires on - so a card that cannot spare the memory
+        // was cancelling the claim, stopping and joining the worker, allocating six images
+        // and four transport buffers, throwing, and destroying them again, once per frame.
+        // That is not a fall back to the unmodified game, it is a hard stutter that looks
+        // like a freeze, and the population most likely to hit it is exactly the one this
+        // mod is aimed at: a big screen and a shader pack on a card near its limit.
+        boolean waiting = lastAttemptFailed
+                && System.nanoTime() - lastGraphAttemptNanos < GRAPH_RETRY_NANOS;
+        if (wantsRebuild && !waiting) {
             lastGraphAttemptNanos = System.nanoTime();
             recreateCapture(width, height, multiplier);
         }
@@ -831,7 +845,9 @@ public final class VulkanPresenter implements AutoCloseable {
                     VkImage2D.create(context, width, height, FrameImage.FORMAT)
             };
             buildFrameGeneration(width, height, multiplier);
+            lastAttemptFailed = false;
         } catch (Throwable throwable) {
+            lastAttemptFailed = true;
             LSFGMine.LOGGER.error("Could not allocate the {}x{} frame transport", width, height, throwable);
             destroyCapture();
         }
