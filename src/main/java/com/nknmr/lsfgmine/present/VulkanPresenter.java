@@ -136,6 +136,9 @@ public final class VulkanPresenter implements AutoCloseable {
     private final List<VkImage2D> generatedOutputs = new ArrayList<>();
     private final List<VkImage2D> composedOutputs = new ArrayList<>();
     private FrameDump frameDump;
+    /** When the dump was armed, so it can let the tester get moving first. */
+    private long dumpArmedAt;
+    private static final long DUMP_DELAY_NANOS = 6_000_000_000L;
     /**
      * One composite per generated frame per history parity.
      * <p>
@@ -755,6 +758,7 @@ public final class VulkanPresenter implements AutoCloseable {
                 if (test.isEmpty() || test.equals("raw")) {
                     try {
                         frameDump = FrameDump.create(context, width, height, dumpFrames);
+                        dumpArmedAt = System.nanoTime();
                     } catch (Throwable throwable) {
                         LSFGMine.LOGGER.error("Could not arm the debug frame dump", throwable);
                     }
@@ -932,7 +936,15 @@ public final class VulkanPresenter implements AutoCloseable {
             MemoryStack stack, VkCommandBuffer commandBuffer, VkSwapchain swapchain,
             PresentJob job, int step, int totalSteps, int imageIndex) {
         VkImage2D source = choosePresentedImage(stack, commandBuffer, job, step, totalSteps);
-        if (frameDump != null) {
+        // The dump waits a few seconds before it starts.
+        //
+        // It is armed where the graph is built, which is the moment a world finishes
+        // loading - so it was always writing down the first frames of a still scene, and a
+        // still scene is exactly where an interpolated frame and a real one are supposed to
+        // be identical. Two dumps in a row measured nothing but the noise floor: a whole
+        // pixel of motion across the frame. Whoever is testing needs time to start moving,
+        // and this is that time.
+        if (frameDump != null && System.nanoTime() >= dumpArmedAt + DUMP_DELAY_NANOS) {
             boolean generated = job.interpolate() && step < totalSteps - 1;
             float timestep = generated && step < job.timesteps().length
                     ? job.timesteps()[step] : 1.0f;
