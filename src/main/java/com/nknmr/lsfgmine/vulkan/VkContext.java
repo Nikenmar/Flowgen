@@ -112,20 +112,6 @@ public final class VkContext implements AutoCloseable {
                 heap[0] > heap[1] ? " OVER BUDGET" : "");
     }
 
-    /**
-     * Whether the card's local memory is already spoken for.
-     * <p>
-     * Over the budget the operating system starts moving pages to system memory, and every
-     * shader that touches one runs several times slower. Measured on this machine: the
-     * budget itself fell from 11229 MB to 8286 while usage rose to 8392, and one second
-     * later the interpolation went from 3.35 ms to 23.96 and a plain copy from 0.78 to
-     * 4.35. Nothing had failed and nothing had leaked.
-     */
-    public boolean overBudget() {
-        long[] heap = memoryUsage();
-        return heap != null && heap[0] > heap[1];
-    }
-
     /** Device-local usage and budget in bytes, or null when the driver will not say. */
     private long[] memoryUsage() {
         if (!memoryBudgetAvailable) {
