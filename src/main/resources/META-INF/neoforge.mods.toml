@@ -53,6 +53,28 @@ side = "CLIENT"
 # Cubes Without Borders keeps the game borderless, which is the whole of the fix. It is
 # declared required rather than suggested because the failure is silent, gradual, and
 # indistinguishable from the mod simply being bad.
+# Iris and Sodium, which this mod is built on rather than merely compatible with: the
+# capture is taken from Iris's finished frame, and the interpolation is only clean with a
+# shader pack running.
+#
+# The version ranges carry the beta qualifiers on purpose. Maven, which NeoForge uses to
+# compare versions, sorts a qualifier strictly before the release it qualifies - so
+# "[1.8.14,)" rejects 1.8.14-beta.1, which is the build this was developed and tested
+# against, and the mod would refuse to load against the very jar it works with.
+[[dependencies.lsfgmine]]
+modId = "iris"
+type = "required"
+versionRange = "[1.8.14-beta.1,)"
+ordering = "AFTER"
+side = "CLIENT"
+
+[[dependencies.lsfgmine]]
+modId = "sodium"
+type = "required"
+versionRange = "[0.8.13-beta.2,)"
+ordering = "AFTER"
+side = "CLIENT"
+
 [[dependencies.lsfgmine]]
 modId = "cubes_without_borders"
 type = "required"
