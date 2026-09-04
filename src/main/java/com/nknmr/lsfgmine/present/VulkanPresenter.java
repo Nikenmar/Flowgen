@@ -136,9 +136,8 @@ public final class VulkanPresenter implements AutoCloseable {
     private final List<VkImage2D> generatedOutputs = new ArrayList<>();
     private final List<VkImage2D> composedOutputs = new ArrayList<>();
     private FrameDump frameDump;
-    /** When the dump was armed, so it can let the tester get moving first. */
+    /** When the requested dump should start recording. */
     private long dumpArmedAt;
-    private static final long DUMP_DELAY_NANOS = 6_000_000_000L;
     /**
      * One composite per generated frame per history parity.
      * <p>
@@ -774,7 +773,7 @@ public final class VulkanPresenter implements AutoCloseable {
                     VkImage2D.create(context, width, height, FrameImage.FORMAT),
                     VkImage2D.create(context, width, height, FrameImage.FORMAT)
             };
-            int dumpFrames = LsfgConfig.dumpFrames();
+            int dumpFrames = 0;
             if (dumpFrames > 0) {
                 // The diagnostics present something that is not a frame - a flat colour, an
                 // intermediate of the chain - and writing those down measures nothing. The
@@ -964,15 +963,15 @@ public final class VulkanPresenter implements AutoCloseable {
             MemoryStack stack, VkCommandBuffer commandBuffer, VkSwapchain swapchain,
             PresentJob job, int step, int totalSteps, int imageIndex) {
         VkImage2D source = choosePresentedImage(stack, commandBuffer, job, step, totalSteps);
-        // The dump waits a few seconds before it starts.
+        // Recorded only while a dump is actually running, which is on request now.
         //
-        // It is armed where the graph is built, which is the moment a world finishes
-        // loading - so it was always writing down the first frames of a still scene, and a
-        // still scene is exactly where an interpolated frame and a real one are supposed to
-        // be identical. Two dumps in a row measured nothing but the noise floor: a whole
-        // pixel of motion across the frame. Whoever is testing needs time to start moving,
-        // and this is that time.
-        if (frameDump != null && System.nanoTime() >= dumpArmedAt + DUMP_DELAY_NANOS) {
+        // It used to arm itself where the graph is built - the moment a world finishes
+        // loading - and start a few seconds later, so it always wrote down whatever the
+        // scene happened to be doing then. Every dump so far caught a still or nearly still
+        // picture, which is exactly where an interpolated frame and a real one are supposed
+        // to look the same, and measured the noise floor instead of the thing in question.
+        // Whoever is testing knows when they are moving; the mod does not.
+        if (frameDump != null && System.nanoTime() >= dumpArmedAt) {
             boolean generated = job.interpolate() && step < totalSteps - 1;
             float timestep = generated && step < job.timesteps().length
                     ? job.timesteps()[step] : 1.0f;
@@ -1218,9 +1217,38 @@ public final class VulkanPresenter implements AutoCloseable {
     }
 
     void finishFrameDumpIfReady() {
-        if (frameDump != null && frameDump.ready()) {
-            frameDump.finish();
+        if (frameDump == null || !frameDump.ready()) {
+            return;
         }
+        frameDump.finish();
+        java.nio.file.Path where = frameDump.writtenTo();
+        frameDump.close();
+        frameDump = null;
+        Presentation.announceDump(where);
+    }
+
+    /**
+     * Starts recording a handful of frames a moment from now, at the request of whoever is
+     * watching the screen.
+     *
+     * @return what to tell them, or the reason it cannot be done
+     */
+    String requestDump(int frames, long delayNanos) {
+        if (frameDump != null) {
+            return "A frame dump is already running.";
+        }
+        if (worldCapture[0] == null || lsfgGraph == null) {
+            return "Nothing to dump yet - frame generation has not started.";
+        }
+        try {
+            frameDump = FrameDump.create(
+                    context, worldCapture[0].width(), worldCapture[0].height(), frames);
+        } catch (Throwable throwable) {
+            LSFGMine.LOGGER.error("Could not arm the frame dump", throwable);
+            return "Could not start the dump: " + throwable.getMessage();
+        }
+        dumpArmedAt = System.nanoTime() + delayNanos;
+        return null;
     }
 
     long glFinishedHandle(int slot) {

@@ -149,6 +149,13 @@ final class FrameDump implements AutoCloseable {
         tags.add(new Tag(generated ? "generated" : "real", sequence, timestep, periodNanos));
     }
 
+    /** Where the last dump landed, so whoever asked for it can be told. */
+    private Path writtenTo;
+
+    Path writtenTo() {
+        return writtenTo;
+    }
+
     boolean ready() {
         return !finished && tags.size() == limit;
     }
@@ -171,6 +178,7 @@ final class FrameDump implements AutoCloseable {
         Path directory = Path.of(
                 "debug", "lsfgmine-frames", DIRECTORY_TIME.format(LocalDateTime.now()));
         Files.createDirectories(directory);
+        writtenTo = directory.toAbsolutePath();
         try (BufferedWriter csv = Files.newBufferedWriter(directory.resolve("frames.csv"))) {
             csv.write("ordinal,kind,sequence,timestep,period_ms,file\n");
             for (int ordinal = 0; ordinal < tags.size(); ordinal++) {

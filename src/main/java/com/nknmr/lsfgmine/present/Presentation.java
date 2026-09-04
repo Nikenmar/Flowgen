@@ -154,6 +154,37 @@ public final class Presentation {
      * presentation must go ahead, which is what makes every failure path here degrade to
      * an unmodified game rather than to a blank screen.
      */
+    /**
+     * Records a few frames, a moment from now, because someone asked.
+     * <p>
+     * The dump used to arm itself when the graph was built and start on a timer, which put
+     * it wherever the scene happened to be a few seconds after a world loaded. Every dump
+     * taken that way caught a still picture, and a still picture is where a generated frame
+     * and a real one are meant to be identical - so it measured the noise floor and settled
+     * nothing. The person watching knows when they are moving. This lets them say so.
+     *
+     * @return what to tell them, or null when it started
+     */
+    public static String requestDump(int frames, long delayNanos) {
+        VulkanPresenter active = presenter;
+        if (active == null) {
+            return "The mod is not presenting, so there is nothing to record.";
+        }
+        return active.requestDump(frames, delayNanos);
+    }
+
+    /** Says in chat where the dump landed, on the thread that owns the chat. */
+    static void announceDump(java.nio.file.Path where) {
+        Minecraft client = Minecraft.getInstance();
+        client.execute(() -> {
+            if (client.gui != null) {
+                client.gui.getChat().addMessage(net.minecraft.network.chat.Component.literal(
+                        "LSFGMine: frames written to "
+                                + (where == null ? "the debug folder" : where.toString())));
+            }
+        });
+    }
+
     public static boolean consumeFramePresented() {
         boolean presented = framePresented;
         framePresented = false;
