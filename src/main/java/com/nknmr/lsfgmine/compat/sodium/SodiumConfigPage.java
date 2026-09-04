@@ -128,12 +128,7 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
                                 () -> indexOfLowLatency(LsfgConfig.lowLatency())
                         )
                         .setStorageHandler(LsfgConfig::save))
-                .addOption(builder.createBooleanOption(id("display_paced"))
-                        .setName(Component.translatable("lsfgmine.options.display_paced"))
-                        .setTooltip(Component.translatable("lsfgmine.options.display_paced.tooltip"))
-                        .setDefaultValue(false)
-                        .setBinding(LsfgConfig::setDisplayPaced, LsfgConfig::displayPaced)
-                        .setStorageHandler(LsfgConfig::save));
+;
     }
 
     /** In the order the slider walks them. */
