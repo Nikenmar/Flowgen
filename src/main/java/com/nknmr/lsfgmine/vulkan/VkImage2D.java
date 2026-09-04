@@ -52,6 +52,26 @@ import static org.lwjgl.vulkan.VK10.vkGetImageMemoryRequirements;
  * transition between nearly every dispatch for no benefit.
  */
 public final class VkImage2D implements AutoCloseable {
+    /**
+     * Device memory this mod currently holds in images, in bytes.
+     * <p>
+     * Worth counting because the cost of this feature is not only time. A machine already
+     * near its video memory at this resolution with a shader pack running will start
+     * evicting to system memory once the mod's own images are added, and evicted memory
+     * makes the very same shaders several times slower without anything leaking - which is
+     * what an evening of leak hunting found nothing to explain. Measured on a 12 GB card:
+     * 10.5 GB resident and 8.2 GB spilled to system memory, with the rendered rate falling
+     * from eighty to twelve and recovering only when the mod released its share.
+     */
+    private static final java.util.concurrent.atomic.AtomicLong RESIDENT =
+            new java.util.concurrent.atomic.AtomicLong();
+
+    /** How much device memory this mod's images occupy right now. */
+    public static long residentBytes() {
+        return RESIDENT.get();
+    }
+
+    private final long memoryBytes;
     private final VkContext context;
     private final long image;
     private final long memory;
@@ -61,7 +81,9 @@ public final class VkImage2D implements AutoCloseable {
     private final int format;
 
     private VkImage2D(VkContext context, long image, long memory, long view,
-                      int width, int height, int format) {
+                      int width, int height, int format, long memoryBytes) {
+        this.memoryBytes = memoryBytes;
+        RESIDENT.addAndGet(memoryBytes);
         this.context = context;
         this.image = image;
         this.memory = memory;
@@ -113,9 +135,10 @@ public final class VkImage2D implements AutoCloseable {
                 throw new VkUtil.VulkanException("No device-local memory type accepts a working image");
             }
 
+            long allocatedBytes = requirements.size();
             VkMemoryAllocateInfo allocateInfo = VkMemoryAllocateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
-                    .allocationSize(requirements.size())
+                    .allocationSize(allocatedBytes)
                     .memoryTypeIndex(memoryType);
             LongBuffer pMemory = stack.mallocLong(1);
             int allocated = vkAllocateMemory(context.device(), allocateInfo, null, pMemory);
@@ -157,7 +180,8 @@ public final class VkImage2D implements AutoCloseable {
                 VkUtil.check(viewResult, "vkCreateImageView");
             }
 
-            return new VkImage2D(context, image, memory, pView.get(0), safeWidth, safeHeight, format);
+            return new VkImage2D(
+                    context, image, memory, pView.get(0), safeWidth, safeHeight, format, allocatedBytes);
         }
     }
 
@@ -183,6 +207,7 @@ public final class VkImage2D implements AutoCloseable {
 
     @Override
     public void close() {
+        RESIDENT.addAndGet(-memoryBytes);
         vkDestroyImageView(context.device(), view, null);
         vkDestroyImage(context.device(), image, null);
         vkFreeMemory(context.device(), memory, null);

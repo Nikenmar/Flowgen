@@ -341,6 +341,17 @@ final class PresentThread implements AutoCloseable {
             // The worker therefore cannot submit this wait first.
             VkSubmitInfo submit = VkSubmitInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
+                    // The count has to be set by hand. LWJGL's pWaitSemaphores and
+                    // pWaitDstStageMask write only the pointers - neither touches
+                    // waitSemaphoreCount, which calloc left at zero, and a submission with
+                    // a count of zero has no waits at all however many handles it carries.
+                    // Every wait this mod believed it was queuing was being discarded: the
+                    // compute did not wait for OpenGL to finish writing the capture, and
+                    // the blits did not wait for their swapchain image. That is what the
+                    // validation layer was reporting a day ago as an acquire semaphore
+                    // still signalled and a write after present, and it was dismissed as
+                    // cosmetic.
+                    .waitSemaphoreCount(1)
                     .pWaitSemaphores(stack.longs(owner.glFinishedHandle()))
                     .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT))
                     .pCommandBuffers(stack.pointers(computeCommandBuffer));
@@ -520,11 +531,14 @@ final class PresentThread implements AutoCloseable {
                         .pWaitSemaphoreValues(stack.longs(value, 0L))
                         .pSignalSemaphoreValues(stack.longs(0L));
                 submit.pNext(timelineInfo.address())
+                        .waitSemaphoreCount(2)
                         .pWaitSemaphores(stack.longs(timeline.handle(), frame.imageAvailable()))
                         .pWaitDstStageMask(stack.ints(
                                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT));
             } else {
-                submit.pWaitSemaphores(stack.longs(frame.imageAvailable()))
+                submit.waitSemaphoreCount(1)
+                        .waitSemaphoreCount(1)
+                    .pWaitSemaphores(stack.longs(frame.imageAvailable()))
                         .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_TRANSFER_BIT));
             }
             VkUtil.check(vkResetFences(context.device(), frame.fence()), "vkResetFences");

@@ -673,6 +673,13 @@ public final class VulkanPresenter implements AutoCloseable {
             LSFGMine.LOGGER.info(
                     "Frame generation ready at {}x{}: {} generated frame(s) per rendered frame",
                     width, height, generatedFrames);
+        LSFGMine.LOGGER.info(
+                "Video memory held by the mod: {} MB. This is device-local and it is held "
+                        + "whether or not anything is being generated. A card already near "
+                        + "its limit will start evicting to system memory once this is "
+                        + "added, and evicted memory makes the same shaders several times "
+                        + "slower without anything leaking.",
+                com.nknmr.lsfgmine.vulkan.VkImage2D.residentBytes() / (1024 * 1024));
         } catch (Throwable throwable) {
             LSFGMine.LOGGER.error("Could not build the frame generation graph", throwable);
             destroyFrameGeneration();

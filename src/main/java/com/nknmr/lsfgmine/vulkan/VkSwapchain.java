@@ -448,6 +448,9 @@ public final class VkSwapchain implements AutoCloseable {
             VkPresentInfoKHR presentInfo = VkPresentInfoKHR.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR)
                     .pNext(presentIdInfo)
+                    // VkPresentInfoKHR is the exception: LWJGL does set its
+                    // waitSemaphoreCount from the buffer. VkSubmitInfo does not, which is
+                    // why every submission in PresentThread has to say the count itself.
                     .pWaitSemaphores(stack.longs(waitSemaphore))
                     .swapchainCount(1)
                     .pSwapchains(stack.longs(swapchain))
