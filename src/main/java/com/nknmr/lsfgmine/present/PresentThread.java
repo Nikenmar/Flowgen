@@ -95,6 +95,19 @@ final class PresentThread implements AutoCloseable {
     private long graphNanosTotal;
     private int graphSamples;
     private long graphNanosWorst;
+    /**
+     * Which of the three places a generated frame can die actually killed it.
+     * <p>
+     * Three conditions drop frames and every one of them reports the same thing to the
+     * counter that reaches the log: a number of dropped frames. An evening was spent
+     * reasoning about which was firing, wrongly, twice. They are counted separately now
+     * because the answer costs three integers and the guessing has cost far more.
+     */
+    private int dropsNewerJob;
+    private int dropsLate;
+    private int dropsPresentFailed;
+    /** How far past its moment the last late frame was, which says whether it was close. */
+    private long lastLatenessNanos;
     private int effectiveMultiplier;
     private long timelineValue;
     private long previousRealTarget;
@@ -450,6 +463,7 @@ final class PresentThread implements AutoCloseable {
                     : job.realOffset();
             long deadline = paced ? base + offset : System.nanoTime();
             if (cell.get() != null && step < last && System.nanoTime() > deadline) {
+                dropsNewerJob += last - step;
                 owner.noteDroppedFrames(last - step);
                 step = last;
                 deadline = System.nanoTime();
@@ -458,6 +472,8 @@ final class PresentThread implements AutoCloseable {
             long now = System.nanoTime();
             // Lateness may drop a generated frame; it may not drop the real one.
             if (paced && step < last && now - deadline > stepNanos / 2L) {
+                dropsLate++;
+                lastLatenessNanos = now - deadline;
                 owner.noteDroppedFrames(1);
                 if (now - deadline > stepNanos * 4L) {
                     base = now - (long) (step + 1) * stepNanos;
@@ -465,6 +481,7 @@ final class PresentThread implements AutoCloseable {
                 continue;
             }
             if (!presentOne(job, step, outputs, value)) {
+                dropsPresentFailed += outputs - step;
                 owner.noteDroppedFrames(outputs - step);
                 return;
             }
@@ -747,7 +764,7 @@ final class PresentThread implements AutoCloseable {
                 stepNanos / 1_000_000.0d, jitterMs, dropped - droppedAtReport,
                 rebuilds - rebuildsAtReport, lastPlannedGenerated,
                 lastOutputStep / 1_000_000.0d, lastPeriod / 1_000_000.0d,
-                lastInterpolate, lastPaced, graphTimeReport()
+                lastInterpolate, lastPaced, graphTimeReport() + dropReport()
         );
         shownAtReport = shown;
         renderedAtReport = rendered;
@@ -860,6 +877,20 @@ final class PresentThread implements AutoCloseable {
         graphNanosTotal += nanos;
         graphSamples++;
         graphNanosWorst = Math.max(graphNanosWorst, nanos);
+    }
+
+    /** Which condition dropped the generated frames, since all three report the same total. */
+    private String dropReport() {
+        if (dropsNewerJob == 0 && dropsLate == 0 && dropsPresentFailed == 0) {
+            return "";
+        }
+        String text = String.format(
+                ", dropped by: newer job %d, late %d (last by %.2f ms), present failed %d",
+                dropsNewerJob, dropsLate, lastLatenessNanos / 1.0e6, dropsPresentFailed);
+        dropsNewerJob = 0;
+        dropsLate = 0;
+        dropsPresentFailed = 0;
+        return text;
     }
 
     /** What the interpolation cost the device this second, and the worst single pair. */
