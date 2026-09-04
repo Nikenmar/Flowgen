@@ -247,6 +247,21 @@ public final class VulkanPresenter implements AutoCloseable {
     }
 
     public int beginFrame(int width, int height, boolean forWorldCapture) {
+        // The game's cadence, measured on every frame it draws rather than on the frames
+        // this mod happened to take.
+        //
+        // It used to be sampled where a frame was accepted, which made the rate a statement
+        // about the mod rather than about the game, and closed a loop: the worker holds its
+        // handoff slot for one measured period, so a period read too long refuses frames,
+        // and refusing frames is what makes the measured period too long. It settles
+        // wherever it starts and calls that the frame rate. Measured: the game drawing 87
+        // frames a second while the mod took 55, paced its batches across the 18 ms those
+        // 55 implied, and by pacing them that slowly took 55 again.
+        //
+        // This is the one call every rendered frame makes before anything can decline it.
+        if (!forWorldCapture && Minecraft.getInstance().level != null) {
+            pacer.sample(System.nanoTime());
+        }
         if (presentFailure.get() != null) {
             cancelPendingClaim();
             return 0;
@@ -302,12 +317,6 @@ public final class VulkanPresenter implements AutoCloseable {
         // would with the mod uninstalled.
         boolean testing = !LsfgConfig.presentTest().equals("off");
         if (!forWorldCapture && !generating && !testing) {
-            // The period still has to be measured, or the policy that would switch
-            // generation back on is reading a rate from whenever it last presented. This is
-            // the one point reached on every frame whether or not the frame is taken.
-            if (Minecraft.getInstance().level != null) {
-                pacer.sample(System.nanoTime());
-            }
             return 0;
         }
         // A frame is claimed once, where the world is captured. If that did not happen -
@@ -491,7 +500,6 @@ public final class VulkanPresenter implements AutoCloseable {
         // seconds back in the world were spent converging from a sixty hertz guess. Only
         // leaving the world entirely makes the old rate meaningless.
         if (client.level != null) {
-            pacer.sample(capturedAt);
             if (reflex != null) {
                 // Tell Reflex the cadence this thread is scheduling against, so the two
                 // pacers agree on a rhythm instead of each deriving one.
