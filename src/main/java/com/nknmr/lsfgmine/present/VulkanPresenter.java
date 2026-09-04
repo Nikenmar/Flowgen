@@ -71,6 +71,7 @@ import static org.lwjgl.vulkan.VK10.vkCmdPipelineBarrier;
 import static org.lwjgl.vulkan.VK10.vkEndCommandBuffer;
 import static org.lwjgl.vulkan.VK10.vkFreeCommandBuffers;
 import static org.lwjgl.vulkan.VK10.vkQueueSubmit;
+import static org.lwjgl.vulkan.VK10.vkQueueWaitIdle;
 
 /**
  * Bridges OpenGL capture to an independently paced Vulkan presentation thread.
@@ -2048,6 +2049,43 @@ public final class VulkanPresenter implements AutoCloseable {
     }
 
     /**
+     * Signals every semaphore OpenGL might still be waiting on, before anything is freed.
+     * <p>
+     * The handover puts a wait into OpenGL's own command stream: the render thread tells GL
+     * to wait for Vulkan to finish with a capture set before writing the next frame into it.
+     * That wait is satisfied by the worker's compute submission. Tear the takeover down
+     * between the two and the wait has nobody left to satisfy it - OpenGL's queue stops,
+     * the render thread never returns from its next flush, and the game freezes on the last
+     * frame with its sound still playing. That is what turning frame generation off did,
+     * and what pressing F11 did, and it happens after teardown has finished and reported
+     * success, which is why the log ends on a cheerful line.
+     * <p>
+     * An empty submission that signals both is enough: it costs nothing, it cannot fail in
+     * a way that matters here, and a stray signal on a semaphore about to be destroyed is
+     * harmless next to a game that has stopped.
+     */
+    private void releaseOpenGlWaits() {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            for (int slot = 0; slot < SLOTS; slot++) {
+                if (vulkanFinished[slot] == null) {
+                    continue;
+                }
+                VkSubmitInfo submit = VkSubmitInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
+                        .pSignalSemaphores(stack.longs(vulkanFinished[slot].handle()));
+                int result = vkQueueSubmit(context.queue(), submit, 0L);
+                if (result != 0) {
+                    LSFGMine.LOGGER.warn(
+                            "Could not release OpenGL's wait on capture set {}: {}", slot, result);
+                }
+            }
+            vkQueueWaitIdle(context.queue());
+        } catch (Throwable throwable) {
+            LSFGMine.LOGGER.error("Could not release OpenGL's waits before teardown", throwable);
+        }
+    }
+
+    /**
      * @return whether everything this presenter owned was actually destroyed
      */
     public boolean closeAndReport() {
@@ -2059,6 +2097,7 @@ public final class VulkanPresenter implements AutoCloseable {
             // its sound still playing. That is what switching frame generation off did.
             return false;
         }
+        releaseOpenGlWaits();
         destroyCapture();
         for (int slot = 0; slot < SLOTS; slot++) {
             if (glFinished[slot] != null) {
