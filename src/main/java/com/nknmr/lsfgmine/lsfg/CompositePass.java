@@ -448,8 +448,39 @@ public final class CompositePass implements AutoCloseable {
             VkImage2D result
     ) {
         return build(context, pool, generatedWorld, realFrame, realWorld, result,
-                thresholds(SOURCE, "4.0", "14.0"));
+                overInterfaceSource());
     }
+
+    /**
+     * The over-a-screen variant, which keeps the finished frame and reconstructs nothing.
+     * <p>
+     * Lowering the bar for calling a pixel drawn was the right instinct and the wrong
+     * mechanism. A blur - the Blur mod, and vanilla's own menu blur - does not draw a
+     * translucent panel over the world: it replaces the colour buffer with a filtered copy
+     * of the world that was already captured. A low-pass of the world carries the same
+     * luminance ratio as a vignette, so the estimate reads it as a tint, alpha stays well
+     * short of one, and the reconstruction adds the generated world's sharp moving edges
+     * back on top of the blur. That is the block outlines bleeding through a blurred menu.
+     * <p>
+     * No threshold separates those cases, because a blurred world and a tinted world differ
+     * in frequency rather than in brightness, and this estimate reads brightness. What is
+     * being given up instead is small and bounded: while a screen is open the generated
+     * frame is the real frame, so the extras behind that screen stop moving. Nobody is
+     * looking past an inventory for smoothness, and the alternative is a visible defect
+     * every time a menu is opened.
+     */
+    private static String overInterfaceSource() {
+        String source = thresholds(SOURCE, "4.0", "14.0");
+        int start = source.indexOf("float alpha = clamp(");
+        int end = source.indexOf(";", source.indexOf("0.0, 1.0)", start));
+        if (start < 0 || end < 0) {
+            throw new IllegalStateException(
+                    "The composite's alpha estimate moved; the over-a-screen variant must move with it");
+        }
+        return source.substring(0, start) + "float alpha = 1.0" + source.substring(end);
+    }
+
+
 
     private static String thresholds(String source, String tint, String drawn) {
         return source.replace("%TINT%", tint).replace("%DRAWN%", drawn);
