@@ -99,6 +99,8 @@ final class PresentThread implements AutoCloseable {
     private long graphNanosWorst;
     /** Of the bracket, what went on moving captured screens rather than interpolating. */
     private long copyNanosTotal;
+    /** A smoothed graph cost the anchor can consult, since it must not wait for a report. */
+    private long graphNanosRecent;
     /**
      * Which of the three places a generated frame can die actually killed it.
      * <p>
@@ -437,7 +439,20 @@ final class PresentThread implements AutoCloseable {
         // because this runs on one thread and a batch is only begun when a job is in hand;
         // the anchor is only here to stop the cadence resetting at every pair.
         long startedAt = System.nanoTime();
-        long lead = Math.max(1L, stepNanos / 4L);
+        // The anchor may sit ahead of now by as long as the interpolation takes, and no
+        // longer.
+        //
+        // A quarter of a step was chosen when this was tuned, against a graph that was
+        // cheaper relative to the step than it is now: the step here is 5.66 ms and the
+        // interpolation costs 3.00, so a quarter is 1.41 and the anchor was pinned 1.6 ms
+        // short of the moment the frame could physically exist. The first output is due at
+        // the anchor - FramePacer.plan spaces a batch from the pair's start - so it was due
+        // before it could be made, on every batch.
+        //
+        // Measured rather than guessed at, because the right amount is exactly what the
+        // interpolation costs and that is a number this thread already has. A whole step is
+        // the ceiling: past that the anchor stops being an anchor and starts being drift.
+        long lead = Math.min(stepNanos, Math.max(stepNanos / 4L, graphNanosRecent));
         long base = Math.max(startedAt, Math.min(previousRealTarget, startedAt + lead));
         int last = outputs - 1;
         for (int step = 0; step < outputs; step++) {
@@ -945,6 +960,10 @@ final class PresentThread implements AutoCloseable {
         // The two disagree by a factor of twenty-five and only this one is a measurement of
         // the interpolation.
         owner.noteGraphCost(nanos);
+        // Kept separately from the reporting total, which is emptied every second. The
+        // anchor needs a number that is always there.
+        graphNanosRecent = graphNanosRecent == 0L ? nanos
+                : graphNanosRecent + (nanos - graphNanosRecent) / 4L;
         graphNanosTotal += nanos;
         graphSamples++;
         graphNanosWorst = Math.max(graphNanosWorst, nanos);
