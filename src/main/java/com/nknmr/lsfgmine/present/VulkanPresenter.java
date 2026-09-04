@@ -765,7 +765,9 @@ public final class VulkanPresenter implements AutoCloseable {
         }
     }
 
-    void recordCompute(MemoryStack stack, VkCommandBuffer commandBuffer, PresentJob job) {
+    void recordCompute(
+            MemoryStack stack, VkCommandBuffer commandBuffer, PresentJob job,
+            java.util.function.Consumer<VkCommandBuffer> afterCaptureCopies) {
         if (job.epoch() != epoch) {
             throw new IllegalStateException("A stale present job reached the current capture resources");
         }
@@ -792,6 +794,11 @@ public final class VulkanPresenter implements AutoCloseable {
         }
         recordCaptureCopies(stack, commandBuffer, history[job.historyIndex()],
                 job.worldCaptured(), job.captureSlot());
+        // The copies are moving a full screen twice and the interpolation is what the
+        // budget is meant to be for. Told apart here because they sit in the same command
+        // buffer and the one bracket around both has been read as "the graph costs three
+        // milliseconds" all evening.
+        afterCaptureCopies.accept(commandBuffer);
         if (!job.interpolate()) {
             return;
         }

@@ -97,6 +97,8 @@ final class PresentThread implements AutoCloseable {
     private long graphNanosTotal;
     private int graphSamples;
     private long graphNanosWorst;
+    /** Of the bracket, what went on moving captured screens rather than interpolating. */
+    private long copyNanosTotal;
     /**
      * Which of the three places a generated frame can die actually killed it.
      * <p>
@@ -340,14 +342,19 @@ final class PresentThread implements AutoCloseable {
             // guarantees the previous pair's ticks are already readable.
             if (queryPool != 0L) {
                 readGraphTime(stack);
-                vkCmdResetQueryPool(computeCommandBuffer, queryPool, 0, 2);
+                vkCmdResetQueryPool(computeCommandBuffer, queryPool, 0, 3);
                 vkCmdWriteTimestamp(computeCommandBuffer,
                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool, 0);
             }
-            owner.recordCompute(stack, computeCommandBuffer, job);
+            owner.recordCompute(stack, computeCommandBuffer, job, buffer -> {
+                if (queryPool != 0L) {
+                    vkCmdWriteTimestamp(
+                            buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, 1);
+                }
+            });
             if (queryPool != 0L) {
                 vkCmdWriteTimestamp(computeCommandBuffer,
-                        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, 1);
+                        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, 2);
                 queryPending = true;
             }
             VkUtil.check(vkEndCommandBuffer(computeCommandBuffer), "vkEndCommandBuffer");
@@ -880,7 +887,7 @@ final class PresentThread implements AutoCloseable {
                     org.lwjgl.vulkan.VkQueryPoolCreateInfo.calloc(stack)
                             .sType(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO)
                             .queryType(VK_QUERY_TYPE_TIMESTAMP)
-                            .queryCount(2);
+                            .queryCount(3);
             long[] pool = new long[1];
             if (vkCreateQueryPool(context.device(), info, null, pool) == 0) {
                 queryPool = pool[0];
@@ -894,16 +901,21 @@ final class PresentThread implements AutoCloseable {
             return;
         }
         queryPending = false;
-        java.nio.LongBuffer results = stack.mallocLong(2);
+        java.nio.LongBuffer results = stack.mallocLong(3);
         int status = vkGetQueryPoolResults(
-                context.device(), queryPool, 0, 2, results, Long.BYTES, VK_QUERY_RESULT_64_BIT);
+                context.device(), queryPool, 0, 3, results, Long.BYTES, VK_QUERY_RESULT_64_BIT);
         if (status != 0) {
             return;
         }
-        long ticks = results.get(1) - results.get(0);
+        long ticks = results.get(2) - results.get(0);
         if (ticks <= 0L) {
             return;
         }
+        // The middle tick separates moving the two captured screens into images from the
+        // interpolation itself. They share a command buffer, so one bracket around both was
+        // read all evening as the cost of the graph.
+        long copyTicks = Math.max(0L, results.get(1) - results.get(0));
+        copyNanosTotal += (long) (copyTicks * timestampPeriod);
         long nanos = (long) (ticks * timestampPeriod);
         // The engagement policy needs this, not the wall time this thread spends waiting.
         // The two disagree by a factor of twenty-five and only this one is a measurement of
@@ -934,11 +946,13 @@ final class PresentThread implements AutoCloseable {
             return "";
         }
         String text = String.format(
-                ", graph=%.2f ms avg / %.2f ms worst",
-                graphNanosTotal / (double) graphSamples / 1.0e6, graphNanosWorst / 1.0e6);
+                ", graph=%.2f ms avg / %.2f ms worst (copies %.2f ms of it)",
+                graphNanosTotal / (double) graphSamples / 1.0e6, graphNanosWorst / 1.0e6,
+                copyNanosTotal / (double) graphSamples / 1.0e6);
         graphNanosTotal = 0L;
         graphSamples = 0;
         graphNanosWorst = 0L;
+        copyNanosTotal = 0L;
         return text;
     }
 
