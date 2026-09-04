@@ -399,6 +399,14 @@ public final class VulkanPresenter implements AutoCloseable {
             // idle core is worth less than an even picture, and this thread is going to
             // wait either way.
             while (claim == null && System.nanoTime() < deadline) {
+                // A worker that has died or failed refuses every claim for the same reason
+                // it refuses a busy one, and waiting a full period for it on every frame
+                // turns one failure into a game running at a fraction of its rate. The
+                // wait is for a slot that is coming, not for one that never will.
+                if (!presentThread.alive() || presentThread.failure() != null
+                        || presentThread.outOfDate() || presentFailure.get() != null) {
+                    break;
+                }
                 Thread.onSpinWait();
                 claim = presentThread.tryClaim();
             }
