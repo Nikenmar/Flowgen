@@ -1016,8 +1016,14 @@ public final class VulkanPresenter implements AutoCloseable {
         // counting a present that never became a photon.
         int shake = "shake".equals(LsfgConfig.presentTest())
                 && job.interpolate() && step < totalSteps - 1 ? 40 : 0;
+        // Both corners stay inside the image. The first version of this put the far edge
+        // at width + 40, which is outside the destination and is not a mistake a driver
+        // forgives: it answered VK_ERROR_DEVICE_LOST on the present blit, the worker died,
+        // and from then on every frame was handed back to OpenGL with the mod silently
+        // doing nothing. A diagnostic that breaks the thing it is measuring is worse than
+        // no diagnostic.
         blit.get(0).dstOffsets(0).set(shake, 0, 0);
-        blit.get(0).dstOffsets(1).set(swapchain.width() + shake, swapchain.height(), 1);
+        blit.get(0).dstOffsets(1).set(swapchain.width(), swapchain.height(), 1);
         vkCmdBlitImage(
                 commandBuffer, source.image(), VK_IMAGE_LAYOUT_GENERAL,
                 swapchainImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, blit, VK_FILTER_LINEAR);
