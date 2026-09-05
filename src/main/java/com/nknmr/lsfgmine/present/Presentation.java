@@ -127,7 +127,9 @@ public final class Presentation {
      */
     public static int shownFramesPerSecond() {
         VulkanPresenter active = presenter;
-        return active == null ? 0 : active.shownFramesPerSecond();
+        // Zero while parked, for the reason given on decorateFrameRate: an overlay reading
+        // this is asking what frame generation is doing, and the answer is nothing.
+        return active == null || active.parked() ? 0 : active.shownFramesPerSecond();
     }
 
     /**
@@ -150,7 +152,12 @@ public final class Presentation {
      */
     public static String decorateFrameRate(String original) {
         VulkanPresenter active = presenter;
-        if (active == null || !engaged() || lsfg == null || !original.contains(" fps")) {
+        // A parked presenter is the switch in its off position. It still owns the window
+        // and still puts every frame on the screen, because handing the window back is
+        // what cannot be undone - but none of that is this line's business. With the box
+        // unticked the debug line reads exactly as it would with the mod uninstalled.
+        if (active == null || active.parked() || !engaged() || lsfg == null
+                || !original.contains(" fps")) {
             // Read the counter only when the line is going to use it. Draining it on a
             // frame that then returns the vanilla string loses a second of presents, and
             // the next line reports the ratio as zero.
