@@ -12,6 +12,7 @@ package com.nknmr.lsfgmine.present;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.nknmr.lsfgmine.LSFGMine;
 import com.nknmr.lsfgmine.config.LosslessLocator;
+import com.nknmr.lsfgmine.compat.BlurStrength;
 import com.nknmr.lsfgmine.compat.RuntimeSafety;
 import com.nknmr.lsfgmine.config.LsfgConfig;
 import com.nknmr.lsfgmine.lsfg.LsfgPipelines;
@@ -67,6 +68,22 @@ public final class Presentation {
 
     /** True between a successful present and the buffer swap it replaces. */
     private static boolean framePresented;
+
+    /**
+     * Set when this frame's colour buffer was blurred after the world was read out of it.
+     * <p>
+     * Cleared once a frame at the end of {@link #presentOrBlit}, which is the only point
+     * reached on every rendered frame whatever the takeover decided - a frame the presenter
+     * refused never gets as far as {@code endFrame}, and a flag left standing there would
+     * cost the next frame its interpolation for no reason.
+     */
+    private static boolean blurDrawn;
+
+    /**
+     * How far through its fade that blur is, one when there is no fade to follow. Read at
+     * the moment the chain runs, which is the only moment it certainly describes this frame.
+     */
+    private static float blurStrength;
 
     /** The window the surface was made for; a different one needs a different surface. */
     private static long surfaceWindow;
@@ -444,6 +461,31 @@ public final class Presentation {
         if (!present(target)) {
             target.blitToScreen(windowWidth, windowHeight);
         }
+        blurDrawn = false;
+        blurStrength = 0.0f;
+    }
+
+    /**
+     * Called from the blur post-chain: this frame's colour buffer no longer differs from the
+     * captured world by the interface alone. See {@code GameRendererBlurMixin}.
+     */
+    public static void noteBlurDrawn() {
+        blurDrawn = true;
+        float strength = BlurStrength.current();
+        // A fade nobody can read is a fade that has to be assumed complete. That is the
+        // conservative answer - keep the whole frame as the game drew it - and it is what
+        // this did before there was a coefficient to follow at all.
+        blurStrength = Float.isNaN(strength) ? 1.0f : Math.max(0.0f, Math.min(1.0f, strength));
+    }
+
+    /** Whether the blur ran over this frame after the world was captured out of it. */
+    static boolean blurDrawn() {
+        return blurDrawn;
+    }
+
+    /** How much of this frame the composite must keep as the game drew it, zero to one. */
+    static float blurStrength() {
+        return blurDrawn ? blurStrength : 0.0f;
     }
 
     private static boolean present(RenderTarget target) {

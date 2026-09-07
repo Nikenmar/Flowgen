@@ -18,6 +18,7 @@ import org.lwjgl.vulkan.VkDescriptorSetLayoutBinding;
 import org.lwjgl.vulkan.VkDescriptorSetLayoutCreateInfo;
 import org.lwjgl.vulkan.VkPipelineLayoutCreateInfo;
 import org.lwjgl.vulkan.VkPipelineShaderStageCreateInfo;
+import org.lwjgl.vulkan.VkPushConstantRange;
 import org.lwjgl.vulkan.VkShaderModuleCreateInfo;
 
 import java.nio.ByteBuffer;
@@ -81,6 +82,19 @@ public final class LsfgPipeline implements AutoCloseable {
     }
 
     public static LsfgPipeline create(VkContext context, byte[] spirv, Layout layout) {
+        return create(context, spirv, layout, 0);
+    }
+
+    /**
+     * @param pushConstantBytes how many bytes of push constants the compute stage declares,
+     *                          or zero for none. Push constants rather than a uniform buffer
+     *                          for anything that changes every frame: they touch neither the
+     *                          descriptor pool, whose sizes are exact figures, nor the
+     *                          descriptor set, which is written once when the resources are
+     *                          built and never again.
+     */
+    public static LsfgPipeline create(
+            VkContext context, byte[] spirv, Layout layout, int pushConstantBytes) {
         // Off the stack: LWJGL gives a thread 64 KB in total and the larger passes are
         // 15 KB apiece, so a shader is data to be allocated, not a transient struct.
         ByteBuffer code = MemoryUtil.memAlloc(spirv.length);
@@ -122,6 +136,13 @@ public final class LsfgPipeline implements AutoCloseable {
             VkPipelineLayoutCreateInfo pipelineLayoutInfo = VkPipelineLayoutCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO)
                     .pSetLayouts(stack.longs(descriptorSetLayout));
+            if (pushConstantBytes > 0) {
+                pipelineLayoutInfo.pPushConstantRanges(
+                        VkPushConstantRange.calloc(1, stack)
+                                .stageFlags(VK_SHADER_STAGE_COMPUTE_BIT)
+                                .offset(0)
+                                .size(pushConstantBytes));
+            }
             LongBuffer pPipelineLayout = stack.mallocLong(1);
             int pipelineLayoutResult =
                     vkCreatePipelineLayout(context.device(), pipelineLayoutInfo, null, pPipelineLayout);

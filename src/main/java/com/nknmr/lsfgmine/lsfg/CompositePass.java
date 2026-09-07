@@ -14,9 +14,13 @@ import com.nknmr.lsfgmine.vulkan.VkContext;
 import com.nknmr.lsfgmine.vulkan.VkImage2D;
 import com.nknmr.lsfgmine.vulkan.VkUtil;
 import org.lwjgl.util.shaderc.Shaderc;
+import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VkCommandBuffer;
 
 import java.nio.ByteBuffer;
+
+import static org.lwjgl.vulkan.VK10.VK_SHADER_STAGE_COMPUTE_BIT;
+import static org.lwjgl.vulkan.VK10.vkCmdPushConstants;
 
 /**
  * Puts the interface back onto a generated frame.
@@ -63,6 +67,34 @@ public final class CompositePass implements AutoCloseable {
             layout(binding = 49, rgba8) uniform readonly image2D realFrame;
             layout(binding = 50, rgba8) uniform readonly image2D realWorld;
             layout(binding = 51, rgba8) uniform writeonly image2D result;
+
+            // How much of this frame the composite must not reconstruct over, 0 to 1.
+            //
+            // A blur does not draw a translucent panel over the world: it replaces the
+            // colour buffer with a filtered copy of the world that was already captured.
+            // A low-pass carries the same luminance ratio as a vignette, so every estimate
+            // below reads it as a tint, alpha stays well short of one, and the
+            // reconstruction lays the generated world's sharp moving edges back over the
+            // blur. Nothing in the picture separates the two: a blurred world and a tinted
+            // world differ in frequency, and everything here measures brightness.
+            //
+            // So it is not measured, it is told. One is a screen open over the frame; a
+            // fraction is a blur part way through its fade, and the fraction is the one the
+            // blur itself is at. Where the fade is a cross-fade between the sharp frame and
+            // the blurred one - which is what Blur Layers Fix makes it - that is not an
+            // approximation but the exact answer: the sharp component is 1 - strength of
+            // the picture, and 1 - alpha is the weight the interpolation is applied with.
+            // The blurred component then simply does not get interpolated, which is the
+            // honest answer for a picture whose motion nobody has computed.
+            //
+            // This used to be a second copy of the shader with the estimate replaced by a
+            // constant one, chosen per frame from a second set of pipelines. That could
+            // only ever be on or off, and the step between them landed at the end of the
+            // fade - where it is a step from a world moving at the rendered rate to one
+            // moving at twice it, in a single frame, with nothing left on screen to hide it.
+            layout(push_constant) uniform Composite {
+                float strength;
+            } composite;
 
             // Above every full-screen tint measured in game and below the faintest thing
             // the interface actually draws. Chosen from the classifier itself: Minecraft's
@@ -330,7 +362,73 @@ public final class CompositePass implements AutoCloseable {
                 // let the moving world bleed through the metal. That is the hotbar looking
                 // washed out and see-through while everything around it is right.
                 float brightened = smoothstep(4.0 / 255.0, 24.0 / 255.0, realLuma - worldLuma);
-                float alpha = clamp(max(max(1.0 - gain, brightened),
+                // And a fourth, which is exact where it applies and answers the case the
+                // other three between them cannot see at all.
+                //
+                // Reading opacity off the gain assumes the interface is black. It is not:
+                //
+                //     real = world * (1 - a) + colour * a
+                //     gain = (1 - a) + colour * a / world
+                //     1 - gain = a * (1 - colour / world)
+                //
+                // so the estimate is the truth scaled by how much darker the overlay is
+                // than what it covers, and it reaches zero when the two are equally bright.
+                // The debug overlay's background is exactly that trap: 0x90505050, five
+                // sixteenths grey at fifty-five hundredths opaque. Over a world of the same
+                // luminance the gain reads one, alpha reads zero, and the line below turns
+                // into the plain additive form - the whole of the world's motion between
+                // two frames laid over static text, positive where it brightened and
+                // negative where it darkened, which is read as the text being doubled in
+                // inverse. Over ordinary scenery it is not zero but it is far too small.
+                // Measured through this estimate at eight bits, against a true 0.565:
+                // 0.000 over dirt, 0.109 over foliage, 0.273 over sky. And the residual
+                // cannot rescue it, because for a neutral overlay the residual is
+                // proportional to the *world's* chroma - on grey stone, fog or overcast
+                // sky it is zero by construction.
+                //
+                // Centring both pixels across their own channels removes the overlay's
+                // colour instead of assuming it:
+                //
+                //     real_c - mean(real) = (world_c - mean(world)) * (1 - a)
+                //                         + (colour_c - mean(colour)) * a
+                //
+                // and for any neutral overlay the second term is zero whatever its colour
+                // and whatever its strength, so the slope of real against world across the
+                // three channels is 1 - a exactly. It needs no threshold and no constant.
+                //
+                // What it needs is chroma to measure against: on a grey pixel the three
+                // world channels sit on top of each other, the slope is a ratio of two
+                // roundings, and it is believed exactly as far as the spread allows. Where
+                // it says nothing the older estimates stand, which is why this only ever
+                // raises alpha and never lowers it.
+                //
+                // Measured over the same three worlds: 0.569, 0.559, 0.559 against the true
+                // 0.565. On stone and on flat grey it still reads nothing and the old
+                // estimate stands, which is the honest limit of it. A vignette is untouched
+                // - 0.454 before and after at g=0.55 over foliage - because a neutral tint
+                // has the same slope as it has ratio, so the case this file was written to
+                // protect cannot be reached from here. An opaque dark panel over foliage
+                // goes from 0.485 to 1.000, which is the same family as the washed-out
+                // hotbar above and was the last of it.
+                //
+                // The one case it overstates is an overlay whose colour runs against the
+                // world's - a portal or a damage flash over foliage - where the second term
+                // does not vanish and the pixel is called more opaque than it is: measured
+                // 0.568 against a true 0.30 for a portal over dirt. That costs the patch
+                // its interpolation and nothing else, which is the cheap mistake here;
+                // taking a panel for a tint is the expensive one, and a damage flash was
+                // already over that line at 0.677 before any of this.
+                vec3 centredWorld = world - dot(world, vec3(1.0 / 3.0));
+                vec3 centredReal = real - dot(real, vec3(1.0 / 3.0));
+                float spread = dot(centredWorld, centredWorld);
+                // Divided by a floor rather than guarded by a branch: a slope computed
+                // against no spread is multiplied by a trust of zero, and zero times an
+                // infinity is not zero.
+                float slope = dot(centredWorld, centredReal) / max(spread, 1.0e-6);
+                float chromatic = smoothstep(10.0 / 255.0, 28.0 / 255.0, sqrt(spread));
+                float opacity = chromatic * clamp(1.0 - slope, 0.0, 1.0);
+                float alpha = clamp(max(max(max(max(1.0 - gain, brightened), opacity),
+                        composite.strength),
                         smoothstep(TINT_RESIDUAL, DRAWN_RESIDUAL, residual)), 0.0, 1.0);
                 // The estimate is never exact, and this is the form in which that costs
                 // least: an error in a is multiplied by how far the generated world is from
@@ -427,61 +525,6 @@ public final class CompositePass implements AutoCloseable {
         return build(context, pool, generatedWorld, realFrame, realWorld, result, MASK_SOURCE);
     }
 
-    /**
-     * As {@link #create}, but for frames with a screen open over them.
-     *
-     * <p>An inventory does not pause the game, so the world keeps being interpolated while a
-     * large opaque panel sits over it. There the two kinds of mistake are not equal. Taking
-     * a panel for a tint shows the moving world through it, and since the world moves it
-     * does so in flashes; taking a little of the world for interface costs that patch its
-     * interpolation and nothing else, behind a screen nobody is looking past. So the bar for
-     * calling a pixel drawn is set far lower here, and almost anything the interface touched
-     * is taken from the finished frame. The screen's own dimming of the world is neutral and
-     * still passes as the tint it is.
-     */
-    public static CompositePass createOverInterface(
-            VkContext context,
-            LsfgDescriptorPool pool,
-            VkImage2D generatedWorld,
-            VkImage2D realFrame,
-            VkImage2D realWorld,
-            VkImage2D result
-    ) {
-        return build(context, pool, generatedWorld, realFrame, realWorld, result,
-                overInterfaceSource());
-    }
-
-    /**
-     * The over-a-screen variant, which keeps the finished frame and reconstructs nothing.
-     * <p>
-     * Lowering the bar for calling a pixel drawn was the right instinct and the wrong
-     * mechanism. A blur - the Blur mod, and vanilla's own menu blur - does not draw a
-     * translucent panel over the world: it replaces the colour buffer with a filtered copy
-     * of the world that was already captured. A low-pass of the world carries the same
-     * luminance ratio as a vignette, so the estimate reads it as a tint, alpha stays well
-     * short of one, and the reconstruction adds the generated world's sharp moving edges
-     * back on top of the blur. That is the block outlines bleeding through a blurred menu.
-     * <p>
-     * No threshold separates those cases, because a blurred world and a tinted world differ
-     * in frequency rather than in brightness, and this estimate reads brightness. What is
-     * being given up instead is small and bounded: while a screen is open the generated
-     * frame is the real frame, so the extras behind that screen stop moving. Nobody is
-     * looking past an inventory for smoothness, and the alternative is a visible defect
-     * every time a menu is opened.
-     */
-    private static String overInterfaceSource() {
-        String source = thresholds(SOURCE, "4.0", "14.0");
-        int start = source.indexOf("float alpha = clamp(");
-        int end = source.indexOf(";", source.indexOf("0.0, 1.0)", start));
-        if (start < 0 || end < 0) {
-            throw new IllegalStateException(
-                    "The composite's alpha estimate moved; the over-a-screen variant must move with it");
-        }
-        return source.substring(0, start) + "float alpha = 1.0" + source.substring(end);
-    }
-
-
-
     private static String thresholds(String source, String tint, String drawn) {
         return source.replace("%TINT%", tint).replace("%DRAWN%", drawn);
     }
@@ -496,7 +539,7 @@ public final class CompositePass implements AutoCloseable {
             String source
     ) {
         LsfgPipeline pipeline = LsfgPipeline.create(
-                context, compile(source), new LsfgPipeline.Layout(0, 4, 0, 0));
+                context, compile(source), new LsfgPipeline.Layout(0, 4, 0, 0), Float.BYTES);
         try {
             LsfgPass pass = new LsfgPass.Builder()
                     // The first three are inputs. Declaring them as plain storage images
@@ -557,7 +600,23 @@ public final class CompositePass implements AutoCloseable {
     }
 
 
-    public void record(VkCommandBuffer commandBuffer) {
+    /**
+     * @param strength how much of the frame must be kept as the game drew it rather than
+     *                 reconstructed over: one while a screen is open, the blur's own
+     *                 fraction while it fades, zero otherwise.
+     */
+    public void record(VkCommandBuffer commandBuffer, float strength) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            // Before the pass rather than inside it: push constants belong to the command
+            // buffer against a layout, not to the pipeline, so the order relative to the
+            // bind does not matter and the pass keeps knowing nothing about them.
+            vkCmdPushConstants(
+                    commandBuffer,
+                    pipeline.pipelineLayout(),
+                    VK_SHADER_STAGE_COMPUTE_BIT,
+                    0,
+                    stack.floats(Math.max(0.0f, Math.min(1.0f, strength))));
+        }
         pass.dispatch(commandBuffer, groupsX, groupsY);
     }
 

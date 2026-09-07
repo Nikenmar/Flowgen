@@ -34,7 +34,11 @@ record PresentJob(
         int rawDiagnostic,
         boolean realOnly,
         boolean maskOnly,
-        boolean screenOpen,
+        /**
+         * How much of this frame the composite must keep as the game drew it: one while a
+         * screen is open, the blur's own fraction while it fades, zero otherwise.
+         */
+        float compositeStrength,
         boolean reportProbe,
         boolean solidColour,
         /**
@@ -46,7 +50,7 @@ record PresentJob(
     static PresentJob solid(long epoch, long capturedAtNanos) {
         return new PresentJob(
                 epoch, 0, capturedAtNanos, 0, 0, false, false, 1,
-                FramePacer.DEFAULT_PERIOD_NANOS, FramePacer.DEFAULT_PERIOD_NANOS, new float[0], new long[0], 0, FramePacer.DEFAULT_PERIOD_NANOS, -1, -1, -1, false, false, false, false, true, 0L
+                FramePacer.DEFAULT_PERIOD_NANOS, FramePacer.DEFAULT_PERIOD_NANOS, new float[0], new long[0], 0, FramePacer.DEFAULT_PERIOD_NANOS, -1, -1, -1, false, false, 0.0f, false, true, 0L
         );
     }
 }

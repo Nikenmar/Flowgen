@@ -168,9 +168,6 @@ public final class VulkanPresenter implements AutoCloseable {
      */
     private final List<CompositePass> composites = new ArrayList<>();
 
-    /** The stricter classifier, used while a screen is open. Indexed like {@link #composites}. */
-    private final List<CompositePass> screenComposites = new ArrayList<>();
-
     /** The classifier on its own, one per history parity, built for generated frame zero. */
     private final List<CompositePass> maskComposites = new ArrayList<>();
 
@@ -603,7 +600,34 @@ public final class VulkanPresenter implements AutoCloseable {
         // An inventory does not pause the game, so the world goes on being interpolated
         // while a large opaque panel sits over it - and that is where the composite has the
         // hardest time telling a panel from a tint. It uses a stricter classifier there.
-        boolean screenOpen = client.screen != null;
+        //
+        // A blurred frame is the same problem in its extreme form and does not keep the
+        // screen's hours. The blur re-filters the colour buffer after the world has been
+        // read out of it, so the two images no longer differ by the interface alone -
+        // and Blur+ goes on fading for about three hundred milliseconds after the screen
+        // has gone, which is fifty-three frames at two hundred a second where the picture
+        // is blurred and this test would say there is nothing to answer for. Those frames
+        // are the flicker on closing a container: the reconstruction stamps a signed
+        // motion residual over the blur, on the generated frames only, so the defect
+        // alternates with a correct frame at the presented rate.
+        boolean blurred = Presentation.blurDrawn();
+        // One while a screen is open, the blur's own fraction while it fades on without
+        // one, zero otherwise. A screen is not a fade and does not get a fraction: it is
+        // opaque over the part of the frame that matters and the blur under it is only
+        // ever on its way to or from full.
+        float compositeStrength = client.screen != null
+                ? 1.0f
+                : (blurred ? Presentation.blurStrength() : 0.0f);
+        if (blurred && client.screen == null && !reportedBlurOutlivingScreen) {
+            // Once a session, because the whole point of the change is that this frame
+            // exists at all - and if it never fires, the hook did not apply and the flicker
+            // on closing a container is still there to be explained.
+            reportedBlurOutlivingScreen = true;
+            LSFGMine.LOGGER.info(
+                    "The blur outlived the screen: keeping the finished frame on frames that "
+                            + "would otherwise have been reconstructed over a blurred picture");
+        }
+        traceScreenClose(client, compositeStrength);
         // The decision, not the deciding. The policy is asked once a frame from
         // wantsWorld(), which is the one call a stand-down cannot silence; asking it a
         // second time here would run its holds and its log line twice for one frame.
@@ -727,7 +751,7 @@ public final class VulkanPresenter implements AutoCloseable {
                 multiplier, outputStep, pacer.periodNanos(),
                 plan.timesteps(), plan.offsets(), plan.generated(), plan.realOffset(),
                 generatedDiagnostic, probeDiagnostic, rawDiagnostic,
-                "real".equals(diagnostic), "mask".equals(diagnostic), screenOpen, reportProbe,
+                "real".equals(diagnostic), "mask".equals(diagnostic), compositeStrength, reportProbe,
                 false, framePresentId);
 
         boolean signalled = false;
@@ -924,13 +948,6 @@ public final class VulkanPresenter implements AutoCloseable {
                             history[parity], composedOutputs.get(i)));
                 }
             }
-            for (int parity = 0; parity < history.length; parity++) {
-                for (int i = 0; i < generatedFrames; i++) {
-                    screenComposites.add(CompositePass.createOverInterface(
-                            context, lsfgGraph.pool(), generatedOutputs.get(i), realFrame,
-                            history[parity], composedOutputs.get(i)));
-                }
-            }
             // Only when asked for. The classifier's own picture is an instrument, and it
             // costs two shader compiles and two descriptor sets out of the interpolation's
             // pool on every resize. The key is read once at startup, so deciding here is
@@ -1011,7 +1028,7 @@ public final class VulkanPresenter implements AutoCloseable {
             // Only the classifier, into output zero, and nothing else: the picture is not
             // what is being looked at.
             lsfgGraph.recordGenerated(commandBuffer, job.frameSequence(), 0);
-            maskComposites.get(parity).record(commandBuffer);
+            maskComposites.get(parity).record(commandBuffer, job.compositeStrength());
             generalBarrier(
                     stack, commandBuffer, composedOutputs.get(0).image(),
                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
@@ -1025,8 +1042,8 @@ public final class VulkanPresenter implements AutoCloseable {
             // dispatches. Writing one here as well was the scaffolding that stood in until
             // LsfgPass learned the difference; if those inputs are ever put back on plain
             // storage, the race returns and nothing here will cover it.
-            List<CompositePass> chosen = job.screenOpen() ? screenComposites : composites;
-            chosen.get(parity * generatedOutputs.size() + i).record(commandBuffer);
+            composites.get(parity * generatedOutputs.size() + i)
+                    .record(commandBuffer, job.compositeStrength());
             generalBarrier(
                     stack, commandBuffer, composedOutputs.get(i).image(),
                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
@@ -1405,6 +1422,68 @@ public final class VulkanPresenter implements AutoCloseable {
     private long conditionsHeldSince;
     /** Volatile because the public status answers from threads this class does not own. */
     private volatile boolean generating;
+    /** Said once a session, the first time a blurred frame outlived the screen over it. */
+    private boolean reportedBlurOutlivingScreen;
+
+    /**
+     * One character a frame after a screen closes, behind {@code debug_present_test=blurtrace}.
+     * <p>
+     * The question it answers is where the composite stops keeping the finished frame and
+     * goes back to reconstructing, measured against how far the blur's own animation had
+     * got. By eye those two are one event; they are not, and which of them moves when
+     * {@code fadeOutTimeMillis} is changed says which one is being seen.
+     */
+    private final char[] closeTrace = new char[300];
+    private int closeTraceLength;
+    private boolean closeTraceArmed;
+    private boolean screenWasOpen;
+
+    /**
+     * Records, for the frames after a screen closes, whether the blur was still running over
+     * them. Behind {@code debug_present_test=blurtrace} and silent otherwise.
+     */
+    private void traceScreenClose(Minecraft client, float strength) {
+        if (!"blurtrace".equals(LsfgConfig.presentTest())) {
+            return;
+        }
+        if (client.screen != null) {
+            screenWasOpen = true;
+            closeTraceArmed = false;
+            closeTraceLength = 0;
+            return;
+        }
+        if (screenWasOpen) {
+            screenWasOpen = false;
+            closeTraceArmed = true;
+            closeTraceLength = 0;
+        }
+        if (!closeTraceArmed) {
+            return;
+        }
+        // A digit is the strength this frame was composited at, in tenths: 9 is very
+        // nearly the whole frame kept as the game drew it, 0 is a frame the blur ran over
+        // but has all but finished. A dot is strength zero, so a frame reconstructed in
+        // full. Reading the strength rather than the option's truncated radius is the
+        // point: the radius is an int and reaches zero halfway through a fade that is
+        // still visibly going.
+        closeTrace[closeTraceLength++] = strength > 0.0f
+                ? (char) ('0' + Math.min(9, (int) (strength * 10.0f)))
+                : '.';
+        // Stopped once the picture has been left alone for sixteen frames running. The
+        // question is where the marking ends, not what happens for the rest of the session.
+        boolean settled = closeTraceLength >= 16
+                && closeTrace[closeTraceLength - 1] == '.'
+                && closeTrace[closeTraceLength - 16] == '.';
+        if (settled || closeTraceLength == closeTrace.length) {
+            closeTraceArmed = false;
+            LSFGMine.LOGGER.info(
+                    "After the screen closed, one character a frame - digit = composite "
+                            + "strength in tenths, dot = zero, so the frame was reconstructed "
+                            + "in full: {}",
+                    new String(closeTrace, 0, closeTraceLength));
+        }
+    }
+
     /** Set once the policy has decided against generating, which also stops the capture. */
     private boolean stoodDown;
     /** When that happened, so the cost measurement that refused can be allowed to expire. */
@@ -2118,10 +2197,6 @@ public final class VulkanPresenter implements AutoCloseable {
             lsfgGraph.close();
             lsfgGraph = null;
         }
-        for (CompositePass composite : screenComposites) {
-            composite.close();
-        }
-        screenComposites.clear();
         for (CompositePass composite : maskComposites) {
             composite.close();
         }
