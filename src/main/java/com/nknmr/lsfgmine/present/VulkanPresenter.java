@@ -465,14 +465,26 @@ public final class VulkanPresenter implements AutoCloseable {
         // missing when it is on. The frame goes through Vulkan; whether anything is
         // interpolated is decided in endFrame, where a plain 1:1 present is already the
         // answer for a screen being open.
-        // A frame that captured no world simply carries no interpolation. It used to be
-        // refused here on the grounds that presenting it uninterpolated was all cost and no
-        // feature - true of the cost, and the cost is a readback, not a frozen window.
-        if (!forWorldCapture && Minecraft.getInstance().level != null
-                && generating && !worldCaptured) {
-            declineInWorld("the world was not captured");
-            return 0;
-        }
+        // A frame that captured no world simply carries no interpolation, and it is
+        // presented anyway.
+        //
+        // It was refused here, on the grounds that presenting it uninterpolated was all
+        // cost and no feature. True of the cost - a readback the frame will not use - and
+        // wrong about the alternative, which is not a cheaper frame but no frame: once a
+        // swapchain exists on this window nothing OpenGL swaps into it is shown, so every
+        // refusal was a hole in the picture rather than a saving.
+        //
+        // Measured in All the Mods 10, 500-odd mods, on the build before this line changed:
+        // ninety-two seconds out of a hundred and seventy-five carried at least one, and
+        // the report is capped at one a second so the true count is higher. That is the
+        // stutter, and it is why it was never reproduced in the development client - six
+        // mods leave the worker free at the capture point and it almost never fires.
+        //
+        // Nothing downstream needs teaching. endFrame gates interpolation on worldCaptured
+        // already, so the job comes out with no generated frames and the batch collapses to
+        // a single present of the real frame - the same path a frame with a screen open
+        // takes. The history slot is not written either, so the next frame's pairFresh test
+        // refuses to interpolate across the gap, which costs one more frame and is correct.
         ensurePresentThread(true, multiplier);
         if (presentThread == null) {
             return 0;
