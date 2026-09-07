@@ -44,6 +44,17 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
     public void registerConfigLate(ConfigBuilder builder) {
         try {
             builder.registerOwnModOptions()
+                    // Sodium's sidebar draws its own icon and knows nothing of logoFile in
+                    // the mod's metadata, which is the NeoForge mod list's business and a
+                    // different screen entirely. The path is a texture, so it lives under
+                    // assets rather than at the root of the jar; the metadata points at the
+                    // same file so there is only one of it.
+                    //
+                    // Non-tinted, because the tinted form is drawn as a monochrome mask in
+                    // the page's theme colour and this image is the point rather than a
+                    // glyph. Sodium scales it - its own is 128 square and drawn small - so
+                    // 256 costs nothing.
+                    .setNonTintedIcon(id("textures/gui/icon.png"))
                     .addPage(builder.createOptionPage()
                             .setName(Component.translatable("lsfgmine.options.title"))
                             .addOptionGroup(group(builder)));
