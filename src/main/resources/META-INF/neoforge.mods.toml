@@ -8,6 +8,10 @@ modId = "${mod_id}"
 version = "${mod_version}"
 displayName = "${mod_name}"
 authors = "${mod_authors}"
+logoFile = "lsfgmine.png"
+# Pixel art at sixteen logical pixels, stored at 256. Left to blur it is resampled
+# smooth and the edges turn to mush, which is the one thing this image cannot survive.
+logoBlur = false
 description = '''
 Lossless Scaling Frame Generation (LSFG 3.1) inside Minecraft.
 
