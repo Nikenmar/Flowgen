@@ -29,9 +29,26 @@ import java.util.regex.Pattern;
  * machine. Steam rarely installs it where you would guess: libraries live on whichever
  * drives the user added, and the list of them is only recorded in Steam's own
  * {@code libraryfolders.vdf}.
+ * <p>
+ * The instance directory is searched before any of that. A copy dropped next to the game
+ * is the one the player meant, it travels with a Modrinth or CurseForge profile the way
+ * the rest of the pack does, and it is the only location that answers at all when Steam
+ * is not installed - Lossless Scaling itself needs no Steam client to run.
  */
 public final class LosslessLocator {
     private static final String RELATIVE_DLL = "steamapps/common/Lossless Scaling/Lossless.dll";
+    /**
+     * Where to look inside the instance directory, in order.
+     * <p>
+     * Relative, and deliberately so: Minecraft runs with the instance directory as its
+     * working directory, which is the same assumption {@link LsfgConfig} already makes to
+     * find {@code config/lsfgmine.properties}. Resolving it through NeoForge instead would
+     * mean loading NeoForge classes to answer a question about a file on disk.
+     */
+    private static final String[] GAME_DIR_DLL = {
+            "lsfgmine/Lossless.dll",
+            "Lossless.dll"
+    };
     private static final Pattern VDF_PATH = Pattern.compile("\"path\"\\s*\"(.*?)\"");
 
     private static Path cached;
@@ -41,9 +58,9 @@ public final class LosslessLocator {
     }
 
     /**
-     * The configured path when one is set and exists, otherwise the first installation
-     * found, otherwise {@code null}. The search result is cached; the configured path is
-     * not, so editing it takes effect without a restart.
+     * The configured path when one is set and exists, otherwise the first copy found -
+     * the instance directory before Steam - otherwise {@code null}. The search result is
+     * cached; the configured path is not, so editing it takes effect without a restart.
      */
     public static Path find() {
         String configured = LsfgConfig.dllPath();
@@ -65,6 +82,10 @@ public final class LosslessLocator {
     }
 
     private static Path search() {
+        Path beside = besideTheGame();
+        if (beside != null) {
+            return beside;
+        }
         for (Path root : steamRoots()) {
             Path direct = root.resolve(RELATIVE_DLL);
             if (Files.isRegularFile(direct)) {
@@ -75,6 +96,21 @@ public final class LosslessLocator {
                 if (Files.isRegularFile(candidate)) {
                     return candidate;
                 }
+            }
+        }
+        return null;
+    }
+
+    /** A copy the player put in the instance directory, which beats anything Steam has. */
+    private static Path besideTheGame() {
+        for (String relative : GAME_DIR_DLL) {
+            try {
+                Path candidate = Paths.get(relative).toAbsolutePath().normalize();
+                if (Files.isRegularFile(candidate)) {
+                    return candidate;
+                }
+            } catch (RuntimeException exception) {
+                // A path the filesystem will not even parse is simply not a candidate.
             }
         }
         return null;

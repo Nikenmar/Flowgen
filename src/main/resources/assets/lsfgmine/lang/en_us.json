@@ -17,7 +17,7 @@
   "lsfgmine.options.hdr": "HDR",
   "lsfgmine.options.dll.found": "Lossless Scaling: found",
   "lsfgmine.options.dll.missing": "Lossless Scaling: not found",
-  "lsfgmine.options.dll.hint": "Set the path to Lossless.dll in config/lsfgmine.properties",
+  "lsfgmine.options.dll.hint": "Put Lossless.dll in the lsfgmine folder of this instance, or set its path in config/lsfgmine.properties",
   "lsfgmine.options.unavailable": "Unavailable on this system: %s",
   "lsfgmine.options.group": "Frame Generation",
   "lsfgmine.options.multiplier.tooltip": "How many frames are presented per frame the game renders. Higher multipliers need more headroom and add more interpolation artifacts.",

@@ -17,7 +17,7 @@
   "lsfgmine.options.hdr": "HDR",
   "lsfgmine.options.dll.found": "Lossless Scaling: найден",
   "lsfgmine.options.dll.missing": "Lossless Scaling: не найден",
-  "lsfgmine.options.dll.hint": "Укажи путь к Lossless.dll в config/lsfgmine.properties",
+  "lsfgmine.options.dll.hint": "Положи Lossless.dll в папку lsfgmine этой сборки или укажи путь в config/lsfgmine.properties",
   "lsfgmine.options.unavailable": "Недоступно на этой системе: %s",
   "lsfgmine.options.group": "Генерация кадров",
   "lsfgmine.options.multiplier.tooltip": "Сколько кадров показывается на каждый отрисованный игрой. Больший множитель требует запаса производительности и даёт больше артефактов интерполяции.",
