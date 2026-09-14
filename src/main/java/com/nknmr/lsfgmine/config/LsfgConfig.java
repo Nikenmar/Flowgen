@@ -43,6 +43,7 @@ public final class LsfgConfig {
     private static final String KEY_SKEW = "interpolation_skew";
     private static final String KEY_DISPLAY_SYNC = "display_sync";
     private static final String KEY_DUMP_FRAMES = "debug_dump_frames";
+    private static final String KEY_DEBUG_METRICS = "debug_metrics";
 
     public static final int MIN_MULTIPLIER = 2;
     public static final int MAX_MULTIPLIER = 4;
@@ -73,6 +74,8 @@ public final class LsfgConfig {
     private static double interpolationSkew;
     /** Whether the panel is asked to follow our rate rather than the other way round. */
     private static boolean displaySync;
+    /** Whether the once-a-second measurement lines are written to the log. */
+    private static boolean debugMetrics;
 
     private LsfgConfig() {
     }
@@ -105,6 +108,7 @@ public final class LsfgConfig {
         lowLatency = mode.equals("on") || mode.equals("boost") || mode.equals("always") ? mode : "off";
         interpolationSkew = clamp(readDouble(properties, KEY_SKEW, 0.0), 0.0, 1.0);
         displaySync = readBoolean(properties, KEY_DISPLAY_SYNC, false);
+        debugMetrics = readBoolean(properties, KEY_DEBUG_METRICS, false);
     }
 
     public static synchronized void save() {
@@ -121,6 +125,7 @@ public final class LsfgConfig {
         properties.setProperty(KEY_LOW_LATENCY, lowLatency);
         properties.setProperty(KEY_SKEW, Double.toString(interpolationSkew));
         properties.setProperty(KEY_DISPLAY_SYNC, Boolean.toString(displaySync));
+        properties.setProperty(KEY_DEBUG_METRICS, Boolean.toString(debugMetrics));
         try {
             Path parent = FILE.getParent();
             if (parent != null) {
@@ -273,6 +278,21 @@ public final class LsfgConfig {
     public static synchronized String lowLatency() {
         load();
         return lowLatency;
+    }
+
+    /**
+     * Whether the periodic measurement lines are logged: pacing, readback, render-thread
+     * waits, refusals, the cumulative frame metrics.
+     * <p>
+     * Off by default. Each was worth its line while the thing it measures was being chased,
+     * and together they wrote several lines a second into a modpack's log for as long as
+     * the game ran - including while frame generation was switched off, which is exactly
+     * when nobody reading that log is asking about it. Transitions and errors are not
+     * behind this; only the once-a-second reports are.
+     */
+    public static synchronized boolean debugMetrics() {
+        load();
+        return debugMetrics;
     }
 
     /** Number of exact presented sources to dump once, or zero when disabled. */

@@ -231,10 +231,12 @@ public final class Reflex {
             reportAt = now + 1_000_000_000L;
         } else if (now >= reportAt) {
             reportAt = now + 1_000_000_000L;
-            LSFGMine.LOGGER.info(
-                    "Reflex sleep: {} frames, {} ms average, {} ms worst, {} timed out",
-                    sleepCount, sleepNanosTotal / Math.max(1, sleepCount) / 1.0e6,
-                    sleepNanosWorst / 1.0e6, sleepTimeouts);
+            if (LsfgConfig.debugMetrics()) {
+                LSFGMine.LOGGER.info(
+                        "Reflex sleep: {} frames, {} ms average, {} ms worst, {} timed out",
+                        sleepCount, sleepNanosTotal / Math.max(1, sleepCount) / 1.0e6,
+                        sleepNanosWorst / 1.0e6, sleepTimeouts);
+            }
             sleepNanosTotal = 0L;
             sleepNanosWorst = 0L;
             sleepCount = 0;

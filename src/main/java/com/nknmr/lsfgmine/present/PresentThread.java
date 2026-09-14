@@ -10,6 +10,7 @@
 package com.nknmr.lsfgmine.present;
 
 import com.nknmr.lsfgmine.LSFGMine;
+import com.nknmr.lsfgmine.config.LsfgConfig;
 import com.nknmr.lsfgmine.vulkan.NvLowLatency;
 import com.nknmr.lsfgmine.vulkan.TimelineSemaphore;
 import com.nknmr.lsfgmine.vulkan.VkContext;
@@ -63,6 +64,15 @@ import static org.lwjgl.vulkan.VK12.VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_
  */
 final class PresentThread implements AutoCloseable {
     private static final long POLL_NANOS = 1_000_000L;
+    /**
+     * The longest an idle worker sleeps without being woken.
+     * <p>
+     * Every event that gives it something to do unparks it: a commit, a cancel, a stop. So
+     * this is not a poll but a bound on a wakeup nobody sent, and it can be long. It used to
+     * be the poll itself, a millisecond, which is a thousand wakeups a second on a thread
+     * with nothing to do - through a whole minimised session.
+     */
+    private static final long IDLE_PARK_NANOS = 50_000_000L;
     private static final long SPIN_MARGIN_NANOS = 2_000_000L;
     private static final long SHUTDOWN_TIMEOUT_MILLIS = 5_000L;
     /** How long a present may wait on the driver before the frame is written off. */
@@ -85,6 +95,15 @@ final class PresentThread implements AutoCloseable {
     private volatile boolean stopping;
     private volatile boolean outOfDate;
     private volatile Throwable failure;
+    /** Whether this worker ever held a swapchain, as opposed to finding the window at 0x0. */
+    private volatile boolean hadSwapchain;
+    /** Set once initialise has returned, however it returned. */
+    private volatile boolean initialised;
+    /**
+     * Raised before the worker looks in the cell and lowered only when it holds nothing.
+     * Between the two it may be recording or submitting, which is what a quiesce waits out.
+     */
+    private volatile boolean busy;
 
     private VkSwapchain swapchain;
     private FrameRing frameRing;
@@ -209,6 +228,7 @@ final class PresentThread implements AutoCloseable {
             throw new IllegalStateException("Present handoff cell was occupied");
         }
         claimed.set(false);
+        FrameMetrics.count("accepted_jobs");
         LockSupport.unpark(thread);
     }
 
@@ -228,6 +248,10 @@ final class PresentThread implements AutoCloseable {
         return outOfDate;
     }
 
+    boolean hadSwapchain() {
+        return hadSwapchain;
+    }
+
     Throwable failure() {
         return failure;
     }
@@ -238,7 +262,11 @@ final class PresentThread implements AutoCloseable {
 
     private void run() {
         try {
-            initialise();
+            try {
+                initialise();
+            } finally {
+                initialised = true;
+            }
             loop();
         } catch (Throwable throwable) {
             fail(throwable);
@@ -259,6 +287,7 @@ final class PresentThread implements AutoCloseable {
             outOfDate = true;
             return;
         }
+        hadSwapchain = true;
         owner.bindReflex(swapchain.handle());
         frameRing = new FrameRing(context, Math.max(1, swapchain.imageCount()));
         if (captures) {
@@ -295,12 +324,61 @@ final class PresentThread implements AutoCloseable {
 
     private void loop() throws Throwable {
         while (!stopping) {
+            // Busy goes up before the cell is read, so there is no instant at which a job
+            // has left the cell and the worker still looks idle.
+            busy = true;
             PresentJob job = cell.getAndSet(null);
             if (job == null) {
-                LockSupport.parkNanos(POLL_NANOS);
+                busy = false;
+                // A permit left by an unpark that raced this check returns at once, so a
+                // commit landing between the read and the park is never slept through.
+                LockSupport.parkNanos(IDLE_PARK_NANOS);
                 continue;
             }
-            consume(job);
+            try {
+                consume(job);
+            } finally {
+                busy = false;
+            }
+        }
+    }
+
+    /**
+     * Stops taking jobs, waits for the worker to finish the one it holds, and waits the
+     * queue idle - so the caller may free what the worker's command buffers read, without
+     * the worker, its swapchain or the window going anywhere. Render thread only, and the
+     * caller must not hold a claim.
+     * <p>
+     * Only the render thread commits, so once it is the one asking, nothing new can arrive
+     * while it waits. The queue wait is made from the render thread, which is sound only
+     * because the worker is between jobs and so is not touching the queue itself.
+     *
+     * @return whether the worker is idle; false leaves it accepting again
+     */
+    boolean quiesce(long timeoutNanos) {
+        accepting = false;
+        long giveUpAt = System.nanoTime() + timeoutNanos;
+        while (thread.isAlive() && (!initialised || busy || claimed.get() || cell.get() != null)) {
+            if (System.nanoTime() > giveUpAt) {
+                resumeAccepting();
+                return false;
+            }
+            LockSupport.unpark(thread);
+            LockSupport.parkNanos(POLL_NANOS);
+        }
+        int result = org.lwjgl.vulkan.VK10.vkQueueWaitIdle(context.queue());
+        if (result != 0) {
+            resumeAccepting();
+            LSFGMine.LOGGER.warn("Could not wait the queue idle before releasing images: {}", result);
+            return false;
+        }
+        return true;
+    }
+
+    /** Takes jobs again after {@link #quiesce}, unless something since has ruled that out. */
+    void resumeAccepting() {
+        if (ready && !outOfDate && failure == null && !stopping) {
+            accepting = true;
         }
     }
 
@@ -633,10 +711,14 @@ final class PresentThread implements AutoCloseable {
 
     private boolean presentOne(PresentJob job, int step, int totalSteps, long value) {
         FrameRing.FrameSync frame = frameRing.current();
+        long fenceStarted = System.nanoTime();
         if (!waitForFrame(frame)) {
             return false;
         }
+        FrameMetrics.time("present_fence_cpu", System.nanoTime() - fenceStarted);
+        long acquireStarted = System.nanoTime();
         int imageIndex = acquire(frame);
+        FrameMetrics.time("acquire_cpu", System.nanoTime() - acquireStarted);
         if (imageIndex < 0) {
             return false;
         }
@@ -684,10 +766,14 @@ final class PresentThread implements AutoCloseable {
 
     private void presentSolid(PresentJob job) {
         FrameRing.FrameSync frame = frameRing.current();
+        long fenceStarted = System.nanoTime();
         if (!waitForFrame(frame)) {
             return;
         }
+        FrameMetrics.time("present_fence_cpu", System.nanoTime() - fenceStarted);
+        long acquireStarted = System.nanoTime();
         int imageIndex = acquire(frame);
+        FrameMetrics.time("acquire_cpu", System.nanoTime() - acquireStarted);
         if (imageIndex < 0) {
             return;
         }
@@ -791,7 +877,9 @@ final class PresentThread implements AutoCloseable {
                     ? NvLowLatency.MARKER_OUT_OF_BAND_PRESENT_START
                     : NvLowLatency.MARKER_PRESENT_START);
         }
+        long started = System.nanoTime();
         boolean ok = swapchain.present(imageIndex, semaphore, presentId);
+        FrameMetrics.time("present_cpu", System.nanoTime() - started);
         if (reflex != null && presentId != 0L) {
             reflex.mark(presentId, generated
                     ? NvLowLatency.MARKER_OUT_OF_BAND_PRESENT_END
@@ -809,6 +897,7 @@ final class PresentThread implements AutoCloseable {
             jitterMax = Math.max(jitterMax, interval);
         }
         lastPresentNanos = now;
+        FrameMetrics.count(generated ? "generated_presents" : "real_presents");
         owner.noteShownFrame();
         return true;
     }
@@ -903,17 +992,25 @@ final class PresentThread implements AutoCloseable {
         if (lastInterpolate) {
             owner.noteAchievedRatio(shown - shownAtReport, rendered - renderedAtReport);
         }
-        LSFGMine.LOGGER.info(
-                "Present pacing: shown={}, rendered={}, multiplier={}, step={} ms, jitter={} ms, "
-                        + "dropped={}, swapchain rebuilds={}, planned={} gen, outputStep={} ms, "
-                        + "period={} ms, interpolate={}, paced={}, t={}{}",
-                shown - shownAtReport, rendered - renderedAtReport, effectiveMultiplier,
-                stepNanos / 1_000_000.0d, jitterMs, dropped - droppedAtReport,
-                rebuilds - rebuildsAtReport, lastPlannedGenerated,
-                lastOutputStep / 1_000_000.0d, lastPeriod / 1_000_000.0d,
-                lastInterpolate, lastPaced, lastTimestep,
-                graphTimeReport() + dropReport() + context.memoryReport()
-        );
+        // The breakdowns are drained whether or not the line is written, so switching the
+        // diagnostics on reports the second that follows rather than everything since start.
+        String graphTime = graphTimeReport();
+        String drops = dropReport();
+        if (LsfgConfig.debugMetrics()) {
+            LSFGMine.LOGGER.info(
+                    "Present pacing: shown={}, rendered={}, multiplier={}, step={} ms, jitter={} ms, "
+                            + "dropped={}, swapchain rebuilds={}, planned={} gen, outputStep={} ms, "
+                            + "period={} ms, interpolate={}, paced={}, mode={}, extent={}x{}, t={}{}",
+                    shown - shownAtReport, rendered - renderedAtReport, effectiveMultiplier,
+                    stepNanos / 1_000_000.0d, jitterMs, dropped - droppedAtReport,
+                    rebuilds - rebuildsAtReport, lastPlannedGenerated,
+                    lastOutputStep / 1_000_000.0d, lastPeriod / 1_000_000.0d,
+                    lastInterpolate, lastPaced,
+                    swapchain.paced() ? "paced" : swapchain.displaySynced() ? "display-synced" : "unpaced",
+                    swapchain.width(), swapchain.height(), lastTimestep,
+                    graphTime + drops + context.memoryReport() + owner.memoryGroups()
+            );
+        }
         shownAtReport = shown;
         renderedAtReport = rendered;
         droppedAtReport = dropped;
@@ -1067,6 +1164,8 @@ final class PresentThread implements AutoCloseable {
         // The two disagree by a factor of twenty-five and only this one is a measurement of
         // the interpolation.
         owner.noteGraphCost(nanos);
+        FrameMetrics.time("copies_gpu", (long) (copyTicks * timestampPeriod));
+        FrameMetrics.time("compute_total_gpu", nanos);
         graphNanosTotal += nanos;
         graphSamples++;
         graphNanosWorst = Math.max(graphNanosWorst, nanos);

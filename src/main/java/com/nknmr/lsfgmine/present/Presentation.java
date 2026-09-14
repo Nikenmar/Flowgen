@@ -318,6 +318,7 @@ public final class Presentation {
         VulkanPresenter active = presenter;
         if (active != null) {
             active.setParked(!wanted);
+            refreshFrameGeneration(active);
             return;
         }
         if (wanted && System.nanoTime() >= retryNotBeforeNanos) {
@@ -432,6 +433,9 @@ public final class Presentation {
             LSFGMine.LOGGER.info("Lossless Scaling was not found; frames are presented one for one");
             return;
         }
+        compiledPerformance = LsfgConfig.performance();
+        compiledHdr = LsfgConfig.hdr();
+        compileAttempted = true;
         try {
             lsfg = LsfgPipelines.create(
                     context,
@@ -446,6 +450,43 @@ public final class Presentation {
         }
     }
 
+    /**
+     * The variant the passes were last compiled as, or asked to be when compiling failed.
+     * Remembering the attempt rather than the result is what keeps a variant that will not
+     * compile from being compiled again on every frame.
+     */
+    private static boolean compiledPerformance;
+    private static boolean compiledHdr;
+    private static boolean compileAttempted;
+
+    /**
+     * Compiles the passes again when the variant they were compiled as is no longer the one
+     * asked for - the performance switch, or HDR.
+     * <p>
+     * Every other setting applies on the frame it changes, and these two did not apply at
+     * all: the passes were compiled once, when the takeover engaged, and nothing asked
+     * again. The presenter gives the old passes up first, with everything built on them,
+     * and only then are they closed; a worker that will not stop in time leaves all of it
+     * as it was, and the question is asked again on the next frame.
+     */
+    private static void refreshFrameGeneration(VulkanPresenter active) {
+        if (!compileAttempted) {
+            return;
+        }
+        if (LsfgConfig.performance() == compiledPerformance && LsfgConfig.hdr() == compiledHdr) {
+            return;
+        }
+        if (!active.releaseFrameGeneration()) {
+            return;
+        }
+        closeQuietly(lsfg, "the frame generation pipelines");
+        lsfg = null;
+        LSFGMine.LOGGER.info(
+                "Compiling the frame generation passes again: performance={}, hdr={}",
+                LsfgConfig.performance(), LsfgConfig.hdr());
+        loadFrameGeneration();
+    }
+
     /** The compiled frame generation passes, or {@code null} when there are none. */
     public static LsfgPipelines frameGeneration() {
         return lsfg;
@@ -457,8 +498,21 @@ public final class Presentation {
      * otherwise.
      */
     public static void presentOrBlit(RenderTarget target, int windowWidth, int windowHeight) {
+        FrameMetrics.count("game_iterations");
+        FrameMetrics.report();
         applyEnvironment();
-        if (!present(target)) {
+        VulkanPresenter active = presenter;
+        ViewState view = active == null ? null : active.observe(ViewState.read());
+        if (view == ViewState.HIDDEN && active.windowClaimed()) {
+            // Nothing here reaches anyone. Not presented, because a swapchain has nothing
+            // to show a minimised window and asking is how a worker ends up rebuilt every
+            // frame; not blitted and swapped either, because once a swapchain has existed
+            // on this window OpenGL's swaps into it are not shown - so the blit would be a
+            // full-screen copy for nobody. The swap is suppressed the same way a Vulkan
+            // present suppresses it.
+            FrameMetrics.count("hidden_frames");
+            framePresented = true;
+        } else if (!present(target)) {
             target.blitToScreen(windowWidth, windowHeight);
         }
         blurDrawn = false;
@@ -524,7 +578,10 @@ public final class Presentation {
                 return false;
             }
 
+            long captureStarted = System.nanoTime();
             readIntoSharedBuffer(target.frameBufferId, active.finalGlBuffer(), width, height);
+            FrameMetrics.time("final_capture_cpu", System.nanoTime() - captureStarted);
+            FrameMetrics.count("final_captures");
 
             boolean accepted = active.endFrame();
             framePresented = accepted;
@@ -591,7 +648,10 @@ public final class Presentation {
             if (worldBuffer == 0) {
                 return;
             }
+            long captureStarted = System.nanoTime();
             readIntoSharedBuffer(target.frameBufferId, worldBuffer, width, height);
+            FrameMetrics.time("world_capture_cpu", System.nanoTime() - captureStarted);
+            FrameMetrics.count("world_captures");
             active.markWorldCaptured();
         } catch (Throwable throwable) {
             absorbMidFrameFailure(throwable, "Could not capture the world");
@@ -636,9 +696,11 @@ public final class Presentation {
             return;
         }
         readbackReportAt = now + 1_000_000_000L;
-        LSFGMine.LOGGER.info(
-                "Frame readback: {} reads, {} ms total, {} ms worst",
-                readbackCount, readbackNanos / 1.0e6, readbackWorst / 1.0e6);
+        if (LsfgConfig.debugMetrics()) {
+            LSFGMine.LOGGER.info(
+                    "Frame readback: {} reads, {} ms total, {} ms worst",
+                    readbackCount, readbackNanos / 1.0e6, readbackWorst / 1.0e6);
+        }
         readbackNanos = 0L;
         readbackCount = 0;
         readbackWorst = 0L;
@@ -732,9 +794,17 @@ public final class Presentation {
      * so reaching it means the frame generation box does nothing until the game restarts.
      * That is a fair price for a setup that has failed four times in half a minute, and far
      * too high a price for one.
+     * <p>
+     * Below the latch nothing is torn down. Teardown closes the presenter and the worker
+     * with it, and the worker owns the swapchain: once the last one on this window is gone
+     * the window freezes and every later swapchain on it is refused for the rest of the
+     * session. So the first three failures used to spend the window and leave the next
+     * three attempts nothing to attempt. They rebuild the transport in place instead, the
+     * way a resize does - see {@link VulkanPresenter#recoverFromFailure}.
      */
     private static void absorbMidFrameFailure(Throwable throwable, String what) {
         long now = System.nanoTime();
+        VulkanPresenter active = presenter;
         // Not a fault of ours, and not one to spend a life on.
         //
         // The driver hands the window back on its own schedule, and until it does, every
@@ -743,11 +813,15 @@ public final class Presentation {
         // devices created, four graphs compiled out of Lossless.dll, and a switch that
         // then did nothing. It is a wait, so it is waited out.
         if (VkUtil.causedBy(throwable, KHRSurface.VK_ERROR_NATIVE_WINDOW_IN_USE_KHR)) {
-            retryNotBeforeNanos = now + WINDOW_BUSY_BACKOFF_NANOS;
             LSFGMine.LOGGER.warn(
                     "{}: the driver has not released the window yet, trying again in {} seconds",
                     what, WINDOW_BUSY_BACKOFF_NANOS / 1_000_000_000L);
-            teardown();
+            if (active != null) {
+                active.recoverFromFailure(WINDOW_BUSY_BACKOFF_NANOS);
+            } else {
+                retryNotBeforeNanos = now + WINDOW_BUSY_BACKOFF_NANOS;
+            }
+            framePresented = false;
             return;
         }
         if (now - firstRecentFailureNanos > FAILURE_WINDOW_NANOS) {
@@ -755,6 +829,14 @@ public final class Presentation {
             recentFailures = 0;
         }
         recentFailures++;
+        if (recentFailures < MAX_RECENT_FAILURES && active != null) {
+            LSFGMine.LOGGER.error(
+                    "{}; rebuilding the frame transport and keeping the window (failure {} of {})",
+                    what, recentFailures, MAX_RECENT_FAILURES, throwable);
+            active.recoverFromFailure(0L);
+            framePresented = false;
+            return;
+        }
         LSFGMine.LOGGER.error(
                 "{}; handing back to OpenGL (failure {} of {})",
                 what, recentFailures, MAX_RECENT_FAILURES, throwable);

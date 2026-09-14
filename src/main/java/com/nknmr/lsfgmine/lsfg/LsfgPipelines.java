@@ -74,7 +74,12 @@ public final class LsfgPipelines implements AutoCloseable {
     private final LsfgPipeline[] gamma;
     private final LsfgPipeline[] delta;
 
+    /** Which variant these passes were compiled as, which is what a graph must be laid out for. */
+    private boolean performance;
+    private boolean hdr;
+
     private LsfgPipelines(VkContext context, LsfgShaders shaders, boolean performance) {
+        this.performance = performance;
         try {
             mipmaps = add(context, shaders.mipmaps(), MIPMAPS);
             generate = add(context, shaders.generate(), GENERATE);
@@ -101,6 +106,7 @@ public final class LsfgPipelines implements AutoCloseable {
         boolean fp16 = context.float16();
         LsfgShaders shaders = LsfgShaders.load(dll, performance, fp16, hdr);
         LsfgPipelines pipelines = new LsfgPipelines(context, shaders, performance);
+        pipelines.hdr = hdr;
         LSFGMine.LOGGER.info(
                 "LSFG: {} passes compiled from {} ({}, {}{})",
                 pipelines.all.size(),
@@ -133,6 +139,16 @@ public final class LsfgPipelines implements AutoCloseable {
 
     private static LsfgPipeline.Layout layout(int sampledImages, int storageImages, int buffers, int samplers) {
         return new LsfgPipeline.Layout(sampledImages, storageImages, buffers, samplers);
+    }
+
+    /** Whether these are the lighter passes. */
+    public boolean performance() {
+        return performance;
+    }
+
+    /** Whether the final pass writes a 16-bit float image. */
+    public boolean hdr() {
+        return hdr;
     }
 
     public LsfgPipeline mipmaps() {

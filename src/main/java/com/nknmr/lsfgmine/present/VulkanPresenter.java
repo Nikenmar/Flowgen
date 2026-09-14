@@ -176,7 +176,33 @@ public final class VulkanPresenter implements AutoCloseable {
     private PresentThread strandedThread;
     /** Generation switched off while the takeover, and the window, are kept. */
     private boolean parked;
+    /**
+     * The interpolation's images have been released while nobody needed them, and are
+     * built again when somebody does. See {@link #observe}.
+     */
+    private volatile boolean cold;
     private PresentThread.Claim pendingClaim;
+    /** A failure asked for the transport to be built again from nothing. */
+    private boolean rebuildRequested;
+    /** No worker is started before this, after the driver said the window was still busy. */
+    private long workerStartNotBeforeNanos;
+    /** When the current worker was started, which bounds how often a 0x0 window retries. */
+    private long workerStartedAtNanos;
+    /**
+     * How soon a worker that found no drawable surface may be replaced.
+     * <p>
+     * A window at 0x0 has no swapchain to give, and a worker that cannot make one ends up
+     * out of date on its first line. Replacing it on the very next frame is what the render
+     * loop used to do - a thread started, joined and started again, every frame for as long
+     * as the window stayed that size. A quarter of a second is below anything a person
+     * waits for after restoring a window and far above the frame rate.
+     */
+    private static final long EMPTY_SURFACE_RETRY_NANOS = 250_000_000L;
+    /**
+     * Whether a swapchain has ever been made on this window, which is the moment OpenGL's
+     * presents into it stop being seen. Latched: nothing gives the window back.
+     */
+    private volatile boolean windowClaimed;
     private boolean presentThreadCaptures;
     private boolean presentThreadPaced;
     private boolean restartPresentThread;
@@ -244,6 +270,19 @@ public final class VulkanPresenter implements AutoCloseable {
     private boolean everEngaged;
     private long staleReportAt;
     private int resourceMultiplier;
+    /** The flow scale the current graph was built with. */
+    private double resourceFlowScale;
+    /** When the flow scale waiting to settle was first seen, or zero. */
+    private long flowScaleSeenAt;
+    private double pendingFlowScale;
+    /**
+     * How long a new flow scale has to stay put before the graph is built for it.
+     * <p>
+     * The setting is a slider, and a slider being dragged sets every value it passes
+     * through. Each one is a rebuild - a worker restart, the transport and the graph
+     * allocated again - so following the drag would rebuild on every frame of it.
+     */
+    private static final long FLOW_SCALE_SETTLE_NANOS = 500_000_000L;
     private long epoch;
 
     public VulkanPresenter(VkContext context, long surface) {
@@ -261,6 +300,56 @@ public final class VulkanPresenter implements AutoCloseable {
     }
 
     /**
+     * Lets go of the compiled passes so they can be closed and compiled again as another
+     * variant, which is what switching the performance setting needs.
+     * <p>
+     * The setting used to reach the config file and nothing else. The passes were compiled
+     * once, when the takeover engaged, and a later rebuild laid the graph out for whatever
+     * the setting said by then - over pipelines compiled for the other variant, whose
+     * bindings differ. Nothing failed where anyone would look; it just was not the mode the
+     * switch showed.
+     * <p>
+     * Everything built on the passes goes with them: the worker is stopped, the transport
+     * and the graph are destroyed, and the next frame builds all of it again around the new
+     * passes - the same quick restart a resize performs, on the same surface and device.
+     *
+     * @return whether the passes are free to close; false leaves everything as it was, to be
+     *         asked again on a later frame
+     */
+    public boolean releaseFrameGeneration() {
+        cancelPendingClaim();
+        // A worker that outlived an earlier stop may still be recording against these
+        // passes, and nothing it reads may be closed until it has gone.
+        if (!noStrandedWorker() || !stopPresentThread()) {
+            return false;
+        }
+        destroyCapture();
+        lsfgPipelines = null;
+        rebuildRequested = true;
+        return true;
+    }
+
+    /**
+     * Whether the flow scale has moved away from the graph's and stayed there long enough to
+     * be worth building for. See {@link #FLOW_SCALE_SETTLE_NANOS}.
+     */
+    private boolean flowScaleChanged() {
+        double wanted = LsfgConfig.flowScale();
+        if (cold || lsfgPipelines == null || worldCapture[0] == null
+                || wanted == resourceFlowScale) {
+            flowScaleSeenAt = 0L;
+            return false;
+        }
+        long now = System.nanoTime();
+        if (flowScaleSeenAt == 0L || wanted != pendingFlowScale) {
+            pendingFlowScale = wanted;
+            flowScaleSeenAt = now;
+            return false;
+        }
+        return now - flowScaleSeenAt >= FLOW_SCALE_SETTLE_NANOS;
+    }
+
+    /**
      * Switches generation off without giving the window back.
      * <p>
      * Handing it back is the thing that does not work. Once a swapchain has existed on
@@ -272,11 +361,11 @@ public final class VulkanPresenter implements AutoCloseable {
      * swapchain while nothing is generated, because that is what every stand-down already
      * does, several times a minute, with the game visibly fine.
      * <p>
-     * So the switch parks instead of tearing down. Frames go out through OpenGL, exactly
-     * as they do while the engagement policy has stood down; the worker sits on an empty
-     * cell holding its chain. It costs a daemon thread and the images - the mod goes on
-     * holding its video memory while the box is unticked, which is the honest price of a
-     * switch that can be used twice.
+     * So the switch parks instead of tearing down. Frames go on through the swapchain one
+     * for one, and nothing is generated. For the first seconds everything stays built, so
+     * a switch flicked off and on again costs nothing; after that the interpolation's images
+     * are released and the swapchain, the worker and the final transport are kept - see
+     * {@link #tickIdle}.
      */
     public void setParked(boolean value) {
         if (parked == value) {
@@ -343,6 +432,39 @@ public final class VulkanPresenter implements AutoCloseable {
         if (failure != null) {
             throw new IllegalStateException("The Vulkan present thread failed", failure);
         }
+    }
+
+    /**
+     * Picks the presenter up after a failure inside a frame, keeping the window.
+     * <p>
+     * The failure used to end the takeover: the presenter was closed, and with it the
+     * worker and its swapchain, on the first failure of four. Once the last swapchain on
+     * this window is gone the window cannot be claimed again for the rest of the session,
+     * so an absorbed failure was not absorbed at all - the picture froze until a resize,
+     * and the three retries the budget promised were refused by the driver.
+     * <p>
+     * What is done instead is exactly what a resize does, which is the one rebuild that has
+     * been measured dozens of times a session and never refused: the worker is stopped, the
+     * failure it published is forgotten, and the next frame builds the transport from
+     * nothing - new buffers, new semaphores, fresh counts - on the same surface and the
+     * same device. A handshake the failure left half done dies with the semaphores it was
+     * made of, the same way a resize retires them.
+     *
+     * @param holdNanos how long to wait before a new worker may be started, which is zero
+     *                  for an ordinary failure and a few seconds when the driver has said
+     *                  it is still holding the window
+     */
+    public void recoverFromFailure(long holdNanos) {
+        cancelPendingClaim();
+        stopPresentThread();
+        presentFailure.set(null);
+        rebuildRequested = true;
+        workerStartNotBeforeNanos = System.nanoTime() + Math.max(0L, holdNanos);
+    }
+
+    /** Whether a swapchain has ever existed on this window. See {@link #windowClaimed}. */
+    public boolean windowClaimed() {
+        return windowClaimed;
     }
 
     public int beginFrame(int width, int height, boolean forWorldCapture) {
@@ -422,10 +544,15 @@ public final class VulkanPresenter implements AutoCloseable {
         // This is the same shape as the stand-down door found earlier today - the question
         // that could clear the state sat behind the state - one level up. A few seconds
         // between attempts, so a graph that cannot build does not try on every frame.
-        boolean graphMissing = lsfgPipelines != null && lsfgGraph == null
+        //
+        // Neither applies while cold: the graph and the history are missing there on
+        // purpose, and rebuilding them on the next frame would undo the release it follows.
+        boolean graphMissing = !cold && lsfgPipelines != null && lsfgGraph == null
                 && System.nanoTime() - lastGraphAttemptNanos > GRAPH_RETRY_NANOS;
+        boolean warmedBack = !cold && worldCapture[0] != null && history == null;
         boolean wantsRebuild = worldCapture[0] == null || !worldCapture[0].matches(width, height)
-                || resourceMultiplier != multiplier || graphMissing;
+                || resourceMultiplier != multiplier || graphMissing || rebuildRequested
+                || warmedBack || flowScaleChanged();
         // An allocation that failed waits before it is attempted again.
         //
         // A throw in there destroys the capture, which leaves the buffers null, which is
@@ -441,8 +568,10 @@ public final class VulkanPresenter implements AutoCloseable {
             lastGraphAttemptNanos = System.nanoTime();
             recreateCapture(width, height, multiplier);
         }
+        // The history is needed only to put a world somewhere. A cold presenter has none and
+        // goes on presenting the finished frame, which is all it is asked for.
         if (worldCapture[captureSlot] == null || finalCapture[captureSlot] == null
-                || history == null) {
+                || (forWorldCapture && history == null)) {
             declineInWorld("no capture resources");
             return 0;
         }
@@ -547,6 +676,7 @@ public final class VulkanPresenter implements AutoCloseable {
         }
         if (claim == null) {
             claimsRefused++;
+            FrameMetrics.count("claim_refusals");
             declineInWorld("no handoff slot");
             reportRenderThreadWaits();
             return 0;
@@ -574,6 +704,7 @@ public final class VulkanPresenter implements AutoCloseable {
             // by arithmetic on the counter keeps the two from drifting apart.
             vulkanFinished[captureSlot].waitOnGl(
                     worldCapture[captureSlot].glBuffer(), finalCapture[captureSlot].glBuffer());
+            FrameMetrics.count("gl_return_waits");
             returnedInteropJobs = committed;
         }
         pendingClaim = claim;
@@ -657,11 +788,28 @@ public final class VulkanPresenter implements AutoCloseable {
         // with fifteen levels of error and the leaves of one tree smeared across the trunk
         // of another. There is nothing to interpolate between two identical frames, and a
         // fresh pair returns them untouched - so the pair was not fresh.
-        boolean pairFresh = historySequence[(realFrames + 1) % 2] == realFrames - 1;
+        int otherSlot = (realFrames + 1) % 2;
+        boolean pairAdjacent = historySequence[otherSlot] == realFrames - 1;
+        // And adjacent in time, not only in count. See MAX_PAIR_GAP_NANOS.
+        boolean pairInTime = capturedAt - historyCapturedAt[otherSlot] < MAX_PAIR_GAP_NANOS;
+        boolean pairFresh = pairAdjacent && pairInTime;
+        if (pairAdjacent && !pairInTime && worldCaptured && inWorld) {
+            // The graph's own flow history is from before the gap as well.
+            FrameMetrics.count("pairs_stale_in_time");
+            warmUpPairs = WARM_UP_PAIRS;
+        }
         boolean interpolate = lsfgGraph != null && realFrames > 0 && inWorld && worldCaptured
                 && worthwhile && pairFresh;
+        // A pair that refreshes the graph's history without being shown. The shared stage
+        // runs, which is the part that writes history; nothing is generated from it.
+        boolean warmingUp = interpolate && warmUpPairs > 0;
+        if (warmingUp) {
+            warmUpPairs--;
+            FrameMetrics.count("warm_up_pairs");
+        }
         if (worldCaptured && inWorld) {
             historySequence[realFrames % 2] = realFrames;
+            historyCapturedAt[realFrames % 2] = capturedAt;
         }
         if (!pairFresh && worthwhile && worldCaptured && inWorld && realFrames > 1) {
             stalePairs++;
@@ -671,10 +819,12 @@ public final class VulkanPresenter implements AutoCloseable {
                 // Worth a line of its own. A stale slot is not a refusal like the others -
                 // it means a frame WAS interpolated across a gap it did not span, and every
                 // one of those is a visibly wrong picture rather than a missing one.
-                LSFGMine.LOGGER.info(
-                        "Refused {} pair(s) whose other half was stale: slots hold frames "
-                                + "{} and {}, this frame is {}",
-                        stalePairs, historySequence[0], historySequence[1], realFrames);
+                if (LsfgConfig.debugMetrics()) {
+                    LSFGMine.LOGGER.info(
+                            "Refused {} pair(s) whose other half was stale: slots hold frames "
+                                    + "{} and {}, this frame is {}",
+                            stalePairs, historySequence[0], historySequence[1], realFrames);
+                }
                 stalePairs = 0;
             }
         }
@@ -691,15 +841,17 @@ public final class VulkanPresenter implements AutoCloseable {
             long now = System.nanoTime();
             if (now >= stateReportAt) {
                 stateReportAt = now + 1_000_000_000L;
-                LSFGMine.LOGGER.info(
-                        "Not interpolating: level={}, paused={}, screen={}, graph={}, "
-                                + "realFrames={}, worldCaptured={}, multiplier={}, "
-                                + "period={} ms, refresh={} ms, graph={} ms, generating={}",
-                        client.level != null, client.isPaused(),
-                        client.screen == null ? "none" : client.screen.getClass().getSimpleName(),
-                        lsfgGraph != null, realFrames, worldCaptured, multiplier,
-                        pacer.periodNanos() / 1.0e6, refreshPeriodNanos() / 1.0e6,
-                        graphCostNanos / 1.0e6, generating);
+                if (LsfgConfig.debugMetrics()) {
+                    LSFGMine.LOGGER.info(
+                            "Not interpolating: level={}, paused={}, screen={}, graph={}, "
+                                    + "realFrames={}, worldCaptured={}, multiplier={}, "
+                                    + "period={} ms, refresh={} ms, graph={} ms, generating={}",
+                            client.level != null, client.isPaused(),
+                            client.screen == null ? "none" : client.screen.getClass().getSimpleName(),
+                            lsfgGraph != null, realFrames, worldCaptured, multiplier,
+                            pacer.periodNanos() / 1.0e6, refreshPeriodNanos() / 1.0e6,
+                            graphCostNanos / 1.0e6, generating);
+                }
             }
         }
         if (inWorld && !interpolate) {
@@ -750,7 +902,11 @@ public final class VulkanPresenter implements AutoCloseable {
         // to time rather than to a pair, and a pair that skips it still consumes its share
         // of it - stopping the clock on those frames walks the output out of step with the
         // game, and the phase it carries is the whole mechanism.
-        FramePacer.Plan plan = pacer.plan(outputStep, Math.max(1, multiplier - 1));
+        // A warm-up pair plans nothing to generate and its real frame for the moment the
+        // batch begins, so it goes out one for one without being held back.
+        FramePacer.Plan plan = warmingUp
+                ? new FramePacer.Plan(0, new float[0], new long[0], 0L)
+                : pacer.plan(outputStep, Math.max(1, multiplier - 1));
         PresentJob job = new PresentJob(
                 epoch, captureSlot, capturedAt, sequence % 2, sequence, worldCaptured,
                 // Eligible, not "has something to generate". A fractional rate leaves some
@@ -866,17 +1022,26 @@ public final class VulkanPresenter implements AutoCloseable {
         // for the rest of the session while every counter agreed that all was well.
         boolean paced = captures && lsfgGraph != null && multiplier > 1
                 && context.timelineSemaphores();
+        long now = System.nanoTime();
         if (presentThread != null && (restartPresentThread || presentThread.outOfDate()
                 || presentThread.failure() != null || presentThreadCaptures != captures
                 || presentThreadPaced != paced)) {
+            // A worker that never got a swapchain is holding nothing, so leaving it a
+            // moment costs no picture - and replacing it at once is a thread a frame.
+            boolean emptySurface = presentThread.outOfDate() && !presentThread.hadSwapchain()
+                    && presentThread.failure() == null;
+            if (emptySurface && now - workerStartedAtNanos < EMPTY_SURFACE_RETRY_NANOS) {
+                return;
+            }
             stopPresentThread();
         }
         if (presentThread != null) {
             return;
         }
-        if (!noStrandedWorker()) {
+        if (!noStrandedWorker() || now < workerStartNotBeforeNanos) {
             return;
         }
+        workerStartedAtNanos = now;
         restartPresentThread = false;
         presentThreadCaptures = captures;
         presentThreadPaced = paced;
@@ -900,19 +1065,27 @@ public final class VulkanPresenter implements AutoCloseable {
             lastAttemptFailed = true;
             return;
         }
+        rebuildRequested = false;
         destroyCapture();
         renewInterop();
         epoch++;
         pacer.reset();
         worldCaptured = false;
         everEngaged = false;
+        // A rebuild is everything a cold release took away and more, so the presenter is
+        // warm again and the clock towards the next release starts over.
+        cold = false;
+        idleSinceNanos = 0L;
         // The slots are about to be new images holding nothing.
         historySequence[0] = -1;
         historySequence[1] = -1;
+        warmUpPairs = WARM_UP_PAIRS;
         realFrames = 0;
         probed = false;
         imagesInitialised = false;
         resourceMultiplier = multiplier;
+        resourceFlowScale = LsfgConfig.flowScale();
+        flowScaleSeenAt = 0L;
 
         for (int slot = 0; slot < SLOTS; slot++) {
             if (glFinished[slot] == null) {
@@ -950,9 +1123,12 @@ public final class VulkanPresenter implements AutoCloseable {
                 generatedOutputs.add(VkImage2D.create(context, width, height, FrameImage.FORMAT));
                 composedOutputs.add(VkImage2D.create(context, width, height, FrameImage.FORMAT));
             }
+            // The variant is the compiled passes', never the setting's. The setting can change
+            // between compiling and building, and a graph laid out for performance passes
+            // over quality pipelines binds images where the shaders do not expect them.
             lsfgGraph = new LsfgGraph(
                     context, lsfgPipelines, history[0], history[1], generatedOutputs,
-                    LsfgConfig.flowScale(), LsfgConfig.performance(), LsfgConfig.hdr());
+                    resourceFlowScale, lsfgPipelines.performance(), lsfgPipelines.hdr());
             for (int parity = 0; parity < history.length; parity++) {
                 for (int i = 0; i < generatedFrames; i++) {
                     composites.add(CompositePass.create(
@@ -1014,8 +1190,13 @@ public final class VulkanPresenter implements AutoCloseable {
                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
             }
         }
-        recordCaptureCopies(stack, commandBuffer, history[job.historyIndex()],
-                job.worldCaptured(), job.captureSlot());
+        // Read once: a cold release on the render thread nulls the field, and although it
+        // waits for this worker to be idle first, a job holding a world only exists while
+        // the history does.
+        VkImage2D[] slots = history;
+        recordCaptureCopies(stack, commandBuffer,
+                slots == null ? null : slots[job.historyIndex()],
+                job.worldCaptured() && slots != null, job.captureSlot());
         // The copies are moving a full screen twice and the interpolation is what the
         // budget is meant to be for. Told apart here because they sit in the same command
         // buffer and the one bracket around both has been read as "the graph costs three
@@ -1032,6 +1213,7 @@ public final class VulkanPresenter implements AutoCloseable {
         for (int i = 0; i < wanted && i < timesteps.length; i++) {
             lsfgGraph.setTimestep(i, timesteps[i]);
         }
+        FrameMetrics.count("shared_stages");
         lsfgGraph.recordShared(commandBuffer, job.frameSequence());
         // The composite has to read the world this frame actually drew, which is the slot
         // the capture just went into, not a fixed one.
@@ -1039,6 +1221,7 @@ public final class VulkanPresenter implements AutoCloseable {
         if (job.maskOnly() && !maskComposites.isEmpty()) {
             // Only the classifier, into output zero, and nothing else: the picture is not
             // what is being looked at.
+            FrameMetrics.count("generated_stages");
             lsfgGraph.recordGenerated(commandBuffer, job.frameSequence(), 0);
             maskComposites.get(parity).record(commandBuffer, job.compositeStrength());
             generalBarrier(
@@ -1048,6 +1231,7 @@ public final class VulkanPresenter implements AutoCloseable {
             return;
         }
         for (int i = 0; i < wanted; i++) {
+            FrameMetrics.count("generated_stages");
             lsfgGraph.recordGenerated(commandBuffer, job.frameSequence(), i);
             // The composite reads what the generate pass has just written and declares it
             // with storageRead, so the pass emits that visibility barrier itself before it
@@ -1072,8 +1256,10 @@ public final class VulkanPresenter implements AutoCloseable {
                 .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).mipLevel(0)
                 .baseArrayLayer(0).layerCount(1));
         copy.get(0).imageOffset().set(0, 0, 0);
-        copy.get(0).imageExtent().set(world.width(), world.height(), 1);
-        if (copyWorld) {
+        // Sized from the real frame, which every set of resources has; the world slot is
+        // absent while cold.
+        copy.get(0).imageExtent().set(realFrame.width(), realFrame.height(), 1);
+        if (copyWorld && world != null) {
             vkCmdCopyBufferToImage(
                     commandBuffer, worldCapture[slot].buffer(), world.image(),
                     VK_IMAGE_LAYOUT_GENERAL, copy);
@@ -1081,7 +1267,10 @@ public final class VulkanPresenter implements AutoCloseable {
         vkCmdCopyBufferToImage(
                 commandBuffer, finalCapture[slot].buffer(), realFrame.image(),
                 VK_IMAGE_LAYOUT_GENERAL, copy);
-        for (long image : new long[]{world.image(), realFrame.image()}) {
+        long[] written = world == null
+                ? new long[]{realFrame.image()}
+                : new long[]{world.image(), realFrame.image()};
+        for (long image : written) {
             generalBarrier(
                     stack, commandBuffer, image,
                     VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -1251,8 +1440,10 @@ public final class VulkanPresenter implements AutoCloseable {
             return;
         }
         List<Long> images = new ArrayList<>();
-        for (VkImage2D image : history) {
-            images.add(image.image());
+        if (history != null) {
+            for (VkImage2D image : history) {
+                images.add(image.image());
+            }
         }
         for (VkImage2D image : generatedOutputs) {
             images.add(image.image());
@@ -1368,6 +1559,15 @@ public final class VulkanPresenter implements AutoCloseable {
     String requestDump(int frames, long delayNanos) {
         if (frameDump != null) {
             return "A frame dump is already running.";
+        }
+        // A dump exists to look at generated frames beside real ones. With generation
+        // switched off, released, or with nobody in the world, it would record real frames
+        // and be read as though it had caught the interpolation.
+        if (parked || cold) {
+            return "Frame generation is switched off, so there are no generated frames to record.";
+        }
+        if (viewState != ViewState.ACTIVE) {
+            return "Nothing is generated while a screen is open or the window is in the background.";
         }
         if (worldCapture[0] == null || lsfgGraph == null) {
             return "Nothing to dump yet - frame generation has not started.";
@@ -1500,8 +1700,6 @@ public final class VulkanPresenter implements AutoCloseable {
     private boolean stoodDown;
     /** When that happened, so the cost measurement that refused can be allowed to expire. */
     private long stoodDownAt;
-    /** Last idle sample, so coming back resets the pairing once rather than every frame. */
-    private boolean wasAway;
     /** Consecutive refusals, which lengthen the wait before the next attempt. */
     private int refusalsInARow;
     /**
@@ -1666,60 +1864,184 @@ public final class VulkanPresenter implements AutoCloseable {
         return generating;
     }
 
+    /** What the last frame said about who is looking. See {@link ViewState}. */
+    private ViewState viewState = ViewState.MENU;
+    /** When the presenter last became parked or hidden, or zero while it is neither. */
+    private long idleSinceNanos;
     /**
-     * The window is not being looked at. Give the card back.
+     * Pairs still to be interpolated without being shown, after the history went stale.
      * <p>
-     * This is not the engagement policy's stand-down. That one backs off for seconds to a
-     * minute because a heavy scene is still the same scene a moment later; a tab-out is
-     * undone the instant the window is focused again, and it must not inherit a minute of
-     * "generation is not worth it". Parking the render thread on a handoff slot while we
-     * are away would also hold the game to a worker that is not going to accept anything.
-     * <p>
-     * The takeover itself stays up. Tearing it down would recompile the interpolation out
-     * of Lossless.dll on the way back, which is the right hitch for exclusive fullscreen
-     * and the wrong one for alt-tab. A worker whose swapchain has already gone out of date
-     * is stopped, so minimising cannot start a new one every frame; a healthy one is left
-     * parked on an empty cell, where it costs a daemon thread and some images rather than
-     * any of the card.
+     * The graph carries history of its own besides the two source slots: a ring of flow
+     * estimates per pyramid level, three deep at the finest level and two at the rest,
+     * written one slot per pair in rotation. Refusing to interpolate across a gap protects
+     * the source slots and nothing else - the first generated frame after the gap is
+     * searched against flow from before it, which is a smear of a picture a minute old.
+     * Running the shared stage over three fresh pairs rewrites every slot of every ring,
+     * because a ring of three written in rotation is replaced by any three in a row; the
+     * frames of those pairs are presented one for one.
      */
-    private void enterIdle() {
-        cancelPendingClaim();
-        worldCaptured = false;
+    private int warmUpPairs = WARM_UP_PAIRS;
+    private static final int WARM_UP_PAIRS = 3;
+    /** When each history slot's world was captured, so a pair can be too far apart in time. */
+    private final long[] historyCapturedAt = new long[2];
+    /**
+     * The longest two captures may be apart and still be a pair.
+     * <p>
+     * Adjacent by count is not adjacent in time. A throttling mod drawing once a second, a
+     * stall while a chunk loads, a pause the game never reported: each leaves two frames
+     * next to each other in sequence with seconds between them, and the pairing test used
+     * to pass them. The same bound the pacer uses to decide a sample is not a frame time.
+     */
+    private static final long MAX_PAIR_GAP_NANOS = 250_000_000L;
+    /**
+     * How long parked or hidden before the interpolation's images are released.
+     * <p>
+     * Long enough that a glance at another window or a quick toggle keeps everything warm;
+     * short enough that the memory comes back while the player is still away. Chosen by
+     * the person playing, on 2026-09-14.
+     */
+    private static final long COLD_AFTER_NANOS = 10_000_000_000L;
+    /** How long a release waits for the worker to finish what it holds. */
+    private static final long QUIESCE_TIMEOUT_NANOS = 200_000_000L;
+
+    /**
+     * Takes this frame's view state, and does what changing into it asks for. Render thread,
+     * called from the capture and from the present, and cheap to call twice.
+     * <p>
+     * Leaving play stops generation without the policy's stand-down, which backs off for
+     * seconds to a minute because a heavy scene is still the same scene a moment later. A
+     * screen closing or a window refocused is undone at once, and must not inherit that.
+     * Coming back starts the pairing over, and after a stretch of not being looked at it
+     * also forgets the cadence: a throttling mod's one frame a second is not the rate the
+     * game is about to draw at.
+     */
+    ViewState observe(ViewState now) {
+        ViewState previous = viewState;
+        if (previous != now) {
+            viewState = now;
+            FrameMetrics.count("view_changes");
+            if (previous == ViewState.ACTIVE) {
+                suspendGeneration();
+            } else if (now == ViewState.ACTIVE) {
+                restartPairing(previous == ViewState.HIDDEN || previous == ViewState.UNFOCUSED);
+            }
+            // Screens open and close all the time and are not worth a line; the window
+            // going away and coming back is, since it explains a stretch of the log.
+            boolean away = now == ViewState.HIDDEN || now == ViewState.UNFOCUSED;
+            boolean wasAway = previous == ViewState.HIDDEN || previous == ViewState.UNFOCUSED;
+            if (away) {
+                LSFGMine.LOGGER.info(
+                        "Window {}; nothing is generated until it is in front again",
+                        now == ViewState.HIDDEN ? "hidden" : "in the background");
+            } else if (wasAway) {
+                LSFGMine.LOGGER.info("Window in front again");
+            }
+        }
+        tickIdle();
+        return now;
+    }
+
+    /** The state the last {@link #observe} saw. */
+    ViewState viewState() {
+        return viewState;
+    }
+
+    private void suspendGeneration() {
         generating = false;
-        if (reflex != null) {
-            reflex.setGenerating(false);
-        }
-        PresentThread thread = presentThread;
-        if (thread != null && (thread.outOfDate() || thread.failure() != null || !thread.alive())) {
-            stopPresentThread();
-        }
-        if (!wasAway) {
-            wasAway = true;
-            LSFGMine.LOGGER.info("Window unfocused or minimised; leaving presentation to OpenGL");
+        everEngaged = false;
+        conditionsHeldSince = 0L;
+        worldCaptured = false;
+        // Reflex is left believing generation runs. Telling it otherwise switches a
+        // configured sleep mode on for the length of a tab-out, and turning a sleep mode on
+        // or off asks for a new swapchain - one per alt-tab, for nothing.
+    }
+
+    private void restartPairing(boolean forgetCadence) {
+        historySequence[0] = -1;
+        historySequence[1] = -1;
+        warmUpPairs = WARM_UP_PAIRS;
+        if (forgetCadence) {
+            pacer.reset();
+            lastDrawnAt = 0L;
         }
     }
 
     /**
-     * The first frame back.
+     * Releases the interpolation's images once nobody has needed them for a while.
      * <p>
-     * The pair sitting in the history is from before the tab, and interpolating across that
-     * gap is a smear of whatever was on the screen a minute ago. The pacer has not seen a
-     * real frame in as long either, and a throttling mod's one frame a second must not
-     * become the cadence this one schedules against.
+     * Only the Vulkan images: the graph, its generated and composed outputs, and the two
+     * history slots - about three quarters of what the mod holds at 3440x1440. The final
+     * transport, the real frame, the semaphores and the swapchain stay, because those are
+     * what go on putting frames on the screen, and the swapchain is the window.
+     * <p>
+     * The world transport buffers stay as well, although nothing reads them while cold. An
+     * OpenGL semaphore wait already queued names those buffers, and freeing a buffer that a
+     * pending wait refers to is something neither specification describes. Forty megabytes
+     * is not worth a behaviour nobody can look up.
+     * <p>
+     * No worker is stopped. A hidden window cannot be given a new swapchain, so stopping the
+     * worker there would leave the window without one for as long as it stays hidden - the
+     * one arrangement known to lose it. The worker is quiesced instead: it takes no new job,
+     * finishes the one it holds, and the queue is waited idle before anything is freed.
      */
-    private void leaveIdle() {
-        wasAway = false;
+    private void tickIdle() {
+        boolean idle = parked || viewState == ViewState.HIDDEN;
+        long now = System.nanoTime();
+        if (!idle) {
+            idleSinceNanos = 0L;
+            if (cold) {
+                // Built again by the next beginFrame, which finds the history missing.
+                cold = false;
+                LSFGMine.LOGGER.info("Frame generation wanted again; rebuilding its images");
+            }
+            return;
+        }
+        if (idleSinceNanos == 0L) {
+            idleSinceNanos = now;
+            return;
+        }
+        if (cold || now - idleSinceNanos < COLD_AFTER_NANOS || !noStrandedWorker()) {
+            return;
+        }
+        if (lsfgGraph == null && history == null) {
+            cold = true;
+            return;
+        }
         cancelPendingClaim();
-        worldCaptured = false;
-        generating = false;
-        everEngaged = false;
-        conditionsHeldSince = 0L;
-        historySequence[0] = -1;
-        historySequence[1] = -1;
-        realFrames = 0;
-        pacer.reset();
-        lastDrawnAt = 0L;
-        LSFGMine.LOGGER.info("Window focused; frame generation can engage again");
+        PresentThread thread = presentThread;
+        if (thread != null && !thread.quiesce(QUIESCE_TIMEOUT_NANOS)) {
+            // Busy for longer than a frame ever is. Asked again on the next one.
+            return;
+        }
+        try {
+            long before = VkImage2D.residentBytes();
+            if (frameDump != null) {
+                frameDump.close();
+                frameDump = null;
+            }
+            destroyFrameGeneration();
+            if (history != null) {
+                for (VkImage2D image : history) {
+                    image.close();
+                }
+                history = null;
+            }
+            historySequence[0] = -1;
+            historySequence[1] = -1;
+            worldCaptured = false;
+            generating = false;
+            everEngaged = false;
+            cold = true;
+            LSFGMine.LOGGER.info(
+                    "Frame generation unused for {} seconds; released {} MB of its images and "
+                            + "kept the window",
+                    COLD_AFTER_NANOS / 1_000_000_000L,
+                    (before - VkImage2D.residentBytes()) / (1024 * 1024));
+        } finally {
+            if (thread != null) {
+                thread.resumeAccepting();
+            }
+        }
     }
 
     /**
@@ -1776,10 +2098,13 @@ public final class VulkanPresenter implements AutoCloseable {
             return;
         }
         declineReportAt = now + 1_000_000_000L;
-        LSFGMine.LOGGER.info(
-                "Leaving the frame to OpenGL: {} (generating={}, stoodDown={}, graph={}, "
-                        + "captureSlot={}, worldCaptured={})",
-                reason, generating, stoodDown, lsfgGraph != null, captureSlot, worldCaptured);
+        FrameMetrics.count("declined_frames");
+        if (LsfgConfig.debugMetrics()) {
+            LSFGMine.LOGGER.info(
+                    "Frame declined: {} (generating={}, stoodDown={}, graph={}, "
+                            + "captureSlot={}, worldCaptured={})",
+                    reason, generating, stoodDown, lsfgGraph != null, captureSlot, worldCaptured);
+        }
     }
 
     private long declineReportAt;
@@ -1794,7 +2119,12 @@ public final class VulkanPresenter implements AutoCloseable {
             }
             return false;
         }
-        if (lsfgGraph == null) {
+        // Asked before the policy as well, and for the same reason: nobody is watching the
+        // world, which is not the policy's question. Letting the policy go on deciding
+        // while a screen is open kept generation engaged behind an inventory, which spent
+        // the whole graph on frames the composite then replaced with the real one, and kept
+        // the render thread waiting for a handoff slot on frames that had nothing to hand.
+        if (observe(ViewState.read()) != ViewState.ACTIVE || lsfgGraph == null) {
             return false;
         }
         // The policy is asked here, and this is the only place it can be asked from.
@@ -1912,6 +2242,14 @@ public final class VulkanPresenter implements AutoCloseable {
         if (reflex == null) {
             return;
         }
+        if (viewState == ViewState.HIDDEN) {
+            // Nothing is presented while hidden, so a driver asked to pace frame starts to
+            // presents has nothing to pace against and answers every sleep with its timeout:
+            // a tenth of a second per frame, spent on a window nobody can see. An id of zero
+            // keeps every marker of this frame silent as well.
+            framePresentId = 0L;
+            return;
+        }
         framePresentId = reflex.beginFrame();
         if (reflex.consumeSwapchainRebuild()) {
             // Latency mode is declared when a swapchain is created and cannot be changed
@@ -1990,6 +2328,53 @@ public final class VulkanPresenter implements AutoCloseable {
         ratioSamples = Math.min(ratioSamples + 1, 8);
     }
 
+    /**
+     * What the mod's own allocations hold, by what they are for.
+     * <p>
+     * The one figure logged at build time counts images only, so the transport buffers and
+     * the swapchain were never in it, and it could not say which part a cold release gives
+     * back. These are allocation sizes: the swapchain images belong to the driver and are
+     * not here, nor are shaders and descriptors. Read from the present thread while the
+     * render thread owns these fields; a report torn across a rebuild is a wrong log line
+     * for one second, not a wrong frame.
+     */
+    String memoryGroups() {
+        long world = 0L;
+        long finished = 0L;
+        for (int slot = 0; slot < SLOTS; slot++) {
+            InteropBuffer worldBuffer = worldCapture[slot];
+            InteropBuffer finalBuffer = finalCapture[slot];
+            world += worldBuffer == null ? 0L : worldBuffer.size();
+            finished += finalBuffer == null ? 0L : finalBuffer.size();
+        }
+        VkImage2D[] slots = history;
+        long histories = 0L;
+        if (slots != null) {
+            for (VkImage2D image : slots) {
+                histories += image.memoryBytes();
+            }
+        }
+        VkImage2D real = realFrame;
+        LsfgGraph graph = lsfgGraph;
+        return String.format(
+                ", memory MB: world transport %d, final transport %d, real %d, history %d, "
+                        + "graph %d, generated %d, composed %d%s",
+                world >> 20, finished >> 20, real == null ? 0L : real.memoryBytes() >> 20,
+                histories >> 20, graph == null ? 0L : graph.memoryBytes() >> 20,
+                sumMemory(generatedOutputs) >> 20, sumMemory(composedOutputs) >> 20,
+                cold ? " (cold)" : "");
+    }
+
+    private static long sumMemory(List<VkImage2D> images) {
+        long total = 0L;
+        // Copied first and null-checked: the render thread may be clearing the list while
+        // this reads it, and a report is not worth a lock on the frame path.
+        for (VkImage2D image : images.toArray(new VkImage2D[0])) {
+            total += image == null ? 0L : image.memoryBytes();
+        }
+        return total;
+    }
+
     /** Once a second, and only while something is actually being offered. */
     private void reportRenderThreadWaits() {
         long now = System.nanoTime();
@@ -2001,16 +2386,18 @@ public final class VulkanPresenter implements AutoCloseable {
             return;
         }
         threadReportAt = now + 1_000_000_000L;
-        LSFGMine.LOGGER.info(
-                "Render thread: {} frames offered, {} refused a slot, waited {} ms total "
-                        + "over {} waits, {} ms worst, held for a slot {} times, {} ms "
-                        + "total ({} ms worst); the game drew every {} ms on average, "
-                        + "{} shortest, {} longest",
-                framesOffered, claimsRefused, awaitNanos / 1.0e6, awaitCount,
-                awaitWorst / 1.0e6, slotWaitCount, slotWaitNanos / 1.0e6,
-                slotWaitWorst / 1.0e6,
-                drawCount == 0 ? 0.0 : drawTotal / (double) drawCount / 1.0e6,
-                drawMin == Long.MAX_VALUE ? 0.0 : drawMin / 1.0e6, drawMax / 1.0e6);
+        if (LsfgConfig.debugMetrics()) {
+            LSFGMine.LOGGER.info(
+                    "Render thread: {} frames offered, {} refused a slot, waited {} ms total "
+                            + "over {} waits, {} ms worst, held for a slot {} times, {} ms "
+                            + "total ({} ms worst); the game drew every {} ms on average, "
+                            + "{} shortest, {} longest",
+                    framesOffered, claimsRefused, awaitNanos / 1.0e6, awaitCount,
+                    awaitWorst / 1.0e6, slotWaitCount, slotWaitNanos / 1.0e6,
+                    slotWaitWorst / 1.0e6,
+                    drawCount == 0 ? 0.0 : drawTotal / (double) drawCount / 1.0e6,
+                    drawMin == Long.MAX_VALUE ? 0.0 : drawMin / 1.0e6, drawMax / 1.0e6);
+        }
         drawMin = Long.MAX_VALUE;
         drawMax = 0L;
         drawTotal = 0L;
@@ -2034,6 +2421,7 @@ public final class VulkanPresenter implements AutoCloseable {
     }
 
     void noteSwapchainRebuild() {
+        windowClaimed = true;
         swapchainRebuilds.incrementAndGet();
     }
 

@@ -185,6 +185,11 @@ public final class VkImage2D implements AutoCloseable {
         }
     }
 
+    /** What this image's allocation took from the device, the unit memory reports add up. */
+    public long memoryBytes() {
+        return memoryBytes;
+    }
+
     public long image() {
         return image;
     }

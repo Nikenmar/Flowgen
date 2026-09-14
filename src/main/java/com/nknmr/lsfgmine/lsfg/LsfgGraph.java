@@ -212,6 +212,15 @@ public final class LsfgGraph implements AutoCloseable {
         };
     }
 
+    /** Device memory held by the graph's own images, pyramid and flow history included. */
+    public long memoryBytes() {
+        long total = 0L;
+        for (VkImage2D image : images) {
+            total += image.memoryBytes();
+        }
+        return total;
+    }
+
     /**
      * Every image the graph owns.
      * <p>
