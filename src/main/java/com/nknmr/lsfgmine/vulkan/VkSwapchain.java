@@ -67,6 +67,18 @@ public final class VkSwapchain implements AutoCloseable {
     /** Returned when a bounded acquire found no image in time, which is not a fault. */
     public static final int TIMEOUT = -2;
 
+    /** Returned by {@link #presentStatus} when the present succeeded cleanly. */
+    public static final int PRESENT_OK = 0;
+
+    /**
+     * Returned by {@link #presentStatus} when the driver accepted the frame but flagged the
+     * chain suboptimal (common transiently on Windows/DWM during focus/alt-tab transitions).
+     */
+    public static final int PRESENT_SUBOPTIMAL = 1;
+
+    /** Returned by {@link #presentStatus} when the chain is out of date and must be rebuilt. */
+    public static final int PRESENT_OUT_OF_DATE = 2;
+
     /** Whether the details have already reached the log once this session. */
     private static boolean reported;
 
@@ -130,6 +142,42 @@ public final class VkSwapchain implements AutoCloseable {
     }
 
     /**
+     * Checks whether the surface currently reports a non-zero drawable extent.
+     * <p>
+     * Used before retiring an existing swapchain via {@code oldSwapchain}: per the Vulkan
+     * specification, passing {@code oldSwapchain} retires it even if creation fails, so we
+     * never start a rebuild while the window is minimised or zero-sized.
+     */
+    public static boolean hasDrawableExtent(VkContext context, long surface) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkSurfaceCapabilitiesKHR capabilities = VkSurfaceCapabilitiesKHR.malloc(stack);
+            int result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+                    context.physicalDevice(), surface, capabilities);
+            if (result != VK_SUCCESS) {
+                return false;
+            }
+            VkExtent2D extent = capabilities.currentExtent();
+            int width = extent.width();
+            int height = extent.height();
+            return width > 0 && height > 0 && width != 0xFFFFFFFF && height != 0xFFFFFFFF;
+        }
+    }
+
+    /** Whether the surface's current extent still matches this swapchain's extent. */
+    public boolean extentMatchesSurface() {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkSurfaceCapabilitiesKHR capabilities = VkSurfaceCapabilitiesKHR.malloc(stack);
+            int result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+                    context.physicalDevice(), surface, capabilities);
+            if (result != VK_SUCCESS) {
+                return false;
+            }
+            VkExtent2D extent = capabilities.currentExtent();
+            return extent.width() == width && extent.height() == height;
+        }
+    }
+
+    /**
      * As above, but says whether presents are being metered by the mod itself.
      * <p>
      * A paced chain requires MAILBOX when vsync is on and IMMEDIATE when it is off. If the
@@ -143,6 +191,24 @@ public final class VkSwapchain implements AutoCloseable {
             int extraImages,
             boolean paced
     ) {
+        return create(context, surface, vsync, extraImages, paced, 0L);
+    }
+
+    /**
+     * Creates a swapchain sized to the surface, optionally retiring {@code oldSwapchain}
+     * in place so the Win32 HWND never drops to zero swapchains between rebuilds.
+     * <p>
+     * Returns {@code null} when the surface currently has no drawable area; in that case
+     * {@code vkCreateSwapchainKHR} is never called and {@code oldSwapchain} is NOT retired.
+     */
+    public static VkSwapchain create(
+            VkContext context,
+            long surface,
+            boolean vsync,
+            int extraImages,
+            boolean paced,
+            long oldSwapchain
+    ) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkSurfaceCapabilitiesKHR capabilities = VkSurfaceCapabilitiesKHR.malloc(stack);
             VkUtil.check(
@@ -153,7 +219,7 @@ public final class VkSwapchain implements AutoCloseable {
             VkExtent2D extent = capabilities.currentExtent();
             int width = extent.width();
             int height = extent.height();
-            if (width == 0 || height == 0 || width == 0xFFFFFFFF) {
+            if (width == 0 || height == 0 || width == 0xFFFFFFFF || height == 0xFFFFFFFF) {
                 return null;
             }
 
@@ -208,7 +274,7 @@ public final class VkSwapchain implements AutoCloseable {
                     .compositeAlpha(chooseCompositeAlpha(capabilities))
                     .presentMode(presentMode)
                     .clipped(true)
-                    .oldSwapchain(0L);
+                    .oldSwapchain(oldSwapchain);
             createInfo.imageExtent().width(width).height(height);
 
             LongBuffer pSwapchain = stack.mallocLong(1);
@@ -234,17 +300,17 @@ public final class VkSwapchain implements AutoCloseable {
             if (reported) {
                 LSFGMine.LOGGER.debug(
                         "Vulkan swapchain: {}x{}, images={}, presentMode={}, vsync={}, "
-                                + "pacedRequested={}, paced={}",
+                                + "pacedRequested={}, paced={}, displaySynced={}, inPlace={}",
                         width, height, images.length, presentModeName(presentMode), vsync,
-                        paced, pacingAvailable
+                        paced, pacingAvailable, displaySynced, oldSwapchain != 0L
                 );
             } else {
                 reported = true;
                 LSFGMine.LOGGER.info(
                         "Vulkan swapchain: {}x{}, images={}, presentMode={}, vsync={}, "
-                                + "pacedRequested={}, paced={}",
+                                + "pacedRequested={}, paced={}, displaySynced={}",
                         width, height, images.length, presentModeName(presentMode), vsync,
-                        paced, pacingAvailable
+                        paced, pacingAvailable, displaySynced
                 );
             }
             // Not a complaint when FIFO was the point. Display sync asks for it on
@@ -464,12 +530,22 @@ public final class VkSwapchain implements AutoCloseable {
 
     /**
      * Presents, and tells the driver which frame this was.
+     *
+     * @return {@code false} when the chain is out of date or suboptimal
+     */
+    public boolean present(int imageIndex, long waitSemaphore, long presentId) {
+        return presentStatus(imageIndex, waitSemaphore, presentId) == PRESENT_OK;
+    }
+
+    /**
+     * Presents one image and separates {@link #PRESENT_SUBOPTIMAL} (image was accepted and
+     * shown) from {@link #PRESENT_OUT_OF_DATE} (image was rejected and rebuild is required).
      * <p>
      * The id is what ties a present back to the markers raised for the same frame, so
      * Reflex is measuring one frame's journey rather than an average of several. Zero means
      * no id, which is what a device without the extension gets.
      */
-    public boolean present(int imageIndex, long waitSemaphore, long presentId) {
+    public int presentStatus(int imageIndex, long waitSemaphore, long presentId) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             long presentIdInfo = 0L;
             // And an id only where the driver is tracking them. A present id on a
@@ -496,11 +572,14 @@ public final class VkSwapchain implements AutoCloseable {
                     .pImageIndices(stack.ints(imageIndex));
 
             int result = vkQueuePresentKHR(context.queue(), presentInfo);
-            if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) {
-                return false;
+            if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+                return PRESENT_OUT_OF_DATE;
+            }
+            if (result == VK_SUBOPTIMAL_KHR) {
+                return PRESENT_SUBOPTIMAL;
             }
             VkUtil.check(result, "vkQueuePresentKHR");
-            return true;
+            return PRESENT_OK;
         }
     }
 
@@ -552,6 +631,14 @@ public final class VkSwapchain implements AutoCloseable {
 
     public long surface() {
         return surface;
+    }
+
+    /**
+     * Whether latency mode was declared when this chain was created. The low-latency calls
+     * are only ever made against a chain that says yes.
+     */
+    public boolean latencyEnabled() {
+        return latencyEnabled;
     }
 
     @Override

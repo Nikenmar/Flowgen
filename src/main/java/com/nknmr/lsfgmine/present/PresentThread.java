@@ -81,10 +81,11 @@ final class PresentThread implements AutoCloseable {
     private final VulkanPresenter owner;
     private final VkContext context;
     private final long surface;
-    private final long epoch;
-    private final boolean vsync;
-    private final boolean requestPacing;
-    private final int multiplier;
+    private volatile long epoch;
+    private volatile boolean targetVsync;
+    private volatile boolean targetRequestPacing;
+    private volatile int targetMultiplier;
+    private boolean activeRequestPacing;
     private final boolean captures;
     private final AtomicReference<PresentJob> cell = new AtomicReference<>();
     private final AtomicBoolean claimed = new AtomicBoolean();
@@ -93,21 +94,34 @@ final class PresentThread implements AutoCloseable {
     private volatile boolean accepting;
     private volatile boolean ready;
     private volatile boolean stopping;
+    private volatile boolean quiesced;
     private volatile boolean outOfDate;
+    private volatile boolean swapchainRebuildRequested;
+    private volatile String swapchainRebuildReason;
+    private volatile long swapchainRetryAtNanos;
     private volatile Throwable failure;
     /** Whether this worker ever held a swapchain, as opposed to finding the window at 0x0. */
     private volatile boolean hadSwapchain;
     /** Set once initialise has returned, however it returned. */
     private volatile boolean initialised;
     /**
-     * Raised before the worker looks in the cell and lowered only when it holds nothing.
-     * Between the two it may be recording or submitting, which is what a quiesce waits out.
+     * Raised before the worker checks {@link #quiesced} or touches Vulkan, and lowered
+     * only when it is idle between jobs. Paired with {@link #quiesced} (Dekker protocol)
+     * so {@link #quiesce} can safely take over the queue/pool without stopping this thread.
      */
     private volatile boolean busy;
 
-    private VkSwapchain swapchain;
+    private static final int SUBOPTIMAL_REBUILD_THRESHOLD = 16;
+    private static final long WINDOW_BUSY_RETRY_NANOS = 3_000_000_000L;
+
+    private volatile VkSwapchain swapchain;
     private FrameRing frameRing;
     private TimelineSemaphore timeline;
+    private int consecutiveSuboptimal;
+    /** Frames shown and rendered strictly inside interpolated batches in the current report second. */
+    private long windowGenShown;
+    private long windowGenRendered;
+    private boolean currentBatchGenerating;
     /**
      * Two command buffers in rotation, for the same reason there are two capture sets.
      * <p>
@@ -182,9 +196,10 @@ final class PresentThread implements AutoCloseable {
         this.context = context;
         this.surface = surface;
         this.epoch = epoch;
-        this.vsync = vsync;
-        this.requestPacing = requestPacing;
-        this.multiplier = Math.max(1, multiplier);
+        this.targetVsync = vsync;
+        this.targetRequestPacing = requestPacing;
+        this.targetMultiplier = Math.max(1, multiplier);
+        this.activeRequestPacing = requestPacing;
         this.captures = captures;
         thread = new Thread(this::run, "lsfgmine-present");
         thread.setDaemon(true);
@@ -260,6 +275,68 @@ final class PresentThread implements AutoCloseable {
         return thread.isAlive();
     }
 
+    /** Whether spinning for a handoff slot has a reasonable chance of succeeding soon. */
+    boolean canAcceptSoon() {
+        return thread.isAlive() && failure == null && !stopping && !quiesced
+                && !swapchainRebuildRequested && swapchain != null && !owner.isWindowHidden();
+    }
+
+    /** Whether the current live swapchain already has enough images for {@code requested}. */
+    boolean supportsMultiplier(int requested) {
+        VkSwapchain active = swapchain;
+        if (active == null) {
+            return false;
+        }
+        int available = Math.max(1, active.imageCount() - active.surfaceMinImageCount());
+        return available >= Math.max(1, requested);
+    }
+
+    /**
+     * Requests an in-place swapchain rebuild on this worker (using {@code oldSwapchain})
+     * without killing the thread or tearing down capture/graph resources.
+     */
+    void requestSwapchainRebuild(
+            boolean newVsync, boolean newRequestPacing, int newMultiplier, String reason) {
+        targetVsync = newVsync;
+        targetRequestPacing = newRequestPacing;
+        targetMultiplier = Math.max(1, newMultiplier);
+        swapchainRebuildReason = reason;
+        // Explicit state change (resize/F11/setting toggle) cancels any busy backoff.
+        swapchainRetryAtNanos = 0L;
+        swapchainRebuildRequested = true;
+        accepting = false;
+        LockSupport.unpark(thread);
+    }
+
+    /** Wakes the worker when the window becomes visible again while a rebuild is pending. */
+    void wakeIfWaiting() {
+        if (swapchainRebuildRequested || swapchain == null) {
+            LockSupport.unpark(thread);
+        }
+    }
+
+    /** Updates the capture epoch while the worker is quiesced. */
+    void setEpoch(long newEpoch) {
+        this.epoch = newEpoch;
+        resetTimersForGraphChange();
+        previousRealTarget = 0L;
+        lastPresentNanos = 0L;
+    }
+
+    /** Clears pending GPU timestamp queries and pacing anchor after an in-place graph rebuild. */
+    void resetTimersForGraphChange() {
+        java.util.Arrays.fill(queryPending, false);
+        windowGenShown = 0L;
+        windowGenRendered = 0L;
+    }
+
+    private void markSwapchainOutOfDate(String reason) {
+        outOfDate = true;
+        swapchainRebuildReason = reason;
+        swapchainRebuildRequested = true;
+        accepting = false;
+    }
+
     private void run() {
         try {
             try {
@@ -281,15 +358,6 @@ final class PresentThread implements AutoCloseable {
     }
 
     private void initialise() {
-        swapchain = VkSwapchain.create(
-                context, surface, vsync, Math.max(0, multiplier - 1), requestPacing);
-        if (swapchain == null) {
-            outOfDate = true;
-            return;
-        }
-        hadSwapchain = true;
-        owner.bindReflex(swapchain.handle());
-        frameRing = new FrameRing(context, Math.max(1, swapchain.imageCount()));
         if (captures) {
             // The timeline is what orders the one compute submission against the blits that
             // read it, and what keeps its command buffer from being reset while still in
@@ -309,38 +377,172 @@ final class PresentThread implements AutoCloseable {
             createGraphTimer();
             owner.initialiseOwnedImages();
         }
-        effectiveMultiplier = Math.min(
-                multiplier,
-                Math.max(1, swapchain.imageCount() - swapchain.surfaceMinImageCount()));
-        owner.noteSwapchainRebuild();
         shownAtReport = owner.shownTotal();
         renderedAtReport = owner.renderedTotal();
         droppedAtReport = owner.droppedTotal();
-        rebuildsAtReport = owner.rebuildTotal() - 1L;
+        rebuildsAtReport = owner.rebuildTotal();
         reportAtNanos = System.nanoTime() + 1_000_000_000L;
-        accepting = true;
-        ready = true;
+        swapchainRebuildReason = "initial";
+        swapchainRebuildRequested = true;
+        tryRebuildSwapchainInPlace();
     }
 
     private void loop() throws Throwable {
         while (!stopping) {
-            // Busy goes up before the cell is read, so there is no instant at which a job
-            // has left the cell and the worker still looks idle.
+            // Dekker protocol with quiesce(): worker raises busy BEFORE checking quiesced;
+            // quiesce() raises quiesced BEFORE checking busy.
             busy = true;
-            PresentJob job = cell.getAndSet(null);
-            if (job == null) {
+            if (stopping) {
                 busy = false;
-                // A permit left by an unpark that raced this check returns at once, so a
-                // commit landing between the read and the park is never slept through.
+                break;
+            }
+            if (quiesced) {
+                PresentJob pending = cell.getAndSet(null);
+                try {
+                    if (pending != null && !pending.solidColour()) {
+                        drainInterop(pending.captureSlot());
+                    }
+                } finally {
+                    busy = false;
+                }
                 LockSupport.parkNanos(IDLE_PARK_NANOS);
                 continue;
             }
             try {
+                if (swapchainRebuildRequested || swapchain == null) {
+                    PresentJob pending = cell.getAndSet(null);
+                    if (pending != null && !pending.solidColour()) {
+                        drainInterop(pending.captureSlot());
+                    }
+                    if (!tryRebuildSwapchainInPlace()) {
+                        busy = false;
+                        LockSupport.parkNanos(IDLE_PARK_NANOS);
+                        continue;
+                    }
+                }
+                PresentJob job = cell.getAndSet(null);
+                if (job == null) {
+                    busy = false;
+                    // A permit left by an unpark that raced this check returns at once, so a
+                    // commit landing between the read and the park is never slept through.
+                    LockSupport.parkNanos(IDLE_PARK_NANOS);
+                    continue;
+                }
                 consume(job);
             } finally {
                 busy = false;
             }
         }
+    }
+
+    /**
+     * Rebuilds the swapchain in place on this worker, passing {@code oldSwapchain} so the
+     * Win32 HWND never drops to zero swapchains while visible. Refuses to destroy or retire
+     * the existing chain while the window is hidden or zero-sized.
+     *
+     * @return whether a usable swapchain is now active and ready to accept frames
+     */
+    private boolean tryRebuildSwapchainInPlace() {
+        if (owner.isWindowHidden()) {
+            return false;
+        }
+        long now = System.nanoTime();
+        if (now < swapchainRetryAtNanos) {
+            return false;
+        }
+        if (!VkSwapchain.hasDrawableExtent(context, surface)) {
+            return false;
+        }
+        VkSwapchain old = swapchain;
+        boolean wantedVsync = targetVsync;
+        boolean wantedPacing = targetRequestPacing;
+        int wantedMultiplier = targetMultiplier;
+        String reason = swapchainRebuildReason;
+
+        if (old != null) {
+            LSFGMine.LOGGER.info(
+                    "Rebuilding swapchain in place ({}): vsync={}, paced={}, multiplier={}",
+                    reason == null ? "requested" : reason,
+                    wantedVsync, wantedPacing, wantedMultiplier);
+            VkUtil.check(vkDeviceWaitIdle(context.device()), "vkDeviceWaitIdle (swapchain rebuild)");
+            // Unbind Reflex BEFORE vkCreateSwapchainKHR retires oldSwapchain, so the render
+            // thread cannot issue a low-latency call against a retired/destroyed handle.
+            owner.unbindReflex(old.handle());
+        }
+
+        long oldHandle = old == null ? 0L : old.handle();
+        VkSwapchain created;
+        try {
+            created = VkSwapchain.create(
+                    context, surface, wantedVsync, Math.max(0, wantedMultiplier - 1),
+                    wantedPacing, oldHandle);
+        } catch (Throwable throwable) {
+            // Per the Vulkan spec, oldSwapchain is retired even when vkCreateSwapchainKHR fails.
+            if (old != null) {
+                old.close();
+                swapchain = null;
+            }
+            if (frameRing != null) {
+                frameRing.close();
+                frameRing = null;
+            }
+            if (VkUtil.causedBy(
+                    throwable, org.lwjgl.vulkan.KHRSurface.VK_ERROR_NATIVE_WINDOW_IN_USE_KHR)) {
+                LSFGMine.LOGGER.warn(
+                        "Swapchain creation refused (VK_ERROR_NATIVE_WINDOW_IN_USE_KHR); "
+                                + "retrying in {} s without rebuilding capture/graph",
+                        WINDOW_BUSY_RETRY_NANOS / 1_000_000_000L);
+                swapchainRetryAtNanos = System.nanoTime() + WINDOW_BUSY_RETRY_NANOS;
+                swapchainRebuildRequested = true;
+                accepting = false;
+                return false;
+            }
+            throw throwable;
+        }
+
+        if (created == null) {
+            // Surface extent collapsed to 0x0 before vkCreateSwapchainKHR ran; oldSwapchain
+            // was NOT retired and stays alive until the window is visible again.
+            if (old != null) {
+                owner.bindReflex(old.handle(), old.latencyEnabled());
+            }
+            return false;
+        }
+
+        if (old != null) {
+            old.close();
+        }
+        if (frameRing != null) {
+            frameRing.close();
+            frameRing = null;
+        }
+        swapchain = created;
+        hadSwapchain = true;
+        outOfDate = false;
+        consecutiveSuboptimal = 0;
+        swapchainRetryAtNanos = 0L;
+        activeRequestPacing = wantedPacing;
+        owner.bindReflex(swapchain.handle(), swapchain.latencyEnabled());
+        frameRing = new FrameRing(context, Math.max(1, swapchain.imageCount()));
+        effectiveMultiplier = Math.min(
+                wantedMultiplier,
+                Math.max(1, swapchain.imageCount() - swapchain.surfaceMinImageCount()));
+        previousRealTarget = 0L;
+        lastPresentNanos = 0L;
+        owner.noteSwapchainRebuild();
+
+        boolean superseded = targetVsync != wantedVsync
+                || targetRequestPacing != wantedPacing
+                || targetMultiplier != wantedMultiplier
+                || !java.util.Objects.equals(swapchainRebuildReason, reason);
+        if (!superseded) {
+            swapchainRebuildRequested = false;
+            swapchainRebuildReason = null;
+            ready = true;
+            accepting = !quiesced && !stopping && failure == null;
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -351,11 +553,13 @@ final class PresentThread implements AutoCloseable {
      * <p>
      * Only the render thread commits, so once it is the one asking, nothing new can arrive
      * while it waits. The queue wait is made from the render thread, which is sound only
-     * because the worker is between jobs and so is not touching the queue itself.
+     * because the worker is parked under {@link #quiesced} and so is not touching the queue
+     * or command pool itself.
      *
      * @return whether the worker is idle; false leaves it accepting again
      */
     boolean quiesce(long timeoutNanos) {
+        quiesced = true;
         accepting = false;
         long giveUpAt = System.nanoTime() + timeoutNanos;
         while (thread.isAlive() && (!initialised || busy || claimed.get() || cell.get() != null)) {
@@ -377,9 +581,11 @@ final class PresentThread implements AutoCloseable {
 
     /** Takes jobs again after {@link #quiesce}, unless something since has ruled that out. */
     void resumeAccepting() {
-        if (ready && !outOfDate && failure == null && !stopping) {
+        quiesced = false;
+        if (ready && !swapchainRebuildRequested && swapchain != null && failure == null && !stopping) {
             accepting = true;
         }
+        LockSupport.unpark(thread);
     }
 
     private void consume(PresentJob job) throws Throwable {
@@ -394,7 +600,7 @@ final class PresentThread implements AutoCloseable {
         lastOutputStep = job.stepNanos();
         lastPeriod = job.periodNanos();
         lastInterpolate = job.interpolate();
-        lastPaced = requestPacing && (swapchain.paced() || swapchain.displaySynced());
+        lastPaced = activeRequestPacing && (swapchain.paced() || swapchain.displaySynced());
         lastTimestep = job.timesteps().length > 0 ? job.timesteps()[0] : 1.0f;
         boolean submitted = false;
         try {
@@ -405,7 +611,7 @@ final class PresentThread implements AutoCloseable {
             if (job.reportProbe()) {
                 owner.reportProbe();
             }
-            int reportMultiplier = requestPacing && job.interpolate()
+            int reportMultiplier = activeRequestPacing && job.interpolate()
                     && (swapchain.paced() || swapchain.displaySynced())
                     ? effectiveMultiplier : 1;
             long reportStep = Math.max(
@@ -524,10 +730,14 @@ final class PresentThread implements AutoCloseable {
         // Whether a rendered frame may carry a whole batch, and separately whether this
         // thread is the one spacing it. Under display sync the batch goes out back to back
         // and the panel does the spacing.
-        boolean batched = requestPacing && job.interpolate()
+        boolean batched = activeRequestPacing && job.interpolate()
                 && (swapchain.paced() || swapchain.displaySynced());
         boolean paced = batched && swapchain.paced();
         int outputs = batched ? Math.max(1, Math.min(effectiveMultiplier, job.generatedCount() + 1)) : 1;
+        currentBatchGenerating = batched && outputs > 1;
+        if (currentBatchGenerating) {
+            windowGenRendered++;
+        }
         // The output interval as the clock planned it. Rescaling it by the multiplier and
         // the number of outputs is a leftover from when the ratio was a whole number: with
         // one output it doubles the interval, and it disagrees with the clock the offsets
@@ -746,8 +956,7 @@ final class PresentThread implements AutoCloseable {
                                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT));
             } else {
                 submit.waitSemaphoreCount(1)
-                        .waitSemaphoreCount(1)
-                    .pWaitSemaphores(stack.longs(frame.imageAvailable()))
+                        .pWaitSemaphores(stack.longs(frame.imageAvailable()))
                         .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_TRANSFER_BIT));
             }
             VkUtil.check(vkResetFences(context.device(), frame.fence()), "vkResetFences");
@@ -765,6 +974,7 @@ final class PresentThread implements AutoCloseable {
     }
 
     private void presentSolid(PresentJob job) {
+        currentBatchGenerating = false;
         FrameRing.FrameSync frame = frameRing.current();
         long fenceStarted = System.nanoTime();
         if (!waitForFrame(frame)) {
@@ -784,6 +994,7 @@ final class PresentThread implements AutoCloseable {
             VkUtil.check(vkEndCommandBuffer(frame.commandBuffer()), "vkEndCommandBuffer");
             VkSubmitInfo submit = VkSubmitInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
+                    .waitSemaphoreCount(1)
                     .pWaitSemaphores(stack.longs(frame.imageAvailable()))
                     .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_TRANSFER_BIT))
                     .pCommandBuffers(stack.pointers(frame.commandBuffer()))
@@ -849,8 +1060,7 @@ final class PresentThread implements AutoCloseable {
                 continue;
             }
             if (imageIndex == VkSwapchain.OUT_OF_DATE) {
-                outOfDate = true;
-                accepting = false;
+                markSwapchainOutOfDate("acquire out of date");
                 return -1;
             }
             return imageIndex;
@@ -878,17 +1088,29 @@ final class PresentThread implements AutoCloseable {
                     : NvLowLatency.MARKER_PRESENT_START);
         }
         long started = System.nanoTime();
-        boolean ok = swapchain.present(imageIndex, semaphore, presentId);
+        int status = swapchain.presentStatus(imageIndex, semaphore, presentId);
         FrameMetrics.time("present_cpu", System.nanoTime() - started);
         if (reflex != null && presentId != 0L) {
             reflex.mark(presentId, generated
                     ? NvLowLatency.MARKER_OUT_OF_BAND_PRESENT_END
                     : NvLowLatency.MARKER_PRESENT_END);
         }
-        if (!ok) {
-            outOfDate = true;
-            accepting = false;
+        if (status == VkSwapchain.PRESENT_OUT_OF_DATE) {
+            markSwapchainOutOfDate("present out of date");
             return false;
+        }
+        if (status == VkSwapchain.PRESENT_SUBOPTIMAL) {
+            consecutiveSuboptimal++;
+            // Transient VK_SUBOPTIMAL_KHR is routine on Windows/DWM during alt-tab and
+            // focus transitions. The image was accepted and shown; only trigger an in-place
+            // rebuild when the extent actually changed or suboptimal persists while visible.
+            if (!owner.isWindowHidden()
+                    && (!swapchain.extentMatchesSurface()
+                            || consecutiveSuboptimal >= SUBOPTIMAL_REBUILD_THRESHOLD)) {
+                markSwapchainOutOfDate("present suboptimal");
+            }
+        } else {
+            consecutiveSuboptimal = 0;
         }
         long now = System.nanoTime();
         if (lastPresentNanos != 0L) {
@@ -898,6 +1120,9 @@ final class PresentThread implements AutoCloseable {
         }
         lastPresentNanos = now;
         FrameMetrics.count(generated ? "generated_presents" : "real_presents");
+        if (currentBatchGenerating) {
+            windowGenShown++;
+        }
         owner.noteShownFrame();
         return true;
     }
@@ -989,9 +1214,14 @@ final class PresentThread implements AutoCloseable {
         long dropped = owner.droppedTotal();
         long rebuilds = owner.rebuildTotal();
         double jitterMs = jitterMin == Long.MAX_VALUE ? 0.0d : (jitterMax - jitterMin) / 1_000_000.0d;
-        if (lastInterpolate) {
-            owner.noteAchievedRatio(shown - shownAtReport, rendered - renderedAtReport);
+        // Feed the engagement policy ONLY from genuinely interpolated batches in this
+        // window, never from mixed menu/alt-tab seconds where 1:1 frames would drag the
+        // ratio down to 1.0 and falsely stand frame generation down.
+        if (windowGenRendered >= 8L) {
+            owner.noteAchievedRatio(windowGenShown, windowGenRendered);
         }
+        windowGenShown = 0L;
+        windowGenRendered = 0L;
         // The breakdowns are drained whether or not the line is written, so switching the
         // diagnostics on reports the second that follows rather than everything since start.
         String graphTime = graphTimeReport();
@@ -1053,6 +1283,10 @@ final class PresentThread implements AutoCloseable {
             frameRing = null;
         }
         if (swapchain != null) {
+            // Reflex first. The render thread addresses the latency calls to this handle,
+            // and one that reached the driver after the destroy crashed it; the unbind
+            // waits for any call already under way and stops every later one.
+            owner.unbindReflex(swapchain.handle());
             swapchain.close();
             swapchain = null;
         }
@@ -1156,15 +1390,20 @@ final class PresentThread implements AutoCloseable {
         }
         // The middle tick separates moving the two captured screens into images from the
         // interpolation itself. They share a command buffer, so one bracket around both was
-        // read all evening as the cost of the graph.
+        // read all evening as the cost of the graph. Also, results[2] - results[1] is
+        // BOTTOM_OF_PIPE -> BOTTOM_OF_PIPE, free of pre-submit queue inflation before tick 0.
         long copyTicks = Math.max(0L, results.get(1) - results.get(0));
-        copyNanosTotal += (long) (copyTicks * timestampPeriod);
+        long graphOnlyTicks = Math.max(0L, results.get(2) - results.get(1));
+        long copyNanos = (long) (copyTicks * timestampPeriod);
+        long graphOnlyNanos = (long) (graphOnlyTicks * timestampPeriod);
+        copyNanosTotal += copyNanos;
         long nanos = (long) (ticks * timestampPeriod);
         // The engagement policy needs this, not the wall time this thread spends waiting.
         // The two disagree by a factor of twenty-five and only this one is a measurement of
         // the interpolation.
-        owner.noteGraphCost(nanos);
-        FrameMetrics.time("copies_gpu", (long) (copyTicks * timestampPeriod));
+        owner.noteGraphCost(graphOnlyNanos > 0L ? graphOnlyNanos : nanos);
+        FrameMetrics.time("copies_gpu", copyNanos);
+        FrameMetrics.time("graph_only_gpu", graphOnlyNanos);
         FrameMetrics.time("compute_total_gpu", nanos);
         graphNanosTotal += nanos;
         graphSamples++;

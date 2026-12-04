@@ -318,6 +318,10 @@ public final class Presentation {
         VulkanPresenter active = presenter;
         if (active != null) {
             active.setParked(!wanted);
+            Minecraft client = Minecraft.getInstance();
+            if (client != null && client.options != null) {
+                active.setVsync(Boolean.TRUE.equals(client.options.enableVsync().get()));
+            }
             refreshFrameGeneration(active);
             return;
         }
@@ -504,6 +508,9 @@ public final class Presentation {
         VulkanPresenter active = presenter;
         ViewState view = active == null ? null : active.observe(ViewState.read());
         if (view == ViewState.HIDDEN && active.windowClaimed()) {
+            // Release any claim acquired during captureWorld() before the window became
+            // hidden, because present()/endFrame() will not run on this frame.
+            active.cancelPendingClaim();
             // Nothing here reaches anyone. Not presented, because a swapchain has nothing
             // to show a minimised window and asking is how a worker ends up rebuilt every
             // frame; not blitted and swapped either, because once a swapchain has existed

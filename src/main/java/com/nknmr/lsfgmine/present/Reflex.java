@@ -49,11 +49,31 @@ public final class Reflex {
     private final NvLowLatency api;
     private final TimelineSemaphore sleepSignal;
 
+    /**
+     * Guards the swapchain handle and every driver call made against it.
+     * <p>
+     * The handle is bound and unbound by the present thread, which owns the swapchain, and
+     * used by the render thread, which opens every frame. A call that read the handle before
+     * an unbind and reached the driver after the destroy would hand the driver a swapchain
+     * that no longer exists - and it did: an access violation inside nvoglv64.dll from
+     * vkSetLatencySleepModeNV, on a handle whose swapchain had been destroyed two minutes
+     * earlier while every replacement was refused. So the check and the call happen under
+     * one lock, and the unbind waits for any call already inside it. The sleep's wait is
+     * the one thing kept outside, because it is meant to be slow.
+     */
+    private final Object lock = new Object();
+
     private long swapchain;
+    /** Whether the bound chain was created with latency mode declared. */
+    private boolean latencyCapable;
+    private boolean closed;
     private boolean generating;
-    private volatile boolean needsSwapchainRebuild;
+    private boolean needsSwapchainRebuild;
     private long renderedFrames;
     private long sleepValue;
+    /** The last sleep value the driver was asked to signal, and the last one seen signalled. */
+    private long sleepRequested;
+    private long sleepSignalled;
     private String appliedMode = "";
     /** What the sleep actually costs, which is the one number that settles where time goes. */
     private long sleepNanosTotal;
@@ -85,10 +105,37 @@ public final class Reflex {
      * Binds to a swapchain and applies the configured mode. Called again after a rebuild,
      * because latency state belongs to the swapchain and does not survive one.
      */
-    public void bind(long newSwapchain) {
-        swapchain = newSwapchain;
-        appliedMode = "";
-        apply();
+    public void bind(long newSwapchain, boolean newLatencyCapable) {
+        synchronized (lock) {
+            if (closed) {
+                return;
+            }
+            swapchain = newSwapchain;
+            latencyCapable = newLatencyCapable;
+            appliedMode = "";
+            needsSwapchainRebuild = false;
+            applyLocked();
+        }
+    }
+
+    /**
+     * Forgets a swapchain that is about to be destroyed. Present thread, before
+     * {@code vkDestroySwapchainKHR}, on every path that destroys one.
+     * <p>
+     * Nothing is said to the driver: the latency state goes with the swapchain. What
+     * matters is that no call made after this returns can name it, and that none still in
+     * flight can outlive it - the lock sees to both.
+     */
+    public void unbind(long oldSwapchain) {
+        synchronized (lock) {
+            if (swapchain != oldSwapchain) {
+                return;
+            }
+            swapchain = 0L;
+            latencyCapable = false;
+            appliedMode = "";
+            needsSwapchainRebuild = false;
+        }
     }
 
     /**
@@ -108,10 +155,15 @@ public final class Reflex {
      * mode can refund. So it runs where it works.
      */
     public void setGenerating(boolean nowGenerating) {
-        if (generating != nowGenerating) {
-            generating = nowGenerating;
-            appliedMode = "";
-            apply();
+        synchronized (lock) {
+            if (generating != nowGenerating) {
+                generating = nowGenerating;
+                // Not a forced re-apply. The mode this works out to is compared with the
+                // one applied, and when both say off the driver is not told again - it was
+                // precisely this call, on every change of generating with Reflex switched
+                // off, that reached the driver with a destroyed swapchain.
+                applyLocked();
+            }
         }
     }
 
@@ -136,7 +188,13 @@ public final class Reflex {
 
     /** Re-reads the setting and tells the driver, only when it has actually changed. */
     public void apply() {
-        if (swapchain == 0L) {
+        synchronized (lock) {
+            applyLocked();
+        }
+    }
+
+    private void applyLocked() {
+        if (swapchain == 0L || closed) {
             return;
         }
         // "always" is the setting that says: pace me even while generating. It exists so
@@ -145,20 +203,25 @@ public final class Reflex {
         // cancelled frames for a latency win nobody could feel, but that was one machine
         // and one scene.
         String configured = LsfgConfig.lowLatency();
+        // Latency mode is declared when a swapchain is created and cannot be changed
+        // afterwards, so a chain built for the other setting has to be replaced. Asked by
+        // the chain's declaration against the setting, which is exactly what the next
+        // creation will decide, so a replacement is never asked for twice.
+        if (latencyCapable != !configured.equals("off")) {
+            needsSwapchainRebuild = true;
+        }
         String mode = generating && !configured.equals("always") ? "off" : configured;
         if (mode.equals(appliedMode)) {
             return;
         }
-        // Turning it on or off changes how the swapchain itself must be created, and a
-        // swapchain cannot be told that afterwards. Whoever owns the presentation is asked
-        // to build a new one; until it does, this call only governs the sleep.
-        boolean wasOff = appliedMode.equals("off") || appliedMode.isEmpty();
-        boolean nowOff = mode.equals("off");
-        if (wasOff != nowOff && !appliedMode.isEmpty()) {
-            needsSwapchainRebuild = true;
-        }
         appliedMode = mode;
         boolean enabled = !mode.equals("off");
+        if (!latencyCapable) {
+            // A chain created without latency mode has no latency state to switch, so
+            // there is nothing to tell the driver either way: off is already true of it,
+            // and on waits for the replacement asked for above.
+            return;
+        }
         // The interval is handed over only while generating, which is the only time this
         // mod is imposing a cadence of its own for Reflex to agree with. Free-running
         // frames want no floor at all.
@@ -166,6 +229,7 @@ public final class Reflex {
         if (result != 0) {
             LSFGMine.LOGGER.warn("Reflex refused the sleep mode: {}", result);
             swapchain = 0L;
+            latencyCapable = false;
             return;
         }
         LSFGMine.LOGGER.info("Reflex {}{}", enabled ? mode : "off",
@@ -177,14 +241,23 @@ public final class Reflex {
      * Cleared by the asking.
      */
     public boolean consumeSwapchainRebuild() {
-        boolean wanted = needsSwapchainRebuild;
-        needsSwapchainRebuild = false;
-        return wanted;
+        synchronized (lock) {
+            boolean wanted = needsSwapchainRebuild;
+            needsSwapchainRebuild = false;
+            return wanted;
+        }
     }
 
     /** Whether the driver is currently pacing us. */
     public boolean active() {
-        return swapchain != 0L && !appliedMode.equals("off") && !appliedMode.isEmpty();
+        synchronized (lock) {
+            return activeLocked();
+        }
+    }
+
+    private boolean activeLocked() {
+        return swapchain != 0L && latencyCapable && !closed
+                && !appliedMode.equals("off") && !appliedMode.isEmpty();
     }
 
     /**
@@ -202,17 +275,23 @@ public final class Reflex {
         // file and nothing else: apply() ran only when a swapchain was built or generation
         // started or stopped, so turning Reflex off left the driver in low-latency mode
         // with no way back short of a resize.
-        apply();
-        long id = ++renderedFrames * STRIDE;
-        if (!active()) {
-            return id;
-        }
-        // The sleep does not block here: it asks the driver to signal the semaphore, and
-        // the wait is ours. Waiting outside any lock the present path takes matters,
-        // because this is the one call in the whole path that is meant to be slow.
-        long value = ++sleepValue;
-        if (api.sleep(swapchain, sleepSignal.handle(), value) != 0) {
-            return id;
+        long id;
+        long value;
+        synchronized (lock) {
+            applyLocked();
+            id = ++renderedFrames * STRIDE;
+            if (!activeLocked()) {
+                return id;
+            }
+            // The sleep does not block here: it asks the driver to signal the semaphore,
+            // and the wait is ours. The request is made under the lock, since it names the
+            // swapchain; the wait is not, because this is the one call in the whole path
+            // that is meant to be slow, and an unbind must never queue behind it.
+            value = ++sleepValue;
+            if (api.sleep(swapchain, sleepSignal.handle(), value) != 0) {
+                return id;
+            }
+            sleepRequested = value;
         }
         // Timed, because five attempts at this feature have each been a guess. If the
         // rendered rate falls when Reflex is on, either this wait is where the time goes or
@@ -223,7 +302,9 @@ public final class Reflex {
         sleepNanosTotal += waited;
         sleepNanosWorst = Math.max(sleepNanosWorst, waited);
         sleepCount++;
-        if (!signalled) {
+        if (signalled) {
+            sleepSignalled = value;
+        } else {
             sleepTimeouts++;
         }
         long now = System.nanoTime();
@@ -247,8 +328,10 @@ public final class Reflex {
 
     /** Marks a point in the rendered frame's life. Silent when Reflex is off. */
     public void mark(long presentId, int marker) {
-        if (active()) {
-            api.marker(swapchain, presentId, marker);
+        synchronized (lock) {
+            if (activeLocked()) {
+                api.marker(swapchain, presentId, marker);
+            }
         }
     }
 
@@ -262,10 +345,33 @@ public final class Reflex {
         return realPresentId - STRIDE + 1L + index;
     }
 
+    /**
+     * Final. Render thread, once the present thread has stopped, before the device goes.
+     * <p>
+     * The swapchain is not told anything: the worker unbinds before it destroys one, so a
+     * handle still held here belongs to a chain that is either gone or about to be, and a
+     * call against it is the very fault this class was locked against.
+     * <p>
+     * The semaphore is only destroyed once the driver is known to be done with it. A sleep
+     * that timed out may still be signalled later, and destroying a semaphore with a signal
+     * outstanding is undefined; one leaked semaphore is not.
+     */
     public void close() {
-        if (swapchain != 0L) {
-            api.setSleepMode(swapchain, false, false, 0);
+        long pending;
+        synchronized (lock) {
+            if (closed) {
+                return;
+            }
+            closed = true;
             swapchain = 0L;
+            latencyCapable = false;
+            pending = sleepRequested > sleepSignalled ? sleepRequested : 0L;
+        }
+        if (pending != 0L && !sleepSignal.await(pending, 100_000_000L)) {
+            LSFGMine.LOGGER.warn(
+                    "Reflex's sleep semaphore still has a signal outstanding; leaving it rather "
+                            + "than destroying it under the driver");
+            return;
         }
         sleepSignal.close();
     }

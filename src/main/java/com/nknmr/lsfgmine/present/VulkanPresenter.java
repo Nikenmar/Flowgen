@@ -154,9 +154,9 @@ public final class VulkanPresenter implements AutoCloseable {
     private LsfgGraph lsfgGraph;
     private final List<VkImage2D> generatedOutputs = new ArrayList<>();
     private final List<VkImage2D> composedOutputs = new ArrayList<>();
-    private FrameDump frameDump;
+    private volatile FrameDump frameDump;
     /** When the requested dump should start recording. */
-    private long dumpArmedAt;
+    private volatile long dumpArmedAt;
     /**
      * One composite per generated frame per history parity.
      * <p>
@@ -205,7 +205,15 @@ public final class VulkanPresenter implements AutoCloseable {
     private volatile boolean windowClaimed;
     private boolean presentThreadCaptures;
     private boolean presentThreadPaced;
+    private boolean presentThreadVsync;
+    private int presentThreadMultiplier;
     private boolean restartPresentThread;
+    /** Volatile mirror of {@code viewState == ViewState.HIDDEN} read by the present thread. */
+    private volatile boolean windowHidden;
+    /** Cached monitor refresh period so GLFW/Win32 is not queried on every frame. */
+    private long cachedRefreshPeriodNanos;
+    private long refreshCheckedAtNanos;
+    private static final long REFRESH_CACHE_NANOS = 2_000_000_000L;
     /** When the transport was last attempted, so a failure is retried but not spun on. */
     private long lastGraphAttemptNanos;
     /** Whether that attempt failed, since only a failure is worth waiting before repeating. */
@@ -232,8 +240,13 @@ public final class VulkanPresenter implements AutoCloseable {
      * <p>
      * Taken on the render thread where the frame begins and carried to the present thread
      * unchanged, because the markers and the present have to name the same frame.
+     * <p>
+     * Created by the present thread on its first swapchain and read by the render thread,
+     * hence volatile.
      */
-    private Reflex reflex;
+    private volatile Reflex reflex;
+    /** Set once closed, so a straggling bind cannot create a second one. */
+    private boolean reflexClosed;
     private long framePresentId;
     private boolean renderSubmitClosed = true;
     /** How many pairs were refused this second because a slot was stale. */
@@ -264,8 +277,8 @@ public final class VulkanPresenter implements AutoCloseable {
     private int framesOffered;
     private long threadReportAt;
     /** Shown against rendered over the last second, and how many seconds have been seen. */
-    private double achievedRatio = 1.0d;
-    private int ratioSamples;
+    private volatile double achievedRatio = 1.0d;
+    private volatile int ratioSamples;
     /** Whether the policy has engaged once since these resources were built. */
     private boolean everEngaged;
     private long staleReportAt;
@@ -288,6 +301,12 @@ public final class VulkanPresenter implements AutoCloseable {
     public VulkanPresenter(VkContext context, long surface) {
         this.context = context;
         this.surface = surface;
+        // Read the game's actual vsync setting up front so frame 1 does not build a
+        // vsync=true swapchain and immediately rebuild it when vsync is off.
+        Minecraft client = Minecraft.getInstance();
+        if (client != null && client.options != null) {
+            this.vsync = Boolean.TRUE.equals(client.options.enableVsync().get());
+        }
     }
 
     /** Retained for source compatibility; the paced ring is sized from the swapchain. */
@@ -295,23 +314,24 @@ public final class VulkanPresenter implements AutoCloseable {
         this(context, surface);
     }
 
+    /** Whether the game window is currently iconified or zero-sized. Safe from any thread. */
+    boolean isWindowHidden() {
+        return windowHidden;
+    }
+
     public void setFrameGeneration(LsfgPipelines pipelines) {
         lsfgPipelines = pipelines;
+        // Allow the next frame to build the graph immediately after a live recompile.
+        lastGraphAttemptNanos = 0L;
+        lastAttemptFailed = false;
     }
 
     /**
      * Lets go of the compiled passes so they can be closed and compiled again as another
      * variant, which is what switching the performance setting needs.
      * <p>
-     * The setting used to reach the config file and nothing else. The passes were compiled
-     * once, when the takeover engaged, and a later rebuild laid the graph out for whatever
-     * the setting said by then - over pipelines compiled for the other variant, whose
-     * bindings differ. Nothing failed where anyone would look; it just was not the mode the
-     * switch showed.
-     * <p>
-     * Everything built on the passes goes with them: the worker is stopped, the transport
-     * and the graph are destroyed, and the next frame builds all of it again around the new
-     * passes - the same quick restart a resize performs, on the same surface and device.
+     * Quiesces the live worker in place so only the graph, outputs and composites are
+     * destroyed — the worker, its swapchain, PBOs and interop semaphores stay untouched.
      *
      * @return whether the passes are free to close; false leaves everything as it was, to be
      *         asked again on a later frame
@@ -320,7 +340,31 @@ public final class VulkanPresenter implements AutoCloseable {
         cancelPendingClaim();
         // A worker that outlived an earlier stop may still be recording against these
         // passes, and nothing it reads may be closed until it has gone.
-        if (!noStrandedWorker() || !stopPresentThread()) {
+        if (!noStrandedWorker()) {
+            return false;
+        }
+        PresentThread worker = presentThread;
+        if (worker != null && worker.alive() && worker.failure() == null) {
+            if (!worker.quiesce(QUIESCE_TIMEOUT_NANOS)) {
+                return false;
+            }
+            try {
+                if (frameDump != null) {
+                    frameDump.close();
+                    frameDump = null;
+                }
+                destroyFrameGeneration();
+                lsfgPipelines = null;
+                worldCaptured = false;
+                generating = false;
+                everEngaged = false;
+                worker.resetTimersForGraphChange();
+            } finally {
+                worker.resumeAccepting();
+            }
+            return true;
+        }
+        if (!stopPresentThread()) {
             return false;
         }
         destroyCapture();
@@ -456,9 +500,19 @@ public final class VulkanPresenter implements AutoCloseable {
      */
     public void recoverFromFailure(long holdNanos) {
         cancelPendingClaim();
+        // A busy-window refusal with live capture resources only needs the swapchain retry,
+        // not a full 195 MB transport and graph reallocation.
+        if (holdNanos > 0L && worldCapture[0] != null
+                && presentThread != null && presentThread.alive() && presentThread.failure() == null) {
+            presentFailure.set(null);
+            workerStartNotBeforeNanos = System.nanoTime() + holdNanos;
+            return;
+        }
         stopPresentThread();
         presentFailure.set(null);
-        rebuildRequested = true;
+        if (holdNanos <= 0L || worldCapture[0] == null) {
+            rebuildRequested = true;
+        }
         workerStartNotBeforeNanos = System.nanoTime() + Math.max(0L, holdNanos);
     }
 
@@ -507,7 +561,11 @@ public final class VulkanPresenter implements AutoCloseable {
             return 0;
         }
         if (pendingClaim != null) {
-            return worldGlBuffer();
+            if (presentThread != null && pendingClaim.epoch() == epoch
+                    && presentThread.alive() && presentThread.failure() == null && !windowHidden) {
+                return worldGlBuffer();
+            }
+            cancelPendingClaim();
         }
         if (width <= 0 || height <= 0) {
             return 0;
@@ -550,23 +608,36 @@ public final class VulkanPresenter implements AutoCloseable {
         boolean graphMissing = !cold && lsfgPipelines != null && lsfgGraph == null
                 && System.nanoTime() - lastGraphAttemptNanos > GRAPH_RETRY_NANOS;
         boolean warmedBack = !cold && worldCapture[0] != null && history == null;
-        boolean wantsRebuild = worldCapture[0] == null || !worldCapture[0].matches(width, height)
-                || resourceMultiplier != multiplier || graphMissing || rebuildRequested
-                || warmedBack || flowScaleChanged();
-        // An allocation that failed waits before it is attempted again.
-        //
-        // A throw in there destroys the capture, which leaves the buffers null, which is
-        // the very condition this test fires on - so a card that cannot spare the memory
-        // was cancelling the claim, stopping and joining the worker, allocating six images
-        // and four transport buffers, throwing, and destroying them again, once per frame.
-        // That is not a fall back to the unmodified game, it is a hard stutter that looks
-        // like a freeze, and the population most likely to hit it is exactly the one this
-        // mod is aimed at: a big screen and a shader pack on a card near its limit.
+        boolean needsFullCaptureRebuild = worldCapture[0] == null
+                || !worldCapture[0].matches(width, height) || rebuildRequested;
+        boolean needsGraphRebuild = !needsFullCaptureRebuild
+                && (resourceMultiplier != multiplier || graphMissing || warmedBack
+                        || flowScaleChanged());
         boolean waiting = lastAttemptFailed
                 && System.nanoTime() - lastGraphAttemptNanos < GRAPH_RETRY_NANOS;
-        if (wantsRebuild && !waiting) {
+        if ((needsFullCaptureRebuild || needsGraphRebuild) && !waiting) {
             lastGraphAttemptNanos = System.nanoTime();
-            recreateCapture(width, height, multiplier);
+            if (needsFullCaptureRebuild) {
+                if (presentThread != null && presentThread.hadSwapchain()) {
+                    LSFGMine.LOGGER.info(
+                            "Rebuilding the capture at {}x{}: {} (view {})", width, height,
+                            worldCapture[0] == null ? "no capture"
+                                    : !worldCapture[0].matches(width, height) ? "size changed"
+                                            : "rebuild requested",
+                            viewState);
+                }
+                recreateCapture(width, height, multiplier);
+            } else {
+                LSFGMine.LOGGER.info(
+                        "Rebuilding frame generation in place at {}x{}: {} (view {}, keeping swapchain)",
+                        width, height,
+                        warmedBack ? "leaving cold"
+                                : resourceMultiplier != multiplier ? "multiplier changed"
+                                        : graphMissing ? "graph missing"
+                                                : "flow scale changed",
+                        viewState);
+                rebuildFrameGenerationInPlace(width, height, multiplier);
+            }
         }
         // The history is needed only to put a world somewhere. A cold presenter has none and
         // goes on presenting the finished frame, which is all it is asked for.
@@ -658,12 +729,9 @@ public final class VulkanPresenter implements AutoCloseable {
             // idle core is worth less than an even picture, and this thread is going to
             // wait either way.
             while (claim == null && System.nanoTime() < deadline) {
-                // A worker that has died or failed refuses every claim for the same reason
-                // it refuses a busy one, and waiting a full period for it on every frame
-                // turns one failure into a game running at a fraction of its rate. The
-                // wait is for a slot that is coming, not for one that never will.
-                if (!presentThread.alive() || presentThread.failure() != null
-                        || presentThread.outOfDate() || presentFailure.get() != null) {
+                // Do not spin while the worker is dead, failed, rebuilding its swapchain, or
+                // waiting out a hidden/busy window.
+                if (!presentThread.canAcceptSoon() || presentFailure.get() != null) {
                     break;
                 }
                 Thread.onSpinWait();
@@ -1013,103 +1081,234 @@ public final class VulkanPresenter implements AutoCloseable {
         }
     }
 
+    private boolean pacingDesired(boolean captures, int multiplier) {
+        // Keep the swapchain pacing-capable while cold (graph released, pipelines still
+        // compiled) so entering or leaving cold never forces a swapchain rebuild.
+        boolean generationCapable = lsfgGraph != null || (cold && lsfgPipelines != null);
+        return captures && generationCapable && multiplier > 1 && context.timelineSemaphores();
+    }
+
     private void ensurePresentThread(boolean captures, int multiplier) {
-        // Whether to pace decides the swapchain's present mode and how many images it
-        // asks for, so it belongs to the thread and its chain rather than to a frame. It
-        // is therefore also a reason to replace them: the passes are compiled off the
-        // render thread and the graph appears some frames after the first one, so a thread
-        // started before it exists would otherwise go on presenting one frame per frame
-        // for the rest of the session while every counter agreed that all was well.
-        boolean paced = captures && lsfgGraph != null && multiplier > 1
-                && context.timelineSemaphores();
+        boolean paced = pacingDesired(captures, multiplier);
         long now = System.nanoTime();
-        if (presentThread != null && (restartPresentThread || presentThread.outOfDate()
-                || presentThread.failure() != null || presentThreadCaptures != captures
-                || presentThreadPaced != paced)) {
-            // A worker that never got a swapchain is holding nothing, so leaving it a
-            // moment costs no picture - and replacing it at once is a thread a frame.
-            boolean emptySurface = presentThread.outOfDate() && !presentThread.hadSwapchain()
-                    && presentThread.failure() == null;
-            if (emptySurface && now - workerStartedAtNanos < EMPTY_SURFACE_RETRY_NANOS) {
-                return;
+        // Only kill and replace the worker on an actual worker failure/death or a change in
+        // diagnostic capture mode. Swapchain out-of-date, vsync, display_sync, Reflex mode,
+        // pacing and multiplier changes all rebuild the swapchain in place via oldSwapchain.
+        if (presentThread != null && (!presentThread.alive() || presentThread.failure() != null
+                || presentThreadCaptures != captures)) {
+            if (presentThread.hadSwapchain()) {
+                LSFGMine.LOGGER.info(
+                        "Replacing the present thread: {} (view {})",
+                        presentThread.failure() != null
+                                ? "failed: " + presentThread.failure().getMessage()
+                                : !presentThread.alive() ? "worker exited"
+                                        : "captures " + presentThreadCaptures + " -> " + captures,
+                        viewState);
             }
             stopPresentThread();
         }
         if (presentThread != null) {
+            boolean needMultiplierSwapchain = presentThreadMultiplier != multiplier
+                    && !presentThread.supportsMultiplier(multiplier);
+            if (restartPresentThread || presentThreadPaced != paced
+                    || presentThreadVsync != vsync || needMultiplierSwapchain) {
+                String reason = restartPresentThread ? "settings changed (vsync/display_sync/reflex)"
+                        : presentThreadVsync != vsync ? "vsync changed"
+                                : presentThreadPaced != paced
+                                        ? "paced " + presentThreadPaced + " -> " + paced
+                                        : "multiplier " + presentThreadMultiplier + " -> " + multiplier;
+                restartPresentThread = false;
+                presentThreadPaced = paced;
+                presentThreadVsync = vsync;
+                presentThreadMultiplier = multiplier;
+                presentThread.requestSwapchainRebuild(vsync, paced, multiplier, reason);
+            } else {
+                presentThreadMultiplier = multiplier;
+            }
             return;
         }
-        if (!noStrandedWorker() || now < workerStartNotBeforeNanos) {
+        if (windowHidden || !noStrandedWorker() || now < workerStartNotBeforeNanos) {
             return;
         }
         workerStartedAtNanos = now;
         restartPresentThread = false;
         presentThreadCaptures = captures;
         presentThreadPaced = paced;
+        presentThreadVsync = vsync;
+        presentThreadMultiplier = multiplier;
         presentThread = new PresentThread(
                 this, context, surface, epoch, vsync, paced, multiplier, captures);
         presentThread.start();
         LSFGMine.LOGGER.info(
-                "Present thread started: captures={}, paced={}, multiplier={}",
-                captures, paced, multiplier);
+                "Present thread started: captures={}, paced={}, vsync={}, multiplier={}",
+                captures, paced, vsync, multiplier);
     }
 
     private void recreateCapture(int width, int height, int multiplier) {
         cancelPendingClaim();
-        if (!stopPresentThread()) {
-            // Everything here is still in use by a worker that has not finished, and this
-            // method's whole body is destruction followed by allocation. It used to run
-            // regardless, which freed images out from under a live worker and took the
-            // device with them; that is the freeze on a resize, and pressing F11 is a
-            // resize. The frame goes out through OpenGL and the rebuild is tried again in
-            // a few seconds, by which time the worker has almost always unwound.
+        PresentThread worker = presentThread;
+        boolean keepWorkerAlive = worker != null && worker.alive() && worker.failure() == null
+                && presentThreadCaptures && noStrandedWorker();
+        if (keepWorkerAlive) {
+            if (!worker.quiesce(QUIESCE_TIMEOUT_NANOS)) {
+                lastAttemptFailed = true;
+                return;
+            }
+        } else if (!stopPresentThread()) {
             lastAttemptFailed = true;
             return;
         }
-        rebuildRequested = false;
-        destroyCapture();
-        renewInterop();
-        epoch++;
-        pacer.reset();
-        worldCaptured = false;
-        everEngaged = false;
-        // A rebuild is everything a cold release took away and more, so the presenter is
-        // warm again and the clock towards the next release starts over.
-        cold = false;
-        idleSinceNanos = 0L;
-        // The slots are about to be new images holding nothing.
-        historySequence[0] = -1;
-        historySequence[1] = -1;
-        warmUpPairs = WARM_UP_PAIRS;
-        realFrames = 0;
-        probed = false;
-        imagesInitialised = false;
-        resourceMultiplier = multiplier;
-        resourceFlowScale = LsfgConfig.flowScale();
-        flowScaleSeenAt = 0L;
 
-        for (int slot = 0; slot < SLOTS; slot++) {
-            if (glFinished[slot] == null) {
-                glFinished[slot] = InteropSemaphore.create(context);
-                vulkanFinished[slot] = InteropSemaphore.create(context);
+        try {
+            // Quiesce already waited the Vulkan queue idle, so every vulkanFinished signal
+            // has fired; finishing OpenGL here guarantees no GL command still references
+            // the old PBOs or semaphores before they are deleted.
+            if (worldCapture[0] != null || glFinished[0] != null) {
+                org.lwjgl.opengl.GL11.glFinish();
+            }
+            rebuildRequested = false;
+            destroyCapture();
+            renewInterop();
+            epoch++;
+            pacer.reset();
+            worldCaptured = false;
+            everEngaged = false;
+            cold = false;
+            idleSinceNanos = 0L;
+            historySequence[0] = -1;
+            historySequence[1] = -1;
+            warmUpPairs = WARM_UP_PAIRS;
+            realFrames = 0;
+            probed = false;
+            imagesInitialised = false;
+            resourceMultiplier = multiplier;
+            resourceFlowScale = LsfgConfig.flowScale();
+            flowScaleSeenAt = 0L;
+
+            for (int slot = 0; slot < SLOTS; slot++) {
+                if (glFinished[slot] == null) {
+                    glFinished[slot] = InteropSemaphore.create(context);
+                    vulkanFinished[slot] = InteropSemaphore.create(context);
+                }
+            }
+            captureSlot = 0;
+            try {
+                for (int slot = 0; slot < SLOTS; slot++) {
+                    worldCapture[slot] = InteropBuffer.create(context, width, height);
+                    finalCapture[slot] = InteropBuffer.create(context, width, height);
+                }
+                realFrame = VkImage2D.create(context, width, height, FrameImage.FORMAT);
+                history = new VkImage2D[]{
+                        VkImage2D.create(context, width, height, FrameImage.FORMAT),
+                        VkImage2D.create(context, width, height, FrameImage.FORMAT)
+                };
+                buildFrameGeneration(width, height, multiplier);
+                if (keepWorkerAlive) {
+                    // Worker is quiesced with queue idle, so transitioning/clearing the new
+                    // images here is externally synchronised on the command pool and queue.
+                    initialiseOwnedImages();
+                    worker.setEpoch(epoch);
+                    boolean paced = pacingDesired(true, multiplier);
+                    presentThreadPaced = paced;
+                    presentThreadVsync = vsync;
+                    presentThreadMultiplier = multiplier;
+                    restartPresentThread = false;
+                    worker.requestSwapchainRebuild(vsync, paced, multiplier, "capture resized");
+                }
+                lastAttemptFailed = false;
+            } catch (Throwable throwable) {
+                lastAttemptFailed = true;
+                LSFGMine.LOGGER.error("Could not allocate the {}x{} frame transport", width, height, throwable);
+                destroyCapture();
+            }
+        } finally {
+            if (keepWorkerAlive) {
+                worker.resumeAccepting();
             }
         }
-        captureSlot = 0;
-        try {
-            for (int slot = 0; slot < SLOTS; slot++) {
-                worldCapture[slot] = InteropBuffer.create(context, width, height);
-                finalCapture[slot] = InteropBuffer.create(context, width, height);
+    }
+
+    /**
+     * Rebuilds only the frame-generation images and graph (leaving cold, flow_scale,
+     * multiplier, performance recompile, graph retry) while the worker is quiesced.
+     * Never stops the worker, never destroys the swapchain, and never touches PBOs or
+     * interop semaphores.
+     */
+    private void rebuildFrameGenerationInPlace(int width, int height, int multiplier) {
+        cancelPendingClaim();
+        PresentThread worker = presentThread;
+        boolean quiescedWorker = false;
+        if (worker != null && worker.alive() && worker.failure() == null) {
+            if (!worker.quiesce(QUIESCE_TIMEOUT_NANOS)) {
+                lastAttemptFailed = true;
+                return;
             }
-            realFrame = VkImage2D.create(context, width, height, FrameImage.FORMAT);
-            history = new VkImage2D[]{
-                    VkImage2D.create(context, width, height, FrameImage.FORMAT),
-                    VkImage2D.create(context, width, height, FrameImage.FORMAT)
-            };
+            quiescedWorker = true;
+        } else if (!noStrandedWorker()) {
+            lastAttemptFailed = true;
+            return;
+        }
+        try {
+            if (frameDump != null) {
+                frameDump.close();
+                frameDump = null;
+            }
+            destroyFrameGeneration();
+            boolean allocatedHistory = false;
+            if (history == null) {
+                history = new VkImage2D[]{
+                        VkImage2D.create(context, width, height, FrameImage.FORMAT),
+                        VkImage2D.create(context, width, height, FrameImage.FORMAT)
+                };
+                allocatedHistory = true;
+            }
+            historySequence[0] = -1;
+            historySequence[1] = -1;
+            warmUpPairs = WARM_UP_PAIRS;
+            worldCaptured = false;
+            everEngaged = false;
+            cold = false;
+            idleSinceNanos = 0L;
+            probed = false;
+            resourceMultiplier = multiplier;
+            resourceFlowScale = LsfgConfig.flowScale();
+            flowScaleSeenAt = 0L;
+
             buildFrameGeneration(width, height, multiplier);
+
+            List<Long> newImages = new ArrayList<>();
+            if (allocatedHistory && history != null) {
+                for (VkImage2D image : history) {
+                    newImages.add(image.image());
+                }
+            }
+            for (VkImage2D image : generatedOutputs) {
+                newImages.add(image.image());
+            }
+            for (VkImage2D image : composedOutputs) {
+                newImages.add(image.image());
+            }
+            if (lsfgGraph != null) {
+                for (long image : lsfgGraph.imageHandles()) {
+                    newImages.add(image);
+                }
+            }
+            if (!newImages.isEmpty()) {
+                initialiseImageHandles(newImages);
+            }
+            if (worker != null) {
+                worker.resetTimersForGraphChange();
+            }
             lastAttemptFailed = false;
         } catch (Throwable throwable) {
             lastAttemptFailed = true;
-            LSFGMine.LOGGER.error("Could not allocate the {}x{} frame transport", width, height, throwable);
-            destroyCapture();
+            LSFGMine.LOGGER.error(
+                    "Could not rebuild frame generation in place at {}x{}", width, height, throwable);
+            destroyFrameGeneration();
+        } finally {
+            if (quiescedWorker) {
+                worker.resumeAccepting();
+            }
         }
     }
 
@@ -1458,7 +1657,14 @@ public final class VulkanPresenter implements AutoCloseable {
             }
         }
         imagesInitialised = true;
+        initialiseImageHandles(images);
+    }
 
+    /** Transitions and clears a batch of newly created Vulkan images to GENERAL. */
+    private void initialiseImageHandles(List<Long> images) {
+        if (images.isEmpty()) {
+            return;
+        }
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkCommandBufferAllocateInfo allocate = VkCommandBufferAllocateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
@@ -1626,11 +1832,11 @@ public final class VulkanPresenter implements AutoCloseable {
      * the symptom meant reacting two seconds late and reacting to load spikes as well; the
      * cost and the period say the same thing immediately.
      */
-    private long interpolationOverrunNanos;
-    private int overrunSamples;
+    private volatile long interpolationOverrunNanos;
+    private volatile int overrunSamples;
     /** The device time one interpolation costs, which is what decides whether it fits. */
-    private long graphCostNanos;
-    private int graphCostSamples;
+    private volatile long graphCostNanos;
+    private volatile int graphCostSamples;
     private long conditionsHeldSince;
     /** Volatile because the public status answers from threads this class does not own. */
     private volatile boolean generating;
@@ -1796,8 +2002,14 @@ public final class VulkanPresenter implements AutoCloseable {
         // rejected everything and no value of it would have behaved differently. Measured
         // with a shader pack at 3440x1440, the graph costs 3.3 to 5.1 ms against a 22 ms
         // period - comfortably inside an 11 ms step, and three times outside a 2.2 ms tenth.
-        long stepBudget = period / Math.max(1, multiplier);
-        boolean fits = graphCostSamples < 8 || graphCostNanos < stepBudget;
+        // At 2x, computeBudget = period / 2 (one step). At 3x/4x, the single compute
+        // submission produces N-1 generated frames, so scaling the budget to
+        // period * (multiplier - 1) / multiplier still leaves one full output step of
+        // headroom inside the rendered period without falsely tripping 3x/4x.
+        long computeBudget = multiplier <= 1
+                ? period
+                : (period * (multiplier - 1L)) / multiplier;
+        boolean fits = graphCostSamples < 8 || graphCostNanos < computeBudget;
         // And whether any of it is reaching the screen. Fitting inside a rendered frame is
         // not the same as being shown: under contention from outside the game the schedule
         // stops matching where rendered frames land and the generated ones are cancelled as
@@ -1916,6 +2128,7 @@ public final class VulkanPresenter implements AutoCloseable {
      * game is about to draw at.
      */
     ViewState observe(ViewState now) {
+        windowHidden = now == ViewState.HIDDEN;
         ViewState previous = viewState;
         if (previous != now) {
             viewState = now;
@@ -1924,6 +2137,12 @@ public final class VulkanPresenter implements AutoCloseable {
                 suspendGeneration();
             } else if (now == ViewState.ACTIVE) {
                 restartPairing(previous == ViewState.HIDDEN || previous == ViewState.UNFOCUSED);
+            }
+            if (previous == ViewState.HIDDEN && now != ViewState.HIDDEN) {
+                PresentThread thread = presentThread;
+                if (thread != null) {
+                    thread.wakeIfWaiting();
+                }
             }
             // Screens open and close all the time and are not worth a line; the window
             // going away and coming back is, since it explains a stretch of the log.
@@ -1951,6 +2170,9 @@ public final class VulkanPresenter implements AutoCloseable {
         everEngaged = false;
         conditionsHeldSince = 0L;
         worldCaptured = false;
+        // Release any claim reserved by captureWorld() earlier in this frame so a mid-frame
+        // transition to HIDDEN cannot leave PresentThread.claimed stuck true.
+        cancelPendingClaim();
         // Reflex is left believing generation runs. Telling it otherwise switches a
         // configured sleep mode on for the length of a tab-out, and turning a sleep mode on
         // or off asks for a new swapchain - one per alt-tab, for nothing.
@@ -1963,6 +2185,8 @@ public final class VulkanPresenter implements AutoCloseable {
         if (forgetCadence) {
             pacer.reset();
             lastDrawnAt = 0L;
+            ratioSamples = 0;
+            achievedRatio = 1.0d;
         }
     }
 
@@ -2147,35 +2371,36 @@ public final class VulkanPresenter implements AutoCloseable {
         return !stoodDown;
     }
 
-    /** The display's refresh period, or zero when it cannot be read. */
+    /** The display's refresh period (cached to avoid per-frame GLFW/Win32 queries), or zero. */
     private long refreshPeriodNanos() {
+        long now = System.nanoTime();
+        if (windowHidden) {
+            return cachedRefreshPeriodNanos;
+        }
+        if (refreshCheckedAtNanos != 0L && now - refreshCheckedAtNanos < REFRESH_CACHE_NANOS) {
+            return cachedRefreshPeriodNanos;
+        }
+        refreshCheckedAtNanos = now;
         try {
             long monitor = monitorUnderTheWindow();
             if (monitor == 0L) {
-                return 0L;
+                return cachedRefreshPeriodNanos;
             }
             org.lwjgl.glfw.GLFWVidMode mode = org.lwjgl.glfw.GLFW.glfwGetVideoMode(monitor);
             if (mode == null || mode.refreshRate() <= 0) {
-                return 0L;
+                return cachedRefreshPeriodNanos;
             }
-            return 1_000_000_000L / mode.refreshRate();
+            cachedRefreshPeriodNanos = 1_000_000_000L / mode.refreshRate();
+            return cachedRefreshPeriodNanos;
         } catch (Throwable throwable) {
-            return 0L;
+            return cachedRefreshPeriodNanos;
         }
     }
 
     /**
      * The monitor the window is actually on, falling back to the primary one.
-     * <p>
-     * The refresh rate decides whether a generated frame has anywhere to go, and it used to
-     * be read from the primary monitor whatever screen the game was on. On a desk with a
-     * 180 Hz panel beside a 60 Hz one that is not a small error: the mod would plan for
-     * three times the frames the display can show, or refuse to generate on a fast screen
-     * because a slow one is plugged in.
-     * <p>
-     * GLFW reports a monitor directly only for a fullscreen window, and this mod requires a
-     * borderless one, so the answer comes from geometry: the monitor whose work area
-     * contains the middle of the window.
+     * Returns 0 when the window is minimised/iconic (e.g. Win32 -32000,-32000) so the caller
+     * keeps its cached refresh rate instead of falling back to a slower primary display.
      */
     private long monitorUnderTheWindow() {
         long window = Minecraft.getInstance().getWindow().getWindow();
@@ -2190,6 +2415,10 @@ public final class VulkanPresenter implements AutoCloseable {
             int[] windowHeight = new int[1];
             org.lwjgl.glfw.GLFW.glfwGetWindowPos(window, windowX, windowY);
             org.lwjgl.glfw.GLFW.glfwGetWindowSize(window, windowWidth, windowHeight);
+            if (windowWidth[0] <= 0 || windowHeight[0] <= 0
+                    || windowX[0] <= -16000 || windowY[0] <= -16000) {
+                return 0L;
+            }
             int centreX = windowX[0] + windowWidth[0] / 2;
             int centreY = windowY[0] + windowHeight[0] / 2;
             org.lwjgl.PointerBuffer monitors = org.lwjgl.glfw.GLFW.glfwGetMonitors();
@@ -2297,12 +2526,30 @@ public final class VulkanPresenter implements AutoCloseable {
     }
 
     /** Latency state belongs to a swapchain, so it is re-applied after every rebuild. */
-    void bindReflex(long swapchain) {
-        if (reflex == null) {
-            reflex = Reflex.create(context);
+    void bindReflex(long swapchain, boolean latencyCapable) {
+        Reflex bound = reflex;
+        if (bound == null) {
+            synchronized (this) {
+                bound = reflex;
+                if (bound == null && !reflexClosed) {
+                    bound = Reflex.create(context);
+                    reflex = bound;
+                }
+            }
         }
-        if (reflex != null) {
-            reflex.bind(swapchain);
+        if (bound != null) {
+            bound.bind(swapchain, latencyCapable);
+        }
+    }
+
+    /**
+     * The swapchain is about to be destroyed. Present thread, on every path that destroys
+     * one - including a worker that fails on its own, which no render-thread stop orders.
+     */
+    void unbindReflex(long swapchain) {
+        Reflex bound = reflex;
+        if (bound != null) {
+            bound.unbind(swapchain);
         }
     }
 
@@ -2556,7 +2803,7 @@ public final class VulkanPresenter implements AutoCloseable {
         }
     }
 
-    private void cancelPendingClaim() {
+    void cancelPendingClaim() {
         if (pendingClaim != null && presentThread != null) {
             presentThread.cancel(pendingClaim);
             pendingClaim = null;
@@ -2709,6 +2956,17 @@ public final class VulkanPresenter implements AutoCloseable {
             return false;
         }
         destroyCapture();
+        // After the worker has stopped, since it unbinds on its way out and may still mark
+        // a present until then. A stranded worker from an earlier stop is still using it.
+        if (noStrandedWorker()) {
+            synchronized (this) {
+                reflexClosed = true;
+                if (reflex != null) {
+                    reflex.close();
+                    reflex = null;
+                }
+            }
+        }
         for (int slot = 0; slot < SLOTS; slot++) {
             if (glFinished[slot] != null) {
                 glFinished[slot].close();
