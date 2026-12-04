@@ -89,6 +89,7 @@ final class PresentThread implements AutoCloseable {
     private final boolean captures;
     private final AtomicReference<PresentJob> cell = new AtomicReference<>();
     private final AtomicBoolean claimed = new AtomicBoolean();
+    private volatile Thread slotWaiter;
     private final Thread thread;
 
     private volatile boolean accepting;
@@ -283,7 +284,30 @@ final class PresentThread implements AutoCloseable {
         return thread.isAlive();
     }
 
-    /** Whether spinning for a handoff slot has a reasonable chance of succeeding soon. */
+    /** Whether the 1-slot handoff cell currently holds a job waiting for the worker. */
+    boolean isCellOccupied() {
+        return cell.get() != null;
+    }
+
+    /** Registers the render thread to be unparked as soon as {@link #cell} is consumed. */
+    void setSlotWaiter(Thread waiter) {
+        slotWaiter = waiter;
+    }
+
+    void clearSlotWaiter(Thread waiter) {
+        if (slotWaiter == waiter) {
+            slotWaiter = null;
+        }
+    }
+
+    private void wakeSlotWaiter() {
+        Thread waiter = slotWaiter;
+        if (waiter != null) {
+            LockSupport.unpark(waiter);
+        }
+    }
+
+    /** Whether waiting for a handoff slot has a reasonable chance of succeeding soon. */
     boolean canAcceptSoon() {
         return thread.isAlive() && failure == null && !stopping && !quiesced
                 && !swapchainRebuildRequested && swapchain != null && !owner.isWindowHidden();
@@ -303,6 +327,7 @@ final class PresentThread implements AutoCloseable {
         swapchainRetryAtNanos = 0L;
         swapchainRebuildRequested = true;
         accepting = false;
+        wakeSlotWaiter();
         LockSupport.unpark(thread);
     }
 
@@ -333,6 +358,7 @@ final class PresentThread implements AutoCloseable {
         swapchainRebuildReason = reason;
         swapchainRebuildRequested = true;
         accepting = false;
+        wakeSlotWaiter();
     }
 
     private void run() {
@@ -349,6 +375,7 @@ final class PresentThread implements AutoCloseable {
         } finally {
             accepting = false;
             ready = false;
+            wakeSlotWaiter();
             waitForClaimResolution();
             drainCommittedJob();
             destroyVulkanState();
@@ -396,6 +423,7 @@ final class PresentThread implements AutoCloseable {
             }
             if (quiesced) {
                 PresentJob pending = cell.getAndSet(null);
+                wakeSlotWaiter();
                 try {
                     if (pending != null && !pending.solidColour()) {
                         drainInterop(pending.captureSlot());
@@ -409,6 +437,7 @@ final class PresentThread implements AutoCloseable {
             try {
                 if (swapchainRebuildRequested || swapchain == null) {
                     PresentJob pending = cell.getAndSet(null);
+                    wakeSlotWaiter();
                     if (pending != null && !pending.solidColour()) {
                         drainInterop(pending.captureSlot());
                     }
@@ -426,6 +455,7 @@ final class PresentThread implements AutoCloseable {
                     LockSupport.parkNanos(IDLE_PARK_NANOS);
                     continue;
                 }
+                wakeSlotWaiter();
                 consume(job);
             } finally {
                 busy = false;
@@ -560,6 +590,7 @@ final class PresentThread implements AutoCloseable {
     boolean quiesce(long timeoutNanos) {
         quiesced = true;
         accepting = false;
+        wakeSlotWaiter();
         long giveUpAt = System.nanoTime() + timeoutNanos;
         while (thread.isAlive() && (!initialised || busy || claimed.get() || cell.get() != null)) {
             if (System.nanoTime() > giveUpAt) {
@@ -1142,6 +1173,7 @@ final class PresentThread implements AutoCloseable {
     private void fail(Throwable throwable) {
         failure = throwable;
         accepting = false;
+        wakeSlotWaiter();
         if (stopping) {
             LSFGMine.LOGGER.debug("The present thread stopped mid-frame, as asked", throwable);
             return;
@@ -1271,6 +1303,7 @@ final class PresentThread implements AutoCloseable {
     public boolean closeAndReport() {
         accepting = false;
         stopping = true;
+        wakeSlotWaiter();
         LockSupport.unpark(thread);
         try {
             thread.join(SHUTDOWN_TIMEOUT_MILLIS);

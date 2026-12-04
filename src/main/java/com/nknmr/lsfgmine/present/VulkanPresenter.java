@@ -488,25 +488,25 @@ public final class VulkanPresenter implements AutoCloseable {
         PresentThread.Claim claim = presentThread.tryClaim();
         if (claim == null && presentThread.canAcceptSoon()) {
             long waitedFrom = System.nanoTime();
-            long refresh = displayMonitor.refreshPeriodNanos(session.isWindowHidden());
-            long batchBudget = refresh > 0L ? (long) multiplier * refresh : 0L;
-            long waitBudget = Math.min(
-                    60_000_000L,
-                    Math.max(25_000_000L, Math.max(pacer.periodNanos(), batchBudget) + 15_000_000L));
-            long deadline = waitedFrom + waitBudget;
-            boolean spinOnly = policy.isGenerating();
-            long parkAfter = waitedFrom + 250_000L;
-            while (claim == null) {
-                long now = System.nanoTime();
-                if (now >= deadline || !presentThread.canAcceptSoon() || presentFailure.get() != null) {
-                    break;
+            long deadline = waitedFrom + slotWaitBudgetNanos(multiplier);
+            Thread self = Thread.currentThread();
+            presentThread.setSlotWaiter(self);
+            try {
+                while (claim == null) {
+                    long remaining = deadline - System.nanoTime();
+                    if (remaining <= 0L || !presentThread.canAcceptSoon()
+                            || presentFailure.get() != null) {
+                        break;
+                    }
+                    claim = presentThread.tryClaim();
+                    if (claim != null) {
+                        break;
+                    }
+                    LockSupport.parkNanos(Math.min(remaining, 2_000_000L));
+                    claim = presentThread.tryClaim();
                 }
-                if (spinOnly || now < parkAfter) {
-                    Thread.onSpinWait();
-                } else {
-                    LockSupport.parkNanos(250_000L);
-                }
-                claim = presentThread.tryClaim();
+            } finally {
+                presentThread.clearSlotWaiter(self);
             }
             diagnostics.noteSlotWait(System.nanoTime() - waitedFrom);
         }
@@ -1527,31 +1527,83 @@ public final class VulkanPresenter implements AutoCloseable {
         }
     }
 
+    private long slotWaitBudgetNanos(int multiplier) {
+        long refresh = displayMonitor.refreshPeriodNanos(session.isWindowHidden());
+        long batchBudget = refresh > 0L ? (long) multiplier * refresh : 0L;
+        return Math.min(
+                60_000_000L,
+                Math.max(25_000_000L, Math.max(pacer.periodNanos(), batchBudget) + 15_000_000L));
+    }
+
     /**
-     * Opens a rendered frame: its id, then the wait Reflex asks for.
-     * <p>
-     * The id is taken whether or not Reflex is on, because it costs nothing and keeps the
-     * job record uniform. The wait only happens when the driver is pacing us.
+     * Opens a rendered frame at {@code Minecraft.runTick} HEAD:
+     * <ol>
+     *   <li>If the present thread's 1-slot handoff cell is still occupied by the previous frame,
+     *       parks cleanly until {@code PresentThread} consumes it (via direct {@code unpark}
+     *       with zero CPU spin burn) <em>before</em> input is sampled for this frame.</li>
+     *   <li>Runs NVIDIA Reflex {@code vkLatencySleepNV} if enabled.</li>
+     *   <li>Re-polls GLFW events after any non-trivial wait so mouse movement and clicks that
+     *       arrived during the wait enter <em>this</em> frame's tick and camera rather than
+     *       being delayed until {@code flipFrame()} at the end of the frame.</li>
+     * </ol>
      */
     void reflexFrameStart() {
-        if (reflex == null) {
-            return;
+        long totalPreWait = 0L;
+        PresentThread thread = presentThread;
+        if (thread != null && policy.isGenerating()
+                && session.viewState() == ViewState.ACTIVE
+                && thread.isCellOccupied() && thread.canAcceptSoon()
+                && presentFailure.get() == null) {
+            long waitedFrom = System.nanoTime();
+            long deadline = waitedFrom + slotWaitBudgetNanos(Math.max(1, resourceMultiplier));
+            Thread self = Thread.currentThread();
+            thread.setSlotWaiter(self);
+            try {
+                while (thread.isCellOccupied() && thread.canAcceptSoon()
+                        && presentFailure.get() == null) {
+                    long remaining = deadline - System.nanoTime();
+                    if (remaining <= 0L) {
+                        break;
+                    }
+                    LockSupport.parkNanos(Math.min(remaining, 2_000_000L));
+                }
+            } finally {
+                thread.clearSlotWaiter(self);
+            }
+            long waited = System.nanoTime() - waitedFrom;
+            totalPreWait += waited;
+            diagnostics.notePreFrameWait(waited);
+            FrameMetrics.time("pre_frame_wait_cpu", waited);
         }
-        if (session.viewState() == ViewState.HIDDEN
-                || session.viewState() == ViewState.UNFOCUSED) {
-            // Nothing is presented while hidden or deduplicated in the background, so a
-            // driver asked to pace frame starts to presents has nothing to pace against and
-            // would stall on its 100 ms sleep timeout.
-            framePresentId = 0L;
-            return;
+
+        if (reflex != null) {
+            if (session.viewState() == ViewState.HIDDEN
+                    || session.viewState() == ViewState.UNFOCUSED) {
+                // Nothing is presented while hidden or deduplicated in the background, so a
+                // driver asked to pace frame starts to presents has nothing to pace against and
+                // would stall on its 100 ms sleep timeout.
+                framePresentId = 0L;
+                return;
+            }
+            long sleepFrom = System.nanoTime();
+            framePresentId = reflex.beginFrame();
+            totalPreWait += System.nanoTime() - sleepFrom;
+            if (reflex.consumeSwapchainRebuild()) {
+                // Latency mode is declared when a swapchain is created and cannot be changed
+                // afterwards, so switching it takes a new one.
+                restartPresentThread = true;
+            }
         }
-        framePresentId = reflex.beginFrame();
-        if (reflex.consumeSwapchainRebuild()) {
-            // Latency mode is declared when a swapchain is created and cannot be changed
-            // afterwards, so switching it takes a new one.
-            restartPresentThread = true;
+
+        if (totalPreWait >= 500_000L && session.viewState() != ViewState.HIDDEN) {
+            org.lwjgl.glfw.GLFW.glfwPollEvents();
+            FrameMetrics.count("pre_frame_input_polls");
         }
-        reflex.mark(framePresentId, com.nknmr.lsfgmine.vulkan.NvLowLatency.MARKER_SIMULATION_START);
+
+        if (reflex != null && framePresentId != 0L) {
+            reflex.mark(framePresentId, com.nknmr.lsfgmine.vulkan.NvLowLatency.MARKER_INPUT_SAMPLE);
+            reflex.mark(framePresentId, com.nknmr.lsfgmine.vulkan.NvLowLatency.MARKER_SIMULATION_START);
+        }
     }
 
     /**

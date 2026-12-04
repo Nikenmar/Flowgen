@@ -39,6 +39,10 @@ public final class Diagnostics {
     private long slotWaitWorst;
     private int slotWaitCount;
 
+    private long preFrameWaitNanos;
+    private long preFrameWaitWorst;
+    private int preFrameWaitCount;
+
     private int framesOffered;
     private int claimsRefused;
     private long threadReportAt;
@@ -76,6 +80,12 @@ public final class Diagnostics {
         slotWaitNanos += waitedNanos;
         slotWaitWorst = Math.max(slotWaitWorst, waitedNanos);
         slotWaitCount++;
+    }
+
+    public void notePreFrameWait(long waitedNanos) {
+        preFrameWaitNanos += waitedNanos;
+        preFrameWaitWorst = Math.max(preFrameWaitWorst, waitedNanos);
+        preFrameWaitCount++;
     }
 
     public void noteAwait(long waitedNanos) {
@@ -222,12 +232,13 @@ public final class Diagnostics {
         if (LsfgConfig.debugMetrics()) {
             LSFGMine.LOGGER.info(
                     "Render thread: {} frames offered, {} refused a slot, waited {} ms total "
-                            + "over {} waits, {} ms worst, held for a slot {} times, {} ms "
-                            + "total ({} ms worst); the game drew every {} ms on average, "
-                            + "{} shortest, {} longest",
+                            + "over {} waits, {} ms worst, pre-input wait {} times ({} ms total, "
+                            + "{} ms worst), mid-frame slot wait {} times ({} ms total, {} ms "
+                            + "worst); the game drew every {} ms on average, {} shortest, {} longest",
                     framesOffered, claimsRefused, awaitNanos / 1.0e6, awaitCount,
-                    awaitWorst / 1.0e6, slotWaitCount, slotWaitNanos / 1.0e6,
-                    slotWaitWorst / 1.0e6,
+                    awaitWorst / 1.0e6,
+                    preFrameWaitCount, preFrameWaitNanos / 1.0e6, preFrameWaitWorst / 1.0e6,
+                    slotWaitCount, slotWaitNanos / 1.0e6, slotWaitWorst / 1.0e6,
                     drawCount == 0 ? 0.0 : drawTotal / (double) drawCount / 1.0e6,
                     drawMin == Long.MAX_VALUE ? 0.0 : drawMin / 1.0e6, drawMax / 1.0e6);
         }
@@ -235,6 +246,9 @@ public final class Diagnostics {
         drawMax = 0L;
         drawTotal = 0L;
         drawCount = 0;
+        preFrameWaitNanos = 0L;
+        preFrameWaitWorst = 0L;
+        preFrameWaitCount = 0;
         slotWaitNanos = 0L;
         slotWaitWorst = 0L;
         slotWaitCount = 0;
