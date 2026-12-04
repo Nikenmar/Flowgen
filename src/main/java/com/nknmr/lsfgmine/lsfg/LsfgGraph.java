@@ -11,6 +11,7 @@ package com.nknmr.lsfgmine.lsfg;
 
 import com.nknmr.lsfgmine.vulkan.VkContext;
 import com.nknmr.lsfgmine.vulkan.VkImage2D;
+import com.nknmr.lsfgmine.vulkan.VkImageArena;
 import com.nknmr.lsfgmine.vulkan.VkSampler;
 import com.nknmr.lsfgmine.vulkan.VkUniformBuffer;
 import org.lwjgl.system.MemoryUtil;
@@ -48,6 +49,7 @@ public final class LsfgGraph implements AutoCloseable {
 
     private final VkContext context;
     private final LsfgDescriptorPool pool;
+    private final VkImageArena imageArena;
     private final List<VkImage2D> images = new ArrayList<>();
     private final List<VkUniformBuffer> buffers = new ArrayList<>();
     private final List<VkSampler> samplers = new ArrayList<>();
@@ -94,6 +96,7 @@ public final class LsfgGraph implements AutoCloseable {
         this.context = context;
         this.generatedCount = outputs.size();
         this.pool = LsfgDescriptorPool.create(context, generatedCount, performance);
+        this.imageArena = new VkImageArena(context);
 
         try {
             VkSampler borderBlack = own(VkSampler.borderBlack(context));
@@ -247,6 +250,8 @@ public final class LsfgGraph implements AutoCloseable {
             image.close();
         }
         images.clear();
+        // Free backing memory chunks only after every bound VkImage has been destroyed.
+        imageArena.close();
         for (VkUniformBuffer buffer : buffers) {
             buffer.close();
         }
@@ -259,7 +264,7 @@ public final class LsfgGraph implements AutoCloseable {
     }
 
     private VkImage2D image(int width, int height, int format) {
-        VkImage2D created = VkImage2D.create(context, width, height, format);
+        VkImage2D created = VkImage2D.create(context, imageArena, width, height, format);
         images.add(created);
         return created;
     }

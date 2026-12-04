@@ -75,18 +75,20 @@ public final class VkImage2D implements AutoCloseable {
     private final VkContext context;
     private final long image;
     private final long memory;
+    private final boolean ownsMemory;
     private final long view;
     private final int width;
     private final int height;
     private final int format;
 
-    private VkImage2D(VkContext context, long image, long memory, long view,
+    private VkImage2D(VkContext context, long image, long memory, boolean ownsMemory, long view,
                       int width, int height, int format, long memoryBytes) {
         this.memoryBytes = memoryBytes;
         RESIDENT.addAndGet(memoryBytes);
         this.context = context;
         this.image = image;
         this.memory = memory;
+        this.ownsMemory = ownsMemory;
         this.view = view;
         this.width = width;
         this.height = height;
@@ -94,6 +96,15 @@ public final class VkImage2D implements AutoCloseable {
     }
 
     public static VkImage2D create(VkContext context, int width, int height, int format) {
+        return create(context, null, width, height, format);
+    }
+
+    /**
+     * Creates a device-local 2D working image, sub-allocating from {@code arena} when
+     * provided or making a standalone {@code vkAllocateMemory} call when {@code arena} is null.
+     */
+    public static VkImage2D create(
+            VkContext context, VkImageArena arena, int width, int height, int format) {
         // An extent can be shifted down to nothing by the mip chain; one pixel keeps the
         // image legal and the dispatch harmless.
         int safeWidth = Math.max(1, width);
@@ -136,21 +147,41 @@ public final class VkImage2D implements AutoCloseable {
             }
 
             long allocatedBytes = requirements.size();
-            VkMemoryAllocateInfo allocateInfo = VkMemoryAllocateInfo.calloc(stack)
-                    .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
-                    .allocationSize(allocatedBytes)
-                    .memoryTypeIndex(memoryType);
-            LongBuffer pMemory = stack.mallocLong(1);
-            int allocated = vkAllocateMemory(context.device(), allocateInfo, null, pMemory);
-            if (allocated != 0) {
-                vkDestroyImage(context.device(), image, null);
-                VkUtil.check(allocated, "vkAllocateMemory");
+            long memory;
+            long memoryOffset;
+            boolean ownsMemory;
+            if (arena != null) {
+                VkImageArena.Slice slice;
+                try {
+                    slice = arena.allocate(memoryType, allocatedBytes, requirements.alignment());
+                } catch (RuntimeException exception) {
+                    vkDestroyImage(context.device(), image, null);
+                    throw exception;
+                }
+                memory = slice.memory();
+                memoryOffset = slice.offset();
+                ownsMemory = false;
+            } else {
+                VkMemoryAllocateInfo allocateInfo = VkMemoryAllocateInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)
+                        .allocationSize(allocatedBytes)
+                        .memoryTypeIndex(memoryType);
+                LongBuffer pMemory = stack.mallocLong(1);
+                int allocated = vkAllocateMemory(context.device(), allocateInfo, null, pMemory);
+                if (allocated != 0) {
+                    vkDestroyImage(context.device(), image, null);
+                    VkUtil.check(allocated, "vkAllocateMemory");
+                }
+                memory = pMemory.get(0);
+                memoryOffset = 0L;
+                ownsMemory = true;
             }
-            long memory = pMemory.get(0);
 
-            int bound = vkBindImageMemory(context.device(), image, memory, 0L);
+            int bound = vkBindImageMemory(context.device(), image, memory, memoryOffset);
             if (bound != 0) {
-                vkFreeMemory(context.device(), memory, null);
+                if (ownsMemory) {
+                    vkFreeMemory(context.device(), memory, null);
+                }
                 vkDestroyImage(context.device(), image, null);
                 VkUtil.check(bound, "vkBindImageMemory");
             }
@@ -175,13 +206,16 @@ public final class VkImage2D implements AutoCloseable {
             LongBuffer pView = stack.mallocLong(1);
             int viewResult = vkCreateImageView(context.device(), viewInfo, null, pView);
             if (viewResult != 0) {
-                vkFreeMemory(context.device(), memory, null);
+                if (ownsMemory) {
+                    vkFreeMemory(context.device(), memory, null);
+                }
                 vkDestroyImage(context.device(), image, null);
                 VkUtil.check(viewResult, "vkCreateImageView");
             }
 
             return new VkImage2D(
-                    context, image, memory, pView.get(0), safeWidth, safeHeight, format, allocatedBytes);
+                    context, image, memory, ownsMemory, pView.get(0),
+                    safeWidth, safeHeight, format, allocatedBytes);
         }
     }
 
@@ -215,6 +249,8 @@ public final class VkImage2D implements AutoCloseable {
         RESIDENT.addAndGet(-memoryBytes);
         vkDestroyImageView(context.device(), view, null);
         vkDestroyImage(context.device(), image, null);
-        vkFreeMemory(context.device(), memory, null);
+        if (ownsMemory) {
+            vkFreeMemory(context.device(), memory, null);
+        }
     }
 }
