@@ -15,6 +15,7 @@ import com.nknmr.lsfgmine.config.LosslessLocator;
 import com.nknmr.lsfgmine.compat.BlurStrength;
 import com.nknmr.lsfgmine.compat.RuntimeSafety;
 import com.nknmr.lsfgmine.config.LsfgConfig;
+import com.nknmr.lsfgmine.core.SessionController;
 import com.nknmr.lsfgmine.lsfg.LsfgPipelines;
 import com.nknmr.lsfgmine.vulkan.LargeStack;
 import com.nknmr.lsfgmine.vulkan.VkContext;
@@ -109,8 +110,8 @@ public final class Presentation {
     /** How many mid-frame failures are absorbed before the mod believes them. */
     private static final int MAX_RECENT_FAILURES = 4;
     private static final long FAILURE_WINDOW_NANOS = 30_000_000_000L;
-    private static int recentFailures;
-    private static long firstRecentFailureNanos;
+    private static final SessionController.FailureWindow failureWindow =
+            new SessionController.FailureWindow(MAX_RECENT_FAILURES, FAILURE_WINDOW_NANOS);
     /** A reversible reason to stand aside; never written into {@link #unavailable}. */
     private static String environmentReason;
     private static boolean environmentIsWarning;
@@ -934,12 +935,9 @@ public final class Presentation {
             framePresented = false;
             return;
         }
-        if (now - firstRecentFailureNanos > FAILURE_WINDOW_NANOS) {
-            firstRecentFailureNanos = now;
-            recentFailures = 0;
-        }
-        recentFailures++;
-        if (recentFailures < MAX_RECENT_FAILURES && active != null) {
+        boolean tripped = failureWindow.record(now);
+        int recentFailures = failureWindow.count();
+        if (!tripped && active != null) {
             LSFGMine.LOGGER.error(
                     "{}; rebuilding the frame transport and keeping the window (failure {} of {})",
                     what, recentFailures, MAX_RECENT_FAILURES, throwable);
@@ -950,7 +948,7 @@ public final class Presentation {
         LSFGMine.LOGGER.error(
                 "{}; handing back to OpenGL (failure {} of {})",
                 what, recentFailures, MAX_RECENT_FAILURES, throwable);
-        if (recentFailures >= MAX_RECENT_FAILURES) {
+        if (tripped) {
             unavailable = true;
             unavailableReason = String.valueOf(throwable.getMessage());
             LSFGMine.LOGGER.error(

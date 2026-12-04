@@ -11,6 +11,10 @@ package com.nknmr.lsfgmine.present;
 
 import com.nknmr.lsfgmine.LSFGMine;
 import com.nknmr.lsfgmine.config.LsfgConfig;
+import com.nknmr.lsfgmine.core.DisplayMonitor;
+import com.nknmr.lsfgmine.core.EngagementPolicy;
+import com.nknmr.lsfgmine.core.SessionController;
+import com.nknmr.lsfgmine.diag.Diagnostics;
 import com.nknmr.lsfgmine.lsfg.CompositePass;
 import com.nknmr.lsfgmine.lsfg.LsfgGraph;
 import com.nknmr.lsfgmine.lsfg.LsfgPipeline;
@@ -90,6 +94,10 @@ public final class VulkanPresenter implements AutoCloseable {
     private final VkContext context;
     private final long surface;
     private final FramePacer pacer = new FramePacer();
+    private final EngagementPolicy policy = new EngagementPolicy();
+    private final SessionController session = new SessionController();
+    private final DisplayMonitor displayMonitor = new DisplayMonitor();
+    private final Diagnostics diagnostics = new Diagnostics();
     private final AtomicReference<Throwable> presentFailure = new AtomicReference<>();
     private final AtomicLong shownFrames = new AtomicLong();
     private final AtomicLong shownFramesSinceRead = new AtomicLong();
@@ -180,13 +188,6 @@ public final class VulkanPresenter implements AutoCloseable {
     private PresentThread presentThread;
     /** A worker that did not stop when asked; nothing may be built while it is here. */
     private PresentThread strandedThread;
-    /** Generation switched off while the takeover, and the window, are kept. */
-    private boolean parked;
-    /**
-     * The interpolation's images have been released while nobody needed them, and are
-     * built again when somebody does. See {@link #observe}.
-     */
-    private volatile boolean cold;
     private PresentThread.Claim pendingClaim;
     /** A failure asked for the transport to be built again from nothing. */
     private boolean rebuildRequested;
@@ -194,16 +195,6 @@ public final class VulkanPresenter implements AutoCloseable {
     private long workerStartNotBeforeNanos;
     /** When the current worker was started, which bounds how often a 0x0 window retries. */
     private long workerStartedAtNanos;
-    /**
-     * How soon a worker that found no drawable surface may be replaced.
-     * <p>
-     * A window at 0x0 has no swapchain to give, and a worker that cannot make one ends up
-     * out of date on its first line. Replacing it on the very next frame is what the render
-     * loop used to do - a thread started, joined and started again, every frame for as long
-     * as the window stayed that size. A quarter of a second is below anything a person
-     * waits for after restoring a window and far above the frame rate.
-     */
-    private static final long EMPTY_SURFACE_RETRY_NANOS = 250_000_000L;
     /**
      * Whether a swapchain has ever been made on this window, which is the moment OpenGL's
      * presents into it stop being seen. Latched: nothing gives the window back.
@@ -214,12 +205,6 @@ public final class VulkanPresenter implements AutoCloseable {
     private boolean presentThreadVsync;
     private int presentThreadMultiplier;
     private boolean restartPresentThread;
-    /** Volatile mirror of {@code viewState == ViewState.HIDDEN} read by the present thread. */
-    private volatile boolean windowHidden;
-    /** Cached monitor refresh period so GLFW/Win32 is not queried on every frame. */
-    private long cachedRefreshPeriodNanos;
-    private long refreshCheckedAtNanos;
-    private static final long REFRESH_CACHE_NANOS = 2_000_000_000L;
     /** When the transport was last attempted, so a failure is retried but not spun on. */
     private long lastGraphAttemptNanos;
     /** Whether that attempt failed, since only a failure is worth waiting before repeating. */
@@ -235,13 +220,6 @@ public final class VulkanPresenter implements AutoCloseable {
     private long returnedInteropJobs;
     private int realFrames;
     /**
-     * Which rendered frame's world each history slot holds, or -1 for nothing yet.
-     * <p>
-     * The slot a frame writes is chosen by its parity, and a frame that captured no world
-     * writes nothing. Without this the pair looks fresh whatever is actually in the slots.
-     */
-    private final int[] historySequence = {-1, -1};
-    /**
      * Reflex, and the id it gave this rendered frame.
      * <p>
      * Taken on the render thread where the frame begins and carried to the present thread
@@ -255,39 +233,6 @@ public final class VulkanPresenter implements AutoCloseable {
     private boolean reflexClosed;
     private long framePresentId;
     private boolean renderSubmitClosed = true;
-    /** How many pairs were refused this second because a slot was stale. */
-    private int stalePairs;
-    /**
-     * Where the render thread's time goes, reported once a second.
-     * <p>
-     * The graph timestamp brackets the whole compute buffer between a top-of-pipe and a
-     * bottom-of-pipe write, and top of pipe is not a barrier - work already queued from
-     * earlier submissions falls inside it. So a rising graph= figure may be the queue
-     * backing up rather than the shaders slowing down, and the logs say the rendered rate
-     * falls several seconds before that figure moves. These count what the render thread
-     * itself waits for, which is the half of the story nothing measures yet.
-     */
-    private long awaitNanos;
-    private int awaitCount;
-    private long awaitWorst;
-    private int claimsRefused;
-    /** What waiting for the handoff costs the render thread, which is the trade being made. */
-    private long lastDrawnAt;
-    private long drawMin = Long.MAX_VALUE;
-    private long drawMax;
-    private long drawTotal;
-    private int drawCount;
-    private long slotWaitNanos;
-    private long slotWaitWorst;
-    private int slotWaitCount;
-    private int framesOffered;
-    private long threadReportAt;
-    /** Shown against rendered over the last second, and how many seconds have been seen. */
-    private volatile double achievedRatio = 1.0d;
-    private volatile int ratioSamples;
-    /** Whether the policy has engaged once since these resources were built. */
-    private boolean everEngaged;
-    private long staleReportAt;
     private int resourceMultiplier;
     /** The flow scale the current graph was built with. */
     private double resourceFlowScale;
@@ -322,7 +267,7 @@ public final class VulkanPresenter implements AutoCloseable {
 
     /** Whether the game window is currently iconified or zero-sized. Safe from any thread. */
     boolean isWindowHidden() {
-        return windowHidden;
+        return session.isWindowHidden();
     }
 
     public void setFrameGeneration(LsfgPipelines pipelines) {
@@ -362,8 +307,7 @@ public final class VulkanPresenter implements AutoCloseable {
                 destroyFrameGeneration();
                 lsfgPipelines = null;
                 worldCaptured = false;
-                generating = false;
-                everEngaged = false;
+                policy.suspend();
                 worker.resetTimersForGraphChange();
             } finally {
                 worker.resumeAccepting();
@@ -385,7 +329,7 @@ public final class VulkanPresenter implements AutoCloseable {
      */
     private boolean flowScaleChanged() {
         double wanted = LsfgConfig.flowScale();
-        if (cold || lsfgPipelines == null || worldCapture[0] == null
+        if (session.isCold() || lsfgPipelines == null || worldCapture[0] == null
                 || wanted == resourceFlowScale) {
             flowScaleSeenAt = 0L;
             return false;
@@ -418,28 +362,25 @@ public final class VulkanPresenter implements AutoCloseable {
      * {@link #tickIdle}.
      */
     public void setParked(boolean value) {
-        if (parked == value) {
+        if (!session.setParked(value)) {
             return;
         }
-        parked = value;
-        if (parked) {
+        if (value) {
             stopGenerating();
         }
         LSFGMine.LOGGER.info(
-                parked
+                value
                         ? "Frame generation off; the window stays with Vulkan so it can be "
                                 + "switched on again"
                         : "Frame generation on again");
     }
 
     public boolean parked() {
-        return parked;
+        return session.isParked();
     }
 
     private void stopGenerating() {
-        generating = false;
-        everEngaged = false;
-        conditionsHeldSince = 0L;
+        policy.suspend();
         worldCaptured = false;
         cancelPendingClaim();
         if (reflex != null) {
@@ -566,24 +507,7 @@ public final class VulkanPresenter implements AutoCloseable {
         // This is the one call every rendered frame makes before anything can decline it.
         if (!forWorldCapture && Minecraft.getInstance().level != null) {
             long drawnAt = System.nanoTime();
-            // How evenly the game itself is producing frames.
-            //
-            // Everything else here measures how evenly the mod puts frames on the screen,
-            // and that has been the number chased all night. It is only half of what a
-            // person sees. Minecraft places the camera by real time, so a frame drawn late
-            // depicts a later instant - and a run of frames drawn unevenly judders however
-            // perfectly they are then presented. Since the render thread began waiting for
-            // a handoff slot, this thread stops at moments of the mod's choosing, so the
-            // mod is now in a position to make the game's own frames uneven while its
-            // presentation counters read beautifully.
-            if (lastDrawnAt != 0L) {
-                long interval = drawnAt - lastDrawnAt;
-                drawMin = Math.min(drawMin, interval);
-                drawMax = Math.max(drawMax, interval);
-                drawTotal += interval;
-                drawCount++;
-            }
-            lastDrawnAt = drawnAt;
+            diagnostics.noteDrawTimestamp(drawnAt);
             pacer.sample(drawnAt);
         }
         if (presentFailure.get() != null) {
@@ -592,7 +516,8 @@ public final class VulkanPresenter implements AutoCloseable {
         }
         if (pendingClaim != null) {
             if (presentThread != null && pendingClaim.epoch() == epoch
-                    && presentThread.alive() && presentThread.failure() == null && !windowHidden) {
+                    && presentThread.alive() && presentThread.failure() == null
+                    && !session.isWindowHidden()) {
                 return worldGlBuffer();
             }
             cancelPendingClaim();
@@ -635,9 +560,9 @@ public final class VulkanPresenter implements AutoCloseable {
         //
         // Neither applies while cold: the graph and the history are missing there on
         // purpose, and rebuilding them on the next frame would undo the release it follows.
-        boolean graphMissing = !cold && lsfgPipelines != null && lsfgGraph == null
+        boolean graphMissing = !session.isCold() && lsfgPipelines != null && lsfgGraph == null
                 && System.nanoTime() - lastGraphAttemptNanos > GRAPH_RETRY_NANOS;
-        boolean warmedBack = !cold && worldCapture[0] != null && history == null;
+        boolean warmedBack = !session.isCold() && worldCapture[0] != null && history == null;
         boolean needsFullCaptureRebuild = worldCapture[0] == null
                 || !worldCapture[0].matches(width, height) || rebuildRequested;
         boolean needsGraphRebuild = !needsFullCaptureRebuild
@@ -654,7 +579,7 @@ public final class VulkanPresenter implements AutoCloseable {
                             worldCapture[0] == null ? "no capture"
                                     : !worldCapture[0].matches(width, height) ? "size changed"
                                             : "rebuild requested",
-                            viewState);
+                            session.viewState());
                 }
                 recreateCapture(width, height, multiplier);
             } else {
@@ -665,7 +590,7 @@ public final class VulkanPresenter implements AutoCloseable {
                                 : resourceMultiplier != multiplier ? "multiplier changed"
                                         : graphMissing ? "graph missing"
                                                 : "flow scale changed",
-                        viewState);
+                        session.viewState());
                 rebuildFrameGenerationInPlace(width, height, multiplier);
             }
         }
@@ -720,7 +645,7 @@ public final class VulkanPresenter implements AutoCloseable {
             return 0;
         }
 
-        framesOffered++;
+        diagnostics.noteFrameOffered();
         PresentThread.Claim claim = presentThread.tryClaim();
         if (claim == null && presentThread.canAcceptSoon()) {
             // Wait for the slot rather than abandoning the frame — both while generating
@@ -729,7 +654,7 @@ public final class VulkanPresenter implements AutoCloseable {
             // transitions, causing OpenGL glfwSwapBuffers to compete with Vulkan on the
             // same HWND.
             long waitedFrom = System.nanoTime();
-            long refresh = refreshPeriodNanos();
+            long refresh = displayMonitor.refreshPeriodNanos(session.isWindowHidden());
             long batchBudget = refresh > 0L ? (long) multiplier * refresh : 0L;
             // Generous safety cap so the first batch after unpause/inventory/Alt-Tab never
             // times out and breaks history pair continuity; canAcceptSoon() still breaks
@@ -740,7 +665,7 @@ public final class VulkanPresenter implements AutoCloseable {
             long deadline = waitedFrom + waitBudget;
             // Spin while actively generating (where OS park jitter directly affects pacing),
             // and yield briefly in menus/1:1 after a short spin so idle screens don't burn a core.
-            boolean spinOnly = generating;
+            boolean spinOnly = policy.isGenerating();
             long parkAfter = waitedFrom + 250_000L;
             while (claim == null) {
                 long now = System.nanoTime();
@@ -754,16 +679,12 @@ public final class VulkanPresenter implements AutoCloseable {
                 }
                 claim = presentThread.tryClaim();
             }
-            long waited = System.nanoTime() - waitedFrom;
-            slotWaitNanos += waited;
-            slotWaitWorst = Math.max(slotWaitWorst, waited);
-            slotWaitCount++;
+            diagnostics.noteSlotWait(System.nanoTime() - waitedFrom);
         }
         if (claim == null) {
-            claimsRefused++;
-            FrameMetrics.count("claim_refusals");
+            diagnostics.noteClaimRefused();
             declineInWorld("no handoff slot");
-            reportRenderThreadWaits();
+            diagnostics.reportRenderThreadWaitsIfDue();
             return 0;
         }
         // Only the set about to be written has to be free, and with two of them that is
@@ -774,13 +695,10 @@ public final class VulkanPresenter implements AutoCloseable {
         if (committed > returnedInteropJobs) {
             long awaitFrom = System.nanoTime();
             boolean arrived = awaitVulkanSubmission(presentThread, committed);
-            long waited = System.nanoTime() - awaitFrom;
-            awaitNanos += waited;
-            awaitWorst = Math.max(awaitWorst, waited);
-            awaitCount++;
+            diagnostics.noteAwait(System.nanoTime() - awaitFrom);
             if (!arrived) {
                 presentThread.cancel(claim);
-                reportRenderThreadWaits();
+                diagnostics.reportRenderThreadWaitsIfDue();
                 return 0;
             }
             // Both buffers in one wait: the semaphore is binary, so one wait per signal.
@@ -793,7 +711,7 @@ public final class VulkanPresenter implements AutoCloseable {
             returnedInteropJobs = committed;
         }
         pendingClaim = claim;
-        reportRenderThreadWaits();
+        diagnostics.reportRenderThreadWaitsIfDue();
         return worldGlBuffer();
     }
 
@@ -846,114 +764,55 @@ public final class VulkanPresenter implements AutoCloseable {
         float compositeStrength = client.screen != null
                 ? 1.0f
                 : (blurred ? Presentation.blurStrength() : 0.0f);
-        if (blurred && client.screen == null && !reportedBlurOutlivingScreen) {
-            // Once a session, because the whole point of the change is that this frame
-            // exists at all - and if it never fires, the hook did not apply and the flicker
-            // on closing a container is still there to be explained.
-            reportedBlurOutlivingScreen = true;
-            LSFGMine.LOGGER.info(
-                    "The blur outlived the screen: keeping the finished frame on frames that "
-                            + "would otherwise have been reconstructed over a blurred picture");
+        if (blurred && client.screen == null) {
+            diagnostics.noteBlurOutlivingScreen();
         }
-        traceScreenClose(client, compositeStrength);
+        diagnostics.traceScreenClose(client.screen != null, compositeStrength);
         // The decision, not the deciding. The policy is asked once a frame from
         // wantsWorld(), which is the one call a stand-down cannot silence; asking it a
         // second time here would run its holds and its log line twice for one frame.
-        boolean worthwhile = inWorld && generating;
-        // Both halves of the pair have to be the frames the interpolation thinks they are.
-        //
-        // The world is copied into one of two slots chosen by the frame's parity, and only
-        // on a frame that actually captured one. A frame that did not - the worker was busy
-        // at the capture point, a screen was open, the mod had stood down - leaves its slot
-        // holding whatever went in two frames earlier, and nothing notices: the next frame
-        // captures into its own slot and the graph reads both, so it interpolates across a
-        // gap of two frames or twenty while believing it is spanning one.
-        //
-        // Measured in a dump: a pair whose two rendered frames are byte-identical came back
-        // with fifteen levels of error and the leaves of one tree smeared across the trunk
-        // of another. There is nothing to interpolate between two identical frames, and a
-        // fresh pair returns them untouched - so the pair was not fresh.
-        int otherSlot = (realFrames + 1) % 2;
-        boolean pairAdjacent = historySequence[otherSlot] == realFrames - 1;
-        // And adjacent in time, not only in count. See MAX_PAIR_GAP_NANOS.
-        boolean pairInTime = capturedAt - historyCapturedAt[otherSlot] < MAX_PAIR_GAP_NANOS;
-        boolean pairFresh = pairAdjacent && pairInTime;
-        if (pairAdjacent && !pairInTime && worldCaptured && inWorld) {
-            // The graph's own flow history is from before the gap as well.
+        boolean worthwhile = inWorld && policy.isGenerating();
+        SessionController.PairCheck pair = session.checkPair(realFrames, capturedAt);
+        if (pair.adjacent() && !pair.inTime() && worldCaptured && inWorld) {
             FrameMetrics.count("pairs_stale_in_time");
-            warmUpPairs = WARM_UP_PAIRS;
+            session.resetWarmUp(SessionController.DEFAULT_WARM_UP_PAIRS);
         }
         boolean interpolate = lsfgGraph != null && realFrames > 0 && inWorld && worldCaptured
-                && worthwhile && pairFresh;
-        // A pair that refreshes the graph's history without being shown. The shared stage
-        // runs, which is the part that writes history; nothing is generated from it.
-        boolean warmingUp = interpolate && warmUpPairs > 0;
+                && worthwhile && pair.fresh();
+        boolean warmingUp = interpolate && session.consumeWarmUp();
         if (warmingUp) {
-            warmUpPairs--;
             FrameMetrics.count("warm_up_pairs");
         }
         if (worldCaptured && inWorld) {
-            historySequence[realFrames % 2] = realFrames;
-            historyCapturedAt[realFrames % 2] = capturedAt;
+            session.recordHistory(realFrames, capturedAt);
         }
-        if (!pairFresh && worthwhile && worldCaptured && inWorld && realFrames > 1) {
-            stalePairs++;
-            long now = System.nanoTime();
-            if (now >= staleReportAt) {
-                staleReportAt = now + 1_000_000_000L;
-                // Worth a line of its own. A stale slot is not a refusal like the others -
-                // it means a frame WAS interpolated across a gap it did not span, and every
-                // one of those is a visibly wrong picture rather than a missing one.
-                if (LsfgConfig.debugMetrics()) {
-                    LSFGMine.LOGGER.info(
-                            "Refused {} pair(s) whose other half was stale: slots hold frames "
-                                    + "{} and {}, this frame is {}",
-                            stalePairs, historySequence[0], historySequence[1], realFrames);
-                }
-                stalePairs = 0;
-            }
+        if (!pair.fresh() && worthwhile && worldCaptured && inWorld && realFrames > 1) {
+            diagnostics.noteStalePair(
+                    session.historySequence(0), session.historySequence(1), realFrames);
         }
         if (!inWorld) {
-            historySequence[0] = -1;
-            historySequence[1] = -1;
+            session.invalidateHistory();
         }
         if (!interpolate) {
-            // Every reason looks the same from outside: no interpolation. Naming the one
-            // that refused is the difference between a minute and an afternoon, and this
-            // line has paid for itself four times in a day. It stays at info: it speaks
-            // only when a world is being drawn and something is nonetheless refusing, and
-            // being able to read that without a rebuild is worth one line a second.
-            long now = System.nanoTime();
-            if (now >= stateReportAt) {
-                stateReportAt = now + 1_000_000_000L;
-                if (LsfgConfig.debugMetrics()) {
-                    LSFGMine.LOGGER.info(
-                            "Not interpolating: level={}, paused={}, screen={}, graph={}, "
-                                    + "realFrames={}, worldCaptured={}, multiplier={}, "
-                                    + "period={} ms, refresh={} ms, graph={} ms, generating={}",
-                            client.level != null, client.isPaused(),
-                            client.screen == null ? "none" : client.screen.getClass().getSimpleName(),
-                            lsfgGraph != null, realFrames, worldCaptured, multiplier,
-                            pacer.periodNanos() / 1.0e6, refreshPeriodNanos() / 1.0e6,
-                            graphCostNanos / 1.0e6, generating);
-                }
-            }
+            diagnostics.reportNotInterpolating(
+                    client.level != null, client.isPaused(),
+                    client.screen == null ? "none" : client.screen.getClass().getSimpleName(),
+                    lsfgGraph != null, realFrames, worldCaptured, multiplier,
+                    pacer.periodNanos(), displayMonitor.refreshPeriodNanos(session.isWindowHidden()),
+                    policy.graphCostNanos(), policy.isGenerating());
         }
         if (inWorld && !interpolate) {
-            // Naming which condition refused is the difference between a minute and an
-            // afternoon: from the outside every one of them looks like "no interpolation".
-            noteRefusal(lsfgGraph == null, realFrames == 0, worldCaptured);
+            diagnostics.noteRefusal(lsfgGraph == null, realFrames == 0, worldCaptured);
         }
         int sequence = inWorld ? realFrames : 0;
         int nextRealFrames = inWorld ? realFrames + 1 : 0;
         String diagnostic = LsfgConfig.presentTest();
         int generatedDiagnostic = diagnostic.startsWith("generated")
-                ? parseIndexed("generated", diagnostic) : -2;
-        int probeDiagnostic = diagnostic.startsWith("probe") ? parseProbe(diagnostic) : -2;
-        // The interpolated world before the interface is put back on it. This is the one
-        // cut that separates a bad interpolation from a bad composite, and it is worth a
-        // key of its own: everything else shows the two of them already mixed.
-        int rawDiagnostic = diagnostic.startsWith("raw") ? parseIndexed("raw", diagnostic) : -2;
+                ? Diagnostics.parseIndexed("generated", diagnostic) : -2;
+        int probeDiagnostic = diagnostic.startsWith("probe")
+                ? Diagnostics.parseProbe(diagnostic) : -2;
+        int rawDiagnostic = diagnostic.startsWith("raw")
+                ? Diagnostics.parseIndexed("raw", diagnostic) : -2;
         // Only when a diagnostic is being looked at. The probe reads every intermediate
         // image of the chain back to the host, which at a real resolution occupies the
         // worker for six seconds - measured, at 3440x1369 - and during those six seconds
@@ -1101,7 +960,7 @@ public final class VulkanPresenter implements AutoCloseable {
     private boolean pacingDesired(boolean captures, int multiplier) {
         // Keep the swapchain pacing-capable while cold (graph released, pipelines still
         // compiled) so entering or leaving cold never forces a swapchain rebuild.
-        boolean generationCapable = lsfgGraph != null || (cold && lsfgPipelines != null);
+        boolean generationCapable = lsfgGraph != null || (session.isCold() && lsfgPipelines != null);
         return captures && generationCapable && multiplier > 1 && context.timelineSemaphores();
     }
 
@@ -1120,7 +979,7 @@ public final class VulkanPresenter implements AutoCloseable {
                                 ? "failed: " + presentThread.failure().getMessage()
                                 : !presentThread.alive() ? "worker exited"
                                         : "captures " + presentThreadCaptures + " -> " + captures,
-                        viewState);
+                        session.viewState());
             }
             stopPresentThread();
         }
@@ -1146,7 +1005,7 @@ public final class VulkanPresenter implements AutoCloseable {
             }
             return;
         }
-        if (windowHidden || !noStrandedWorker() || now < workerStartNotBeforeNanos) {
+        if (session.isWindowHidden() || !noStrandedWorker() || now < workerStartNotBeforeNanos) {
             return;
         }
         workerStartedAtNanos = now;
@@ -1191,12 +1050,9 @@ public final class VulkanPresenter implements AutoCloseable {
             epoch++;
             pacer.reset();
             worldCaptured = false;
-            everEngaged = false;
-            cold = false;
-            idleSinceNanos = 0L;
-            historySequence[0] = -1;
-            historySequence[1] = -1;
-            warmUpPairs = WARM_UP_PAIRS;
+            policy.suspend();
+            session.markWarm();
+            session.restartPairing(SessionController.DEFAULT_WARM_UP_PAIRS);
             realFrames = 0;
             probed = false;
             imagesInitialised = false;
@@ -1281,13 +1137,10 @@ public final class VulkanPresenter implements AutoCloseable {
                 };
                 allocatedHistory = true;
             }
-            historySequence[0] = -1;
-            historySequence[1] = -1;
-            warmUpPairs = WARM_UP_PAIRS;
+            session.markWarm();
+            session.restartPairing(SessionController.DEFAULT_WARM_UP_PAIRS);
             worldCaptured = false;
-            everEngaged = false;
-            cold = false;
-            idleSinceNanos = 0L;
+            policy.suspend();
             probed = false;
             resourceMultiplier = multiplier;
             resourceFlowScale = LsfgConfig.flowScale();
@@ -1878,10 +1731,10 @@ public final class VulkanPresenter implements AutoCloseable {
         // A dump exists to look at generated frames beside real ones. With generation
         // switched off, released, or with nobody in the world, it would record real frames
         // and be read as though it had caught the interpolation.
-        if (parked || cold) {
+        if (session.isParked() || session.isCold()) {
             return "Frame generation is switched off, so there are no generated frames to record.";
         }
-        if (viewState != ViewState.ACTIVE) {
+        if (session.viewState() != ViewState.ACTIVE) {
             return "Nothing is generated while a screen is open or the window is in the background.";
         }
         if (worldCapture[0] == null || lsfgGraph == null) {
@@ -1906,259 +1759,25 @@ public final class VulkanPresenter implements AutoCloseable {
         return vulkanFinished[slot].handle();
     }
 
-    private boolean refusalReported;
-    private long stateReportAt;
+    /** How long a release waits for the worker to finish what it holds. */
+    private static final long QUIESCE_TIMEOUT_NANOS = 200_000_000L;
 
-    /**
-     * Says once why a world frame was not interpolated.
-     * <p>
-     * From outside, every reason looks the same - no interpolation - and the two that are
-     * faults were each an afternoon to find. The first frame after entering a world has no
-     * pair to interpolate and is not worth reporting.
-     */
-    private void noteRefusal(boolean noGraph, boolean firstFrame, boolean worldWasCaptured) {
-        if (firstFrame || refusalReported) {
-            return;
-        }
-        refusalReported = true;
-        LSFGMine.LOGGER.info(
-                "Interpolation refused in a world: noGraph={}, worldNotCaptured={}",
-                noGraph, !worldWasCaptured);
-    }
-
-    /**
-     * Whether interpolating is worth doing at the rate the game is currently running.
-     * <p>
-     * Two things decide it, and neither is a guess. A frame shown above the display's
-     * refresh rate is never scanned out, so when the game already draws faster than the
-     * screen can show, a generated frame cannot reach anyone's eye however well it is
-     * paced. And the graph costs the GPU real time, so if one interpolation does not fit
-     * inside a rendered frame with room for the presents, the extras are recorded and then
-     * dropped - and the only thing achieved is holding the game down to the rate its own
-     * interpolation can sustain.
-     * <p>
-     * Dropped frames are the symptom of the second of those, not the sensor for it. Reading
-     * the symptom meant reacting two seconds late and reacting to load spikes as well; the
-     * cost and the period say the same thing immediately.
-     */
-    private volatile long interpolationOverrunNanos;
-    private volatile int overrunSamples;
-    /** The device time one interpolation costs, which is what decides whether it fits. */
-    private volatile long graphCostNanos;
-    private volatile int graphCostSamples;
-    private long conditionsHeldSince;
-    /** Volatile because the public status answers from threads this class does not own. */
-    private volatile boolean generating;
-    /** Said once a session, the first time a blurred frame outlived the screen over it. */
-    private boolean reportedBlurOutlivingScreen;
-
-    /**
-     * One character a frame after a screen closes, behind {@code debug_present_test=blurtrace}.
-     * <p>
-     * The question it answers is where the composite stops keeping the finished frame and
-     * goes back to reconstructing, measured against how far the blur's own animation had
-     * got. By eye those two are one event; they are not, and which of them moves when
-     * {@code fadeOutTimeMillis} is changed says which one is being seen.
-     */
-    private final char[] closeTrace = new char[300];
-    private int closeTraceLength;
-    private boolean closeTraceArmed;
-    private boolean screenWasOpen;
-
-    /**
-     * Records, for the frames after a screen closes, whether the blur was still running over
-     * them. Behind {@code debug_present_test=blurtrace} and silent otherwise.
-     */
-    private void traceScreenClose(Minecraft client, float strength) {
-        if (!"blurtrace".equals(LsfgConfig.presentTest())) {
-            return;
-        }
-        if (client.screen != null) {
-            screenWasOpen = true;
-            closeTraceArmed = false;
-            closeTraceLength = 0;
-            return;
-        }
-        if (screenWasOpen) {
-            screenWasOpen = false;
-            closeTraceArmed = true;
-            closeTraceLength = 0;
-        }
-        if (!closeTraceArmed) {
-            return;
-        }
-        // A digit is the strength this frame was composited at, in tenths: 9 is very
-        // nearly the whole frame kept as the game drew it, 0 is a frame the blur ran over
-        // but has all but finished. A dot is strength zero, so a frame reconstructed in
-        // full. Reading the strength rather than the option's truncated radius is the
-        // point: the radius is an int and reaches zero halfway through a fade that is
-        // still visibly going.
-        closeTrace[closeTraceLength++] = strength > 0.0f
-                ? (char) ('0' + Math.min(9, (int) (strength * 10.0f)))
-                : '.';
-        // Stopped once the picture has been left alone for sixteen frames running. The
-        // question is where the marking ends, not what happens for the rest of the session.
-        boolean settled = closeTraceLength >= 16
-                && closeTrace[closeTraceLength - 1] == '.'
-                && closeTrace[closeTraceLength - 16] == '.';
-        if (settled || closeTraceLength == closeTrace.length) {
-            closeTraceArmed = false;
-            LSFGMine.LOGGER.info(
-                    "After the screen closed, one character a frame - digit = composite "
-                            + "strength in tenths, dot = zero, so the frame was reconstructed "
-                            + "in full: {}",
-                    new String(closeTrace, 0, closeTraceLength));
-        }
-    }
-
-    /** Set once the policy has decided against generating, which also stops the capture. */
-    private boolean stoodDown;
-    /** When that happened, so the cost measurement that refused can be allowed to expire. */
-    private long stoodDownAt;
-    /** Consecutive refusals, which lengthen the wait before the next attempt. */
-    private int refusalsInARow;
-    /**
-     * How long a refusal stands before the mod tries once more, and how far that backs off.
-     * <p>
-     * A fixed five seconds turns a condition that is not going away into a cycle: engage,
-     * fail, stand down, wait, engage again. Seen in a log as the multiplier flipping
-     * between one and two every few seconds, which is worse to look at than either state.
-     * Each refusal in a row doubles the wait, up to a minute, and one good spell clears it.
-     */
-    private static final long RETRY_AFTER_NANOS = 5_000_000_000L;
-    private static final long RETRY_CEILING_NANOS = 60_000_000_000L;
-
-    /**
-     * What the interpolation actually cost the device, read from a timestamp bracket around
-     * the compute buffer.
-     * <p>
-     * This is the number the engagement policy gates on. It used to gate on how long the
-     * present worker blocked waiting for the previous submission, on the reasoning that a
-     * wait of zero proves the graph finished before the game drew its next frame. The
-     * reasoning holds only if waiting is the only thing that thread does between
-     * submissions, and it is not - it also paces, and a pacing sleep is charged to the wait
-     * that follows it. Measured within the same second: the wait read 19.2 ms against a
-     * rendered period of 20.9, and 18.7 against 22.8, and 20.5 against 21.6. It was
-     * reporting the frame period, which no threshold expressed as a fraction of the frame
-     * period can ever pass. The GPU said 0.75 ms.
-     * <p>
-     * So generation engaged, gathered its eight samples of "one period", stood down, waited
-     * for the evidence to expire, engaged, and stood down again, every few seconds, for as
-     * long as the mod was running. Nothing was wrong with the interpolation.
-     */
     void noteGraphCost(long nanos) {
-        long previous = graphCostNanos;
-        graphCostNanos = graphCostSamples == 0 ? nanos : previous + (nanos - previous) / 5L;
-        graphCostSamples = Math.min(graphCostSamples + 1, 16);
+        policy.noteGraphCost(nanos);
     }
 
     void noteInterpolationOverrun(long nanos) {
-        if (nanos < 0L || nanos > 500_000_000L) {
-            return;
-        }
-        // Slow to rise and quick to fall would understate a scene getting heavier, so it
-        // moves a fifth of the way each time in both directions.
-        long previous = interpolationOverrunNanos;
-        interpolationOverrunNanos = previous + (nanos - previous) / 5L;
-        overrunSamples = Math.min(overrunSamples + 1, 16);
+        policy.noteInterpolationOverrun(nanos);
     }
 
-    /**
-     * Decides whether to interpolate this frame, with the decision held for a moment so a
-     * scene that wanders across the line does not switch back and forth.
-     */
     private boolean generationWorthwhile(int multiplier) {
         long period = pacer.periodNanos();
-        long refresh = refreshPeriodNanos();
-        long overrun = interpolationOverrunNanos;
-        // Above refresh, nothing generated can be shown. Below it, one interpolation has to
-        // leave room for the presents of its own batch. An unmeasured cost fails closed:
-        // in an empty world it would be measured against a period too short to fit it
-        // anyway, and a loaded world produces a sample within a frame.
-        // It fits when the graph had finished before the game drew the next frame - that
-        // is, when the worker did not have to wait for it. A tenth of a period of slack
-        // allows for the measurement's own jitter without letting a real overrun pass.
-        //
-        // The measurement only advances while something is interpolating, so once the cost
-        // has refused it is the last thing ever measured and refuses forever. It is allowed
-        // to expire: a few seconds after standing down the evidence is dropped and the mod
-        // tries once more, which is how it notices that the heavy scene was left behind. A
-        // retry that overruns is measured again within a handful of frames and stands down
-        // again, so the worst this costs is one interpolated frame every several seconds.
-        long now = System.nanoTime();
-        long retryAfter = Math.min(RETRY_CEILING_NANOS,
-                RETRY_AFTER_NANOS << Math.min(4, Math.max(0, refusalsInARow - 1)));
-        if (stoodDown && graphCostSamples > 0 && now - stoodDownAt > retryAfter) {
-            graphCostSamples = 0;
-            graphCostNanos = 0L;
-            overrunSamples = 0;
-            interpolationOverrunNanos = 0L;
-            overrun = 0L;
-        }
-        if (stoodDown && now - stoodDownAt > retryAfter) {
-            // The same expiry for the delivery evidence: whatever was stealing the GPU may
-            // be gone, and the only way to find out is to try again.
-            ratioSamples = 0;
-            achievedRatio = 1.0d;
-        }
-        // The interpolation has to be finished by the time the frame it produces is due,
-        // and that frame is due one output step after the pair began - a rendered period
-        // divided by the multiplier. Anything inside that is in time; anything beyond it
-        // cannot be shown where it belongs however cheap it looks.
-        //
-        // The old threshold was a tenth of a period, which was never a considered figure:
-        // it was chosen against a measurement that always read one whole period, so it
-        // rejected everything and no value of it would have behaved differently. Measured
-        // with a shader pack at 3440x1440, the graph costs 3.3 to 5.1 ms against a 22 ms
-        // period - comfortably inside an 11 ms step, and three times outside a 2.2 ms tenth.
-        // At 2x, computeBudget = period / 2 (one step). At 3x/4x, the single compute
-        // submission produces N-1 generated frames, so scaling the budget to
-        // period * (multiplier - 1) / multiplier still leaves one full output step of
-        // headroom inside the rendered period without falsely tripping 3x/4x.
-        long computeBudget = multiplier <= 1
-                ? period
-                : (period * (multiplier - 1L)) / multiplier;
-        boolean fits = graphCostSamples < 8 || graphCostNanos < computeBudget;
-        // And whether any of it is reaching the screen. Fitting inside a rendered frame is
-        // not the same as being shown: under contention from outside the game the schedule
-        // stops matching where rendered frames land and the generated ones are cancelled as
-        // fast as they are made. A few seconds of that is a scene changing; a persistent
-        // ratio near one means the work is pure waste.
-        boolean reaching = !generating || ratioSamples < 4
-                || achievedRatio > 1.0d + (multiplier - 1) * 0.25d;
-        // When display_sync or VSync ties output to the monitor's refresh rate, generating
-        // frames once rendered FPS is already within 5% of refresh cannot put extra frames
-        // on screen. When running uncapped (display_sync=false and vsync=false -> IMMEDIATE),
-        // allow generation above refresh as long as the GPU graph fits inside the frame
-        // budget (keeping a 500 FPS rendered ceiling so blank menus do not spin).
-        long target = refreshPeriodNanos();
+        long target = displayMonitor.refreshPeriodNanos(session.isWindowHidden());
         boolean refreshBound = displaySyncWanted || vsync;
-        boolean roomToShow = refreshBound
-                ? (target == 0L || period > target * 21L / 20L)
-                : period > 2_000_000L;
-        // An unmeasured cost is a reason to try, not a reason to refuse: the only way to
-        // learn it is to interpolate once. The refresh test has already excluded the case
-        // where trying is pointless, so the trial can only happen where it might pay.
-        boolean wanted = multiplier > 1 && roomToShow && fits && reaching;
-        if (wanted == generating) {
-            conditionsHeldSince = 0L;
-            return generating;
-        }
-        if (conditionsHeldSince == 0L) {
-            conditionsHeldSince = now;
-            // The very first engagement after the resources were built does not wait.
-            //
-            // The hold exists so a scene wandering across the line does not switch back and
-            // forth, and that is worth half a second when the mod is deciding for itself.
-            // It is not worth anything when the frame generation box has just been ticked:
-            // the request is the evidence, and making someone watch an unchanged picture
-            // for half a second after asking for it reads as the button not working. This
-            // path is reached once per set of resources, so it cannot flap.
-            if (wanted && !everEngaged) {
-                everEngaged = true;
-                conditionsHeldSince = 0L;
-                generating = true;
-                stoodDown = false;
+        EngagementPolicy.Transition transition = policy.evaluate(
+                System.nanoTime(), multiplier, period, target, refreshBound);
+        switch (transition) {
+            case ENGAGED_AT_ONCE -> {
                 if (reflex != null) {
                     reflex.setGenerating(true);
                 }
@@ -2166,108 +1785,46 @@ public final class VulkanPresenter implements AutoCloseable {
                         "Frame generation engaged at once: rendered period {} ms, "
                                 + "wanted period {} ms",
                         period / 1.0e6, target / 1.0e6);
-                return true;
             }
-            return generating;
+            case ENGAGED, STOOD_DOWN -> {
+                boolean active = transition == EngagementPolicy.Transition.ENGAGED;
+                if (reflex != null) {
+                    reflex.setGenerating(active);
+                }
+                LSFGMine.LOGGER.info(
+                        "Frame generation {}: rendered period {} ms, wanted period {} ms, "
+                                + "interpolation costs {} ms on the device (worker waited {} ms)",
+                        active ? "engaged" : "stood down",
+                        period / 1.0e6, target / 1.0e6,
+                        policy.graphCostNanos() / 1.0e6,
+                        policy.interpolationOverrunNanos() / 1.0e6);
+            }
+            case NONE -> {
+            }
         }
-        // Half a second to start, a full second to stop: quicker to give up than to commit.
-        long hold = wanted ? 500_000_000L : 1_000_000_000L;
-        if (now - conditionsHeldSince < hold) {
-            return generating;
-        }
-        conditionsHeldSince = 0L;
-        generating = wanted;
-        stoodDown = !wanted;
-        stoodDownAt = now;
-        refusalsInARow = wanted ? 0 : refusalsInARow + 1;
-        if (reflex != null) {
-            reflex.setGenerating(wanted);
-        }
-        LSFGMine.LOGGER.info(
-                "Frame generation {}: rendered period {} ms, wanted period {} ms, "
-                        + "interpolation costs {} ms on the device (worker waited {} ms)",
-                wanted ? "engaged" : "stood down",
-                period / 1.0e6, target / 1.0e6, graphCostNanos / 1.0e6, overrun / 1.0e6);
-        return generating;
+        return policy.isGenerating();
     }
 
-    /** What the last frame said about who is looking. See {@link ViewState}. */
-    private ViewState viewState = ViewState.MENU;
-    /** When the presenter last became parked or hidden, or zero while it is neither. */
-    private long idleSinceNanos;
-    /**
-     * Pairs still to be interpolated without being shown, after the history went stale.
-     * <p>
-     * The graph carries history of its own besides the two source slots: a ring of flow
-     * estimates per pyramid level, three deep at the finest level and two at the rest,
-     * written one slot per pair in rotation. Refusing to interpolate across a gap protects
-     * the source slots and nothing else - the first generated frame after the gap is
-     * searched against flow from before it, which is a smear of a picture a minute old.
-     * Running the shared stage over three fresh pairs rewrites every slot of every ring,
-     * because a ring of three written in rotation is replaced by any three in a row; the
-     * frames of those pairs are presented one for one.
-     */
-    private int warmUpPairs = WARM_UP_PAIRS;
-    private static final int WARM_UP_PAIRS = 3;
-    /** When each history slot's world was captured, so a pair can be too far apart in time. */
-    private final long[] historyCapturedAt = new long[2];
-    /**
-     * The longest two captures may be apart and still be a pair.
-     * <p>
-     * Adjacent by count is not adjacent in time. A throttling mod drawing once a second, a
-     * stall while a chunk loads, a pause the game never reported: each leaves two frames
-     * next to each other in sequence with seconds between them, and the pairing test used
-     * to pass them. The same bound the pacer uses to decide a sample is not a frame time.
-     */
-    private static final long MAX_PAIR_GAP_NANOS = 250_000_000L;
-    /**
-     * How long parked or hidden before the interpolation's images are released.
-     * <p>
-     * Long enough that a glance at another window or a quick toggle keeps everything warm;
-     * short enough that the memory comes back while the player is still away. Chosen by
-     * the person playing, on 2026-09-14.
-     */
-    private static final long COLD_AFTER_NANOS = 10_000_000_000L;
-    /** How long a release waits for the worker to finish what it holds. */
-    private static final long QUIESCE_TIMEOUT_NANOS = 200_000_000L;
-
-    /**
-     * Takes this frame's view state, and does what changing into it asks for. Render thread,
-     * called from the capture and from the present, and cheap to call twice.
-     * <p>
-     * Leaving play stops generation without the policy's stand-down, which backs off for
-     * seconds to a minute because a heavy scene is still the same scene a moment later. A
-     * screen closing or a window refocused is undone at once, and must not inherit that.
-     * Coming back starts the pairing over, and after a stretch of not being looked at it
-     * also forgets the cadence: a throttling mod's one frame a second is not the rate the
-     * game is about to draw at.
-     */
     ViewState observe(ViewState now) {
-        windowHidden = now == ViewState.HIDDEN;
-        ViewState previous = viewState;
-        if (previous != now) {
-            viewState = now;
+        SessionController.ViewTransition transition = session.observe(now);
+        if (transition.changed()) {
             FrameMetrics.count("view_changes");
-            if (previous == ViewState.ACTIVE) {
+            if (transition.suspendGeneration()) {
                 suspendGeneration();
-            } else if (now == ViewState.ACTIVE) {
-                restartPairing(previous == ViewState.HIDDEN || previous == ViewState.UNFOCUSED);
+            } else if (transition.restartPairing()) {
+                restartPairing(transition.forgetCadence());
             }
-            if (previous == ViewState.HIDDEN && now != ViewState.HIDDEN) {
+            if (transition.wakeHiddenWorker()) {
                 PresentThread thread = presentThread;
                 if (thread != null) {
                     thread.wakeIfWaiting();
                 }
             }
-            // Screens open and close all the time and are not worth a line; the window
-            // going away and coming back is, since it explains a stretch of the log.
-            boolean away = now == ViewState.HIDDEN || now == ViewState.UNFOCUSED;
-            boolean wasAway = previous == ViewState.HIDDEN || previous == ViewState.UNFOCUSED;
-            if (away) {
+            if (transition.wentAway()) {
                 LSFGMine.LOGGER.info(
                         "Window {}; nothing is generated until it is in front again",
                         now == ViewState.HIDDEN ? "hidden" : "in the background");
-            } else if (wasAway) {
+            } else if (transition.returnedFromAway()) {
                 LSFGMine.LOGGER.info("Window in front again");
             }
         }
@@ -2277,73 +1834,39 @@ public final class VulkanPresenter implements AutoCloseable {
 
     /** The state the last {@link #observe} saw. */
     ViewState viewState() {
-        return viewState;
+        return session.viewState();
     }
 
     private void suspendGeneration() {
-        generating = false;
-        everEngaged = false;
-        conditionsHeldSince = 0L;
+        policy.suspend();
         worldCaptured = false;
         // Release any claim reserved by captureWorld() earlier in this frame so a mid-frame
         // transition to HIDDEN cannot leave PresentThread.claimed stuck true.
         cancelPendingClaim();
-        // Reflex is left believing generation runs. Telling it otherwise switches a
-        // configured sleep mode on for the length of a tab-out, and turning a sleep mode on
-        // or off asks for a new swapchain - one per alt-tab, for nothing.
+        // Reflex is left believing generation runs so alt-tabbing does not trigger a
+        // swapchain rebuild for nothing.
     }
 
     private void restartPairing(boolean forgetCadence) {
-        historySequence[0] = -1;
-        historySequence[1] = -1;
-        warmUpPairs = WARM_UP_PAIRS;
+        session.restartPairing(SessionController.DEFAULT_WARM_UP_PAIRS);
         if (forgetCadence) {
             pacer.reset();
-            lastDrawnAt = 0L;
-            ratioSamples = 0;
-            achievedRatio = 1.0d;
+            diagnostics.resetDrawTimer();
+            policy.resetRatioEvidence();
         }
     }
 
-    /**
-     * Releases the interpolation's images once nobody has needed them for a while.
-     * <p>
-     * Only the Vulkan images: the graph, its generated and composed outputs, and the two
-     * history slots - about three quarters of what the mod holds at 3440x1440. The final
-     * transport, the real frame, the semaphores and the swapchain stay, because those are
-     * what go on putting frames on the screen, and the swapchain is the window.
-     * <p>
-     * The world transport buffers stay as well, although nothing reads them while cold. An
-     * OpenGL semaphore wait already queued names those buffers, and freeing a buffer that a
-     * pending wait refers to is something neither specification describes. Forty megabytes
-     * is not worth a behaviour nobody can look up.
-     * <p>
-     * No worker is stopped. A hidden window cannot be given a new swapchain, so stopping the
-     * worker there would leave the window without one for as long as it stays hidden - the
-     * one arrangement known to lose it. The worker is quiesced instead: it takes no new job,
-     * finishes the one it holds, and the queue is waited idle before anything is freed.
-     */
     private void tickIdle() {
-        boolean idle = parked || viewState == ViewState.HIDDEN;
-        long now = System.nanoTime();
-        if (!idle) {
-            idleSinceNanos = 0L;
-            if (cold) {
-                // Built again by the next beginFrame, which finds the history missing.
-                cold = false;
-                LSFGMine.LOGGER.info("Frame generation wanted again; rebuilding its images");
-            }
+        int action = session.tickIdle(System.nanoTime());
+        if (action > 0) {
+            LSFGMine.LOGGER.info("Frame generation wanted again; rebuilding its images");
             return;
         }
-        if (idleSinceNanos == 0L) {
-            idleSinceNanos = now;
-            return;
-        }
-        if (cold || now - idleSinceNanos < COLD_AFTER_NANOS || !noStrandedWorker()) {
+        if (action >= 0 || !noStrandedWorker()) {
             return;
         }
         if (lsfgGraph == null && history == null) {
-            cold = true;
+            session.markCold();
             return;
         }
         cancelPendingClaim();
@@ -2365,16 +1888,13 @@ public final class VulkanPresenter implements AutoCloseable {
                 }
                 history = null;
             }
-            historySequence[0] = -1;
-            historySequence[1] = -1;
             worldCaptured = false;
-            generating = false;
-            everEngaged = false;
-            cold = true;
+            policy.suspend();
+            session.markCold();
             LSFGMine.LOGGER.info(
                     "Frame generation unused for {} seconds; released {} MB of its images and "
                             + "kept the window",
-                    COLD_AFTER_NANOS / 1_000_000_000L,
+                    SessionController.COLD_AFTER_NANOS / 1_000_000_000L,
                     (before - VkImage2D.residentBytes()) / (1024 * 1024));
         } finally {
             if (thread != null) {
@@ -2383,32 +1903,8 @@ public final class VulkanPresenter implements AutoCloseable {
         }
     }
 
-    /**
-     * Whether the world is worth reading back this frame.
-     * <p>
-     * The world capture exists only to be interpolated, and reading it costs a full frame
-     * of bandwidth across the bus. While the mod is stood down nothing will interpolate it,
-     * so it is not read - which is what lets standing down give the frames back in full
-     * rather than merely stop generating.
-     */
-    /**
-     * Whether this mod is actually putting frames on the screen right now.
-     * <p>
-     * The question the caller is really asking is whether a refused frame can be thrown
-     * away without the screen going still, and "generation is switched on" does not answer
-     * it. Generation being on is a decision; presenting is an outcome, and the two come
-     * apart exactly when something has gone wrong - a worker that has stopped keeping up
-     * refuses every frame, and if those are dropped on the strength of the decision alone
-     * the picture simply stops. Measured in the session that introduced this: fifty frames
-     * offered and fifty refused in one second, with the graph having slowed from 3 ms to
-     * 37, and nothing reaching the screen at all.
-     * <p>
-     * So it asks the outcome. Two rendered periods of silence is far longer than the
-     * fraction of one that separates our presents when this is working, and short enough
-     * that the game takes the window back before a person could see the picture stop.
-     */
     public boolean presentingNow() {
-        if (!generating) {
+        if (!policy.isGenerating()) {
             return false;
         }
         long last = lastShownNanos.get();
@@ -2419,145 +1915,29 @@ public final class VulkanPresenter implements AutoCloseable {
         return silence < Math.max(2L * pacer.periodNanos(), 33_000_000L);
     }
 
-    /**
-     * Says, once a second, why a frame drawn in a world was left to OpenGL.
-     * <p>
-     * The refusal diagnostic lived in endFrame, which only runs on a frame this method
-     * accepted - so the one state worth explaining, the mod declining every frame, was the
-     * one state it could not report. Measured: a session where the debug line went back to
-     * vanilla the moment the world appeared and the log said nothing at all after
-     * ReceivingLevelScreen.
-     */
     private void declineInWorld(String reason) {
-        if (Minecraft.getInstance().level == null) {
-            return;
-        }
-        long now = System.nanoTime();
-        if (now < declineReportAt) {
-            return;
-        }
-        declineReportAt = now + 1_000_000_000L;
-        FrameMetrics.count("declined_frames");
-        if (LsfgConfig.debugMetrics()) {
-            LSFGMine.LOGGER.info(
-                    "Frame declined: {} (generating={}, stoodDown={}, graph={}, "
-                            + "captureSlot={}, worldCaptured={})",
-                    reason, generating, stoodDown, lsfgGraph != null, captureSlot, worldCaptured);
-        }
+        diagnostics.declineInWorld(
+                Minecraft.getInstance().level != null,
+                reason,
+                policy.isGenerating(),
+                policy.isStoodDown(),
+                lsfgGraph != null,
+                captureSlot,
+                worldCaptured);
     }
 
-    private long declineReportAt;
-
     public boolean wantsWorld() {
-        if (parked) {
-            // Asked before the policy, and it answers for it: a parked presenter is off by
-            // the player's own decision, not because the card could not keep up, and the
-            // policy has no say in that.
-            if (generating) {
+        if (session.isParked()) {
+            if (policy.isGenerating()) {
                 stopGenerating();
             }
             return false;
         }
-        // Asked before the policy as well, and for the same reason: nobody is watching the
-        // world, which is not the policy's question. Letting the policy go on deciding
-        // while a screen is open kept generation engaged behind an inventory, which spent
-        // the whole graph on frames the composite then replaced with the real one, and kept
-        // the render thread waiting for a handoff slot on frames that had nothing to hand.
         if (observe(ViewState.read()) != ViewState.ACTIVE || lsfgGraph == null) {
             return false;
         }
-        // The policy is asked here, and this is the only place it can be asked from.
-        //
-        // It used to be asked in endFrame, above every other test, with a comment saying
-        // that this was deliberate so standing down could not become a one-way door. The
-        // reasoning was right and the position was wrong: endFrame runs only on a frame
-        // that beginFrame accepted, beginFrame refuses a frame whose world was not
-        // captured, and the world is not captured while stood down. The answer set the
-        // flag, the flag stopped the capture, the missing capture refused the frame, the
-        // refused frame skipped endFrame, and endFrame held the only question that could
-        // have cleared the flag. The door was built around its own handle.
-        //
-        // Measured: eight consecutive seconds of "103 frames offered, 103 refused a slot"
-        // without a single line from the policy, because nothing asked it.
-        //
-        // This call runs before anything can decline the frame, on every frame that draws a
-        // world, so there is no state the mod can reach where it stops asking.
         generationWorthwhile(Math.max(1, resourceMultiplier));
-        return !stoodDown;
-    }
-
-    /** The display's refresh period (cached to avoid per-frame GLFW/Win32 queries), or zero. */
-    private long refreshPeriodNanos() {
-        long now = System.nanoTime();
-        if (windowHidden) {
-            return cachedRefreshPeriodNanos;
-        }
-        if (refreshCheckedAtNanos != 0L && now - refreshCheckedAtNanos < REFRESH_CACHE_NANOS) {
-            return cachedRefreshPeriodNanos;
-        }
-        refreshCheckedAtNanos = now;
-        try {
-            long monitor = monitorUnderTheWindow();
-            if (monitor == 0L) {
-                return cachedRefreshPeriodNanos;
-            }
-            org.lwjgl.glfw.GLFWVidMode mode = org.lwjgl.glfw.GLFW.glfwGetVideoMode(monitor);
-            if (mode == null || mode.refreshRate() <= 0) {
-                return cachedRefreshPeriodNanos;
-            }
-            cachedRefreshPeriodNanos = 1_000_000_000L / mode.refreshRate();
-            return cachedRefreshPeriodNanos;
-        } catch (Throwable throwable) {
-            return cachedRefreshPeriodNanos;
-        }
-    }
-
-    /**
-     * The monitor the window is actually on, falling back to the primary one.
-     * Returns 0 when the window is minimised/iconic (e.g. Win32 -32000,-32000) so the caller
-     * keeps its cached refresh rate instead of falling back to a slower primary display.
-     */
-    private long monitorUnderTheWindow() {
-        long window = Minecraft.getInstance().getWindow().getWindow();
-        long primary = org.lwjgl.glfw.GLFW.glfwGetPrimaryMonitor();
-        if (window == 0L) {
-            return primary;
-        }
-        try {
-            int[] windowX = new int[1];
-            int[] windowY = new int[1];
-            int[] windowWidth = new int[1];
-            int[] windowHeight = new int[1];
-            org.lwjgl.glfw.GLFW.glfwGetWindowPos(window, windowX, windowY);
-            org.lwjgl.glfw.GLFW.glfwGetWindowSize(window, windowWidth, windowHeight);
-            if (windowWidth[0] <= 0 || windowHeight[0] <= 0
-                    || windowX[0] <= -16000 || windowY[0] <= -16000) {
-                return 0L;
-            }
-            int centreX = windowX[0] + windowWidth[0] / 2;
-            int centreY = windowY[0] + windowHeight[0] / 2;
-            org.lwjgl.PointerBuffer monitors = org.lwjgl.glfw.GLFW.glfwGetMonitors();
-            if (monitors == null) {
-                return primary;
-            }
-            for (int i = 0; i < monitors.limit(); i++) {
-                long monitor = monitors.get(i);
-                int[] monitorX = new int[1];
-                int[] monitorY = new int[1];
-                org.lwjgl.glfw.GLFW.glfwGetMonitorPos(monitor, monitorX, monitorY);
-                org.lwjgl.glfw.GLFWVidMode mode = org.lwjgl.glfw.GLFW.glfwGetVideoMode(monitor);
-                if (mode == null) {
-                    continue;
-                }
-                if (centreX >= monitorX[0] && centreX < monitorX[0] + mode.width()
-                        && centreY >= monitorY[0] && centreY < monitorY[0] + mode.height()) {
-                    return monitor;
-                }
-            }
-        } catch (Throwable ignored) {
-            // Any of this failing means the window is somewhere GLFW will not describe.
-        }
-        return primary;
+        return !policy.isStoodDown();
     }
 
     void noteVulkanSubmission() {
@@ -2586,7 +1966,7 @@ public final class VulkanPresenter implements AutoCloseable {
         if (reflex == null) {
             return;
         }
-        if (viewState == ViewState.HIDDEN) {
+        if (session.viewState() == ViewState.HIDDEN) {
             // Nothing is presented while hidden, so a driver asked to pace frame starts to
             // presents has nothing to pace against and answers every sleep with its timeout:
             // a tenth of a second per frame, spent on a window nobody can see. An id of zero
@@ -2683,11 +2063,7 @@ public final class VulkanPresenter implements AutoCloseable {
      * Better to stand aside and give the frames back whole.
      */
     void noteAchievedRatio(long shown, long rendered) {
-        if (rendered <= 0L) {
-            return;
-        }
-        achievedRatio = (double) shown / (double) rendered;
-        ratioSamples = Math.min(ratioSamples + 1, 8);
+        policy.noteAchievedRatio(shown, rendered);
     }
 
     /**
@@ -2724,7 +2100,7 @@ public final class VulkanPresenter implements AutoCloseable {
                 world >> 20, finished >> 20, real == null ? 0L : real.memoryBytes() >> 20,
                 histories >> 20, graph == null ? 0L : graph.memoryBytes() >> 20,
                 sumMemory(generatedOutputs) >> 20, sumMemory(composedOutputs) >> 20,
-                cold ? " (cold)" : "");
+                session.isCold() ? " (cold)" : "");
     }
 
     private static long sumMemory(List<VkImage2D> images) {
@@ -2735,43 +2111,6 @@ public final class VulkanPresenter implements AutoCloseable {
             total += image == null ? 0L : image.memoryBytes();
         }
         return total;
-    }
-
-    /** Once a second, and only while something is actually being offered. */
-    private void reportRenderThreadWaits() {
-        long now = System.nanoTime();
-        if (threadReportAt == 0L) {
-            threadReportAt = now + 1_000_000_000L;
-            return;
-        }
-        if (now < threadReportAt) {
-            return;
-        }
-        threadReportAt = now + 1_000_000_000L;
-        if (LsfgConfig.debugMetrics()) {
-            LSFGMine.LOGGER.info(
-                    "Render thread: {} frames offered, {} refused a slot, waited {} ms total "
-                            + "over {} waits, {} ms worst, held for a slot {} times, {} ms "
-                            + "total ({} ms worst); the game drew every {} ms on average, "
-                            + "{} shortest, {} longest",
-                    framesOffered, claimsRefused, awaitNanos / 1.0e6, awaitCount,
-                    awaitWorst / 1.0e6, slotWaitCount, slotWaitNanos / 1.0e6,
-                    slotWaitWorst / 1.0e6,
-                    drawCount == 0 ? 0.0 : drawTotal / (double) drawCount / 1.0e6,
-                    drawMin == Long.MAX_VALUE ? 0.0 : drawMin / 1.0e6, drawMax / 1.0e6);
-        }
-        drawMin = Long.MAX_VALUE;
-        drawMax = 0L;
-        drawTotal = 0L;
-        drawCount = 0;
-        slotWaitNanos = 0L;
-        slotWaitWorst = 0L;
-        slotWaitCount = 0;
-        framesOffered = 0;
-        claimsRefused = 0;
-        awaitNanos = 0L;
-        awaitCount = 0;
-        awaitWorst = 0L;
     }
 
     void noteRenderedFrame() {
@@ -2823,7 +2162,7 @@ public final class VulkanPresenter implements AutoCloseable {
 
     /** Whether the interpolation is producing frames beyond the ones the game drew. */
     public boolean isGenerating() {
-        return generating;
+        return policy.isGenerating();
     }
 
     void publishFailure(Throwable throwable) {
@@ -2975,26 +2314,6 @@ public final class VulkanPresenter implements AutoCloseable {
             image.close();
         }
         composedOutputs.clear();
-    }
-
-    /** Reads the index off a {@code <name><n>} diagnostic key, or zero for a bare name. */
-    private static int parseIndexed(String name, String test) {
-        if (name.equals(test)) {
-            return 0;
-        }
-        try {
-            return Integer.parseInt(test.substring(name.length()));
-        } catch (NumberFormatException exception) {
-            return -1;
-        }
-    }
-
-    private static int parseProbe(String test) {
-        try {
-            return Integer.parseInt(test.substring("probe".length()));
-        } catch (NumberFormatException exception) {
-            return -1;
-        }
     }
 
     private static void memoryBarrier(

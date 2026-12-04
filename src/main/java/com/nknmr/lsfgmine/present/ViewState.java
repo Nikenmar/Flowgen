@@ -25,7 +25,7 @@ import org.lwjgl.glfw.GLFW;
  * tracks it: none of them is a dependency, and they own the focus and iconify callbacks
  * already, so reading the attributes takes nothing from them.
  */
-enum ViewState {
+public enum ViewState {
     /**
      * Minimised, or a window with no area. Nothing drawn now can be seen, so nothing is
      * captured, generated or presented - and no worker is replaced, because a swapchain
