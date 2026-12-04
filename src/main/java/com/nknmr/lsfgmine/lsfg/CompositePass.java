@@ -440,13 +440,20 @@ public final class CompositePass implements AutoCloseable {
             }
             """;
 
+    private static final LsfgPipeline.Layout LAYOUT = new LsfgPipeline.Layout(0, 4, 0, 0);
+    private static volatile byte[] compositeSpirv;
+    private static volatile byte[] maskSpirv;
+
     private final LsfgPipeline pipeline;
+    private final boolean ownsPipeline;
     private final LsfgPass pass;
     private final int groupsX;
     private final int groupsY;
 
-    private CompositePass(LsfgPipeline pipeline, LsfgPass pass, int groupsX, int groupsY) {
+    private CompositePass(
+            LsfgPipeline pipeline, boolean ownsPipeline, LsfgPass pass, int groupsX, int groupsY) {
         this.pipeline = pipeline;
+        this.ownsPipeline = ownsPipeline;
         this.pass = pass;
         this.groupsX = groupsX;
         this.groupsY = groupsY;
@@ -501,6 +508,44 @@ public final class CompositePass implements AutoCloseable {
             }
             """;
 
+    /** Compiles the shared composite pipeline once per Vulkan device (SPIR-V cached per JVM). */
+    public static LsfgPipeline createPipeline(VkContext context) {
+        return LsfgPipeline.create(context, compositeSpirv(), LAYOUT, Float.BYTES);
+    }
+
+    /** Compiles the diagnostic mask pipeline once per Vulkan device (SPIR-V cached per JVM). */
+    public static LsfgPipeline createMaskPipeline(VkContext context) {
+        return LsfgPipeline.create(context, maskSpirv(), LAYOUT, Float.BYTES);
+    }
+
+    /**
+     * Binds one set of images to an already-compiled shared composite pipeline — allocates
+     * only a descriptor set out of {@code pool}, avoiding repeated shaderc/pipeline builds.
+     */
+    public static CompositePass bind(
+            VkContext context,
+            LsfgDescriptorPool pool,
+            LsfgPipeline sharedPipeline,
+            VkImage2D generatedWorld,
+            VkImage2D realFrame,
+            VkImage2D realWorld,
+            VkImage2D result
+    ) {
+        LsfgPass pass = new LsfgPass.Builder()
+                .storageRead(generatedWorld)
+                .storageRead(realFrame)
+                .storageRead(realWorld)
+                .storage(result)
+                .build(context, pool, sharedPipeline);
+        return new CompositePass(
+                sharedPipeline,
+                false,
+                pass,
+                ceilDiv(result.width(), GROUP_SIZE),
+                ceilDiv(result.height(), GROUP_SIZE)
+        );
+    }
+
     public static CompositePass create(
             VkContext context,
             LsfgDescriptorPool pool,
@@ -509,8 +554,7 @@ public final class CompositePass implements AutoCloseable {
             VkImage2D realWorld,
             VkImage2D result
     ) {
-        return build(context, pool, generatedWorld, realFrame, realWorld, result,
-                thresholds(SOURCE, "32.0", "96.0"));
+        return build(context, pool, generatedWorld, realFrame, realWorld, result, compositeSpirv());
     }
 
     /** As {@link #create}, but writes the classifier itself instead of the picture. */
@@ -522,7 +566,25 @@ public final class CompositePass implements AutoCloseable {
             VkImage2D realWorld,
             VkImage2D result
     ) {
-        return build(context, pool, generatedWorld, realFrame, realWorld, result, MASK_SOURCE);
+        return build(context, pool, generatedWorld, realFrame, realWorld, result, maskSpirv());
+    }
+
+    private static byte[] compositeSpirv() {
+        byte[] cached = compositeSpirv;
+        if (cached == null) {
+            cached = compile(thresholds(SOURCE, "32.0", "96.0"));
+            compositeSpirv = cached;
+        }
+        return cached;
+    }
+
+    private static byte[] maskSpirv() {
+        byte[] cached = maskSpirv;
+        if (cached == null) {
+            cached = compile(MASK_SOURCE);
+            maskSpirv = cached;
+        }
+        return cached;
     }
 
     private static String thresholds(String source, String tint, String drawn) {
@@ -536,10 +598,9 @@ public final class CompositePass implements AutoCloseable {
             VkImage2D realFrame,
             VkImage2D realWorld,
             VkImage2D result,
-            String source
+            byte[] spirv
     ) {
-        LsfgPipeline pipeline = LsfgPipeline.create(
-                context, compile(source), new LsfgPipeline.Layout(0, 4, 0, 0), Float.BYTES);
+        LsfgPipeline pipeline = LsfgPipeline.create(context, spirv, LAYOUT, Float.BYTES);
         try {
             LsfgPass pass = new LsfgPass.Builder()
                     // The first three are inputs. Declaring them as plain storage images
@@ -553,6 +614,7 @@ public final class CompositePass implements AutoCloseable {
                     .build(context, pool, pipeline);
             return new CompositePass(
                     pipeline,
+                    true,
                     pass,
                     ceilDiv(result.width(), GROUP_SIZE),
                     ceilDiv(result.height(), GROUP_SIZE)
@@ -626,6 +688,8 @@ public final class CompositePass implements AutoCloseable {
 
     @Override
     public void close() {
-        pipeline.close();
+        if (ownsPipeline) {
+            pipeline.close();
+        }
     }
 }

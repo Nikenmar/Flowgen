@@ -165,8 +165,8 @@ public final class LsfgPipeline implements AutoCloseable {
                     .layout(pipelineLayout);
 
             LongBuffer pPipeline = stack.mallocLong(1);
-            int pipelineResult =
-                    vkCreateComputePipelines(context.device(), 0L, pipelineInfo, null, pPipeline);
+            int pipelineResult = vkCreateComputePipelines(
+                    context.device(), context.pipelineCache(), pipelineInfo, null, pPipeline);
             if (pipelineResult != 0) {
                 vkDestroyPipelineLayout(context.device(), pipelineLayout, null);
                 vkDestroyDescriptorSetLayout(context.device(), descriptorSetLayout, null);

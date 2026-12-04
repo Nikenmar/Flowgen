@@ -34,12 +34,16 @@ import org.lwjgl.vulkan.VkPhysicalDeviceFeatures2;
 import org.lwjgl.vulkan.VkPhysicalDeviceProperties2;
 import org.lwjgl.vulkan.VkPhysicalDeviceVulkan11Features;
 import org.lwjgl.vulkan.VkPhysicalDeviceVulkan12Features;
+import org.lwjgl.vulkan.VkPipelineCacheCreateInfo;
 import org.lwjgl.vulkan.VkQueue;
 import org.lwjgl.vulkan.VkQueueFamilyProperties;
 
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.nio.LongBuffer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -58,17 +62,21 @@ import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
 import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
 import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
 import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
 import static org.lwjgl.vulkan.VK10.VK_TRUE;
 import static org.lwjgl.vulkan.VK10.vkCreateCommandPool;
 import static org.lwjgl.vulkan.VK10.vkCreateDevice;
 import static org.lwjgl.vulkan.VK10.vkCreateInstance;
+import static org.lwjgl.vulkan.VK10.vkCreatePipelineCache;
 import static org.lwjgl.vulkan.VK10.vkDestroyCommandPool;
 import static org.lwjgl.vulkan.VK10.vkDestroyDevice;
 import static org.lwjgl.vulkan.VK10.vkDestroyInstance;
+import static org.lwjgl.vulkan.VK10.vkDestroyPipelineCache;
 import static org.lwjgl.vulkan.VK10.vkEnumerateDeviceExtensionProperties;
 import static org.lwjgl.vulkan.VK10.vkEnumerateInstanceLayerProperties;
 import static org.lwjgl.vulkan.VK10.vkEnumeratePhysicalDevices;
 import static org.lwjgl.vulkan.VK10.vkGetDeviceQueue;
+import static org.lwjgl.vulkan.VK10.vkGetPipelineCacheData;
 import static org.lwjgl.vulkan.VK10.vkGetPhysicalDeviceMemoryProperties;
 import static org.lwjgl.vulkan.VK10.vkGetPhysicalDeviceProperties;
 import static org.lwjgl.vulkan.VK10.vkGetPhysicalDeviceQueueFamilyProperties;
@@ -148,6 +156,8 @@ public final class VkContext implements AutoCloseable {
         }
     }
     private static final String VALIDATION_LAYER = "VK_LAYER_KHRONOS_validation";
+    private static final Path PIPELINE_CACHE_FILE = Paths.get("config", "lsfgmine-pipeline.cache");
+    private static final long MAX_PIPELINE_CACHE_BYTES = 16L * 1024L * 1024L;
 
     private final VkInstance instance;
     private final VkPhysicalDevice physicalDevice;
@@ -155,6 +165,7 @@ public final class VkContext implements AutoCloseable {
     private final VkQueue queue;
     private final int queueFamilyIndex;
     private final long commandPool;
+    private final long pipelineCache;
     private final VkPhysicalDeviceMemoryProperties memoryProperties;
     private final String deviceName;
     private final boolean float16;
@@ -170,6 +181,7 @@ public final class VkContext implements AutoCloseable {
             VkQueue queue,
             int queueFamilyIndex,
             long commandPool,
+            long pipelineCache,
             VkPhysicalDeviceMemoryProperties memoryProperties,
             String deviceName,
             boolean float16,
@@ -183,6 +195,7 @@ public final class VkContext implements AutoCloseable {
         this.queue = queue;
         this.queueFamilyIndex = queueFamilyIndex;
         this.commandPool = commandPool;
+        this.pipelineCache = pipelineCache;
         this.memoryProperties = memoryProperties;
         this.deviceName = deviceName;
         this.float16 = float16;
@@ -569,6 +582,8 @@ public final class VkContext implements AutoCloseable {
             LongBuffer pPool = stack.mallocLong(1);
             VkUtil.check(vkCreateCommandPool(device, poolCreateInfo, null, pPool), "vkCreateCommandPool");
 
+            long pipelineCache = createPipelineCache(device, stack);
+
             // Memory properties are queried once and kept: they are immutable for the
             // lifetime of the physical device and every image allocation needs them.
             VkPhysicalDeviceMemoryProperties memoryProperties =
@@ -582,6 +597,7 @@ public final class VkContext implements AutoCloseable {
                     queue,
                     queueFamilyIndex,
                     pPool.get(0),
+                    pipelineCache,
                     memoryProperties,
                     nameOf(physicalDevice),
                     float16,
@@ -589,6 +605,78 @@ public final class VkContext implements AutoCloseable {
                     budget,
                     lowLatency ? NvLowLatency.create(device) : null
             );
+        }
+    }
+
+    private static long createPipelineCache(VkDevice device, MemoryStack stack) {
+        ByteBuffer initialData = null;
+        try {
+            if (Files.isRegularFile(PIPELINE_CACHE_FILE)) {
+                long size = Files.size(PIPELINE_CACHE_FILE);
+                if (size > 0L && size <= MAX_PIPELINE_CACHE_BYTES) {
+                    byte[] bytes = Files.readAllBytes(PIPELINE_CACHE_FILE);
+                    initialData = MemoryUtil.memAlloc(bytes.length);
+                    initialData.put(bytes).flip();
+                }
+            }
+        } catch (Throwable ignored) {
+            if (initialData != null) {
+                MemoryUtil.memFree(initialData);
+                initialData = null;
+            }
+        }
+        try {
+            VkPipelineCacheCreateInfo cacheInfo = VkPipelineCacheCreateInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO);
+            if (initialData != null) {
+                cacheInfo.pInitialData(initialData);
+            }
+            LongBuffer pCache = stack.mallocLong(1);
+            int result = vkCreatePipelineCache(device, cacheInfo, null, pCache);
+            if (result != 0) {
+                LSFGMine.LOGGER.warn("Could not create Vulkan pipeline cache ({}); continuing without cache", result);
+                return 0L;
+            }
+            return pCache.get(0);
+        } finally {
+            if (initialData != null) {
+                MemoryUtil.memFree(initialData);
+            }
+        }
+    }
+
+    private void savePipelineCache() {
+        if (pipelineCache == 0L) {
+            return;
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            PointerBuffer pSize = stack.mallocPointer(1);
+            if (vkGetPipelineCacheData(device, pipelineCache, pSize, null) != 0) {
+                return;
+            }
+            long size = pSize.get(0);
+            if (size <= 0L || size > MAX_PIPELINE_CACHE_BYTES) {
+                return;
+            }
+            ByteBuffer data = MemoryUtil.memAlloc((int) size);
+            try {
+                if (vkGetPipelineCacheData(device, pipelineCache, pSize, data) != 0) {
+                    return;
+                }
+                int written = (int) Math.min(size, pSize.get(0));
+                byte[] bytes = new byte[written];
+                data.limit(written);
+                data.get(bytes);
+                Path parent = PIPELINE_CACHE_FILE.getParent();
+                if (parent != null) {
+                    Files.createDirectories(parent);
+                }
+                Files.write(PIPELINE_CACHE_FILE, bytes);
+            } finally {
+                MemoryUtil.memFree(data);
+            }
+        } catch (Throwable ignored) {
+            // Failing to persist the cache only costs a few milliseconds on the next launch.
         }
     }
 
@@ -639,6 +727,11 @@ public final class VkContext implements AutoCloseable {
         return commandPool;
     }
 
+    /** Device pipeline cache (or 0 when unavailable), shared across all compute pipelines. */
+    public long pipelineCache() {
+        return pipelineCache;
+    }
+
     public VkPhysicalDeviceMemoryProperties memoryProperties() {
         return memoryProperties;
     }
@@ -660,6 +753,10 @@ public final class VkContext implements AutoCloseable {
     /** Destroys the device; the instance belongs to the caller. */
     @Override
     public void close() {
+        savePipelineCache();
+        if (pipelineCache != 0L) {
+            vkDestroyPipelineCache(device, pipelineCache, null);
+        }
         vkDestroyCommandPool(device, commandPool, null);
         vkDestroyDevice(device, null);
         memoryProperties.free();

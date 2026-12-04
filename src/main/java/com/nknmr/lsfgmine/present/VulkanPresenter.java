@@ -13,6 +13,7 @@ import com.nknmr.lsfgmine.LSFGMine;
 import com.nknmr.lsfgmine.config.LsfgConfig;
 import com.nknmr.lsfgmine.lsfg.CompositePass;
 import com.nknmr.lsfgmine.lsfg.LsfgGraph;
+import com.nknmr.lsfgmine.lsfg.LsfgPipeline;
 import com.nknmr.lsfgmine.lsfg.LsfgPipelines;
 import com.nknmr.lsfgmine.vulkan.FrameImage;
 import com.nknmr.lsfgmine.vulkan.InteropBuffer;
@@ -168,6 +169,9 @@ public final class VulkanPresenter implements AutoCloseable {
      * frame and wrong on the rest, where the whole moving scene differs from the previous
      * world and is therefore taken for interface. Indexed {@code parity * generated + i}.
      */
+    /** Shared composite compute pipelines, compiled once per presenter instead of per rebuild. */
+    private LsfgPipeline compositePipeline;
+    private LsfgPipeline maskCompositePipeline;
     private final List<CompositePass> composites = new ArrayList<>();
 
     /** The classifier on its own, one per history parity, built for generated frame zero. */
@@ -1330,21 +1334,26 @@ public final class VulkanPresenter implements AutoCloseable {
             lsfgGraph = new LsfgGraph(
                     context, lsfgPipelines, history[0], history[1], generatedOutputs,
                     resourceFlowScale, lsfgPipelines.performance(), lsfgPipelines.hdr());
+            if (compositePipeline == null) {
+                compositePipeline = CompositePass.createPipeline(context);
+            }
             for (int parity = 0; parity < history.length; parity++) {
                 for (int i = 0; i < generatedFrames; i++) {
-                    composites.add(CompositePass.create(
-                            context, lsfgGraph.pool(), generatedOutputs.get(i), realFrame,
+                    composites.add(CompositePass.bind(
+                            context, lsfgGraph.pool(), compositePipeline,
+                            generatedOutputs.get(i), realFrame,
                             history[parity], composedOutputs.get(i)));
                 }
             }
-            // Only when asked for. The classifier's own picture is an instrument, and it
-            // costs two shader compiles and two descriptor sets out of the interpolation's
-            // pool on every resize. The key is read once at startup, so deciding here is
-            // as live as the key itself.
+            // Only when asked for. The classifier's own picture is an instrument.
             if ("mask".equals(LsfgConfig.presentTest())) {
+                if (maskCompositePipeline == null) {
+                    maskCompositePipeline = CompositePass.createMaskPipeline(context);
+                }
                 for (int parity = 0; parity < history.length; parity++) {
-                    maskComposites.add(CompositePass.createMask(
-                            context, lsfgGraph.pool(), generatedOutputs.get(0), realFrame,
+                    maskComposites.add(CompositePass.bind(
+                            context, lsfgGraph.pool(), maskCompositePipeline,
+                            generatedOutputs.get(0), realFrame,
                             history[parity], composedOutputs.get(0)));
                 }
             }
@@ -2984,6 +2993,14 @@ public final class VulkanPresenter implements AutoCloseable {
             return false;
         }
         destroyCapture();
+        if (compositePipeline != null) {
+            compositePipeline.close();
+            compositePipeline = null;
+        }
+        if (maskCompositePipeline != null) {
+            maskCompositePipeline.close();
+            maskCompositePipeline = null;
+        }
         // After the worker has stopped, since it unbinds on its way out and may still mark
         // a present until then. A stranded worker from an earlier stop is still using it.
         if (noStrandedWorker()) {
