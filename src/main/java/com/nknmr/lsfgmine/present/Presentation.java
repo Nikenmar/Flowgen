@@ -588,6 +588,15 @@ public final class Presentation {
                 lastPresentedHeight = target.height;
                 lastPresentedRebuilds = active.rebuildTotal();
             }
+        } else if (active != null && active.ownsWindowDisplay()) {
+            // A live Vulkan swapchain owns this HWND (for example, mid-way through a brief
+            // in-place swapchain rebuild). Never fall back to OpenGL blitToScreen +
+            // glfwSwapBuffers while Vulkan is healthy: on exact-size borderless windows, a
+            // stray WGL swap steals the composition source from Vulkan and leaves a frozen
+            // menu frame or black screen until Alt-Tab.
+            active.cancelPendingClaim();
+            resetPresentedFrameTracking();
+            framePresented = true;
         } else {
             resetPresentedFrameTracking();
             target.blitToScreen(windowWidth, windowHeight);

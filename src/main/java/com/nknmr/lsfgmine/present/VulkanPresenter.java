@@ -527,6 +527,20 @@ public final class VulkanPresenter implements AutoCloseable {
         return windowClaimed;
     }
 
+    /**
+     * Whether a live, healthy Vulkan presenter currently owns this window's display surface.
+     * <p>
+     * Once a Vulkan swapchain owns an exact-size borderless HWND on Windows, falling back to
+     * OpenGL {@code glfwSwapBuffers} on a single transiently declined frame (for example during
+     * Esc/Pause/Inventory transitions or a brief in-place swapchain rebuild) lets NVIDIA WGL
+     * steal the composition source and freeze or black-screen the window until Alt-Tab.
+     */
+    public boolean ownsWindowDisplay() {
+        PresentThread worker = presentThread;
+        return windowClaimed && presentFailure.get() == null
+                && worker != null && worker.alive() && worker.failure() == null;
+    }
+
     /** Whether the presenter has pending failure/rebuild work that needs {@link #beginFrame}. */
     boolean hasPendingMaintenance() {
         return presentFailure.get() != null
@@ -708,58 +722,36 @@ public final class VulkanPresenter implements AutoCloseable {
 
         framesOffered++;
         PresentThread.Claim claim = presentThread.tryClaim();
-        if (claim == null && generating) {
-            // Wait for the slot rather than abandoning the frame.
-            //
-            // This coupling used to exist by accident and it was the better arrangement. A
-            // single interop buffer blocked the render thread until the worker released it,
-            // which held the game to exactly the rate the mod could carry: measured at the
-            // 1.0 beta, the game drew 70 frames a second, the mod took all 70 and showed
-            // 140, and the jitter was 3.8 to 5.7 ms. Giving the game its own second capture
-            // set removed the block, the game ran away to 86, and the seventeen frames a
-            // second the mod could not take went out through OpenGL at arbitrary moments
-            // between our own evenly paced presents - the same 138 frames on the screen,
-            // with the jitter at 10.5 to 12 ms and the ratio reading 1.6 because the
-            // denominator had grown.
-            //
-            // So the coupling is kept and the unconditional block is not. The second
-            // capture set still does its work - the render thread no longer waits on the
-            // interop at all, 0.02 ms a second against 309 - and this waits only for the
-            // handoff, only while extra frames are actually being made, and only for as
-            // long as a batch could reasonably still be running.
+        if (claim == null && presentThread.canAcceptSoon()) {
+            // Wait for the slot rather than abandoning the frame — both while generating
+            // and during 1:1 / menu / pause / inventory transitions. Giving up immediately
+            // when generating=false declined 16+ frames/s in menus and right on Esc/E/Alt-Tab
+            // transitions, causing OpenGL glfwSwapBuffers to compete with Vulkan on the
+            // same HWND.
             long waitedFrom = System.nanoTime();
             long refresh = refreshPeriodNanos();
             long batchBudget = refresh > 0L ? (long) multiplier * refresh : 0L;
-            // A batch under display_sync takes at least multiplier * refreshPeriod (e.g.
-            // 11.1 ms at 2x, 16.7 ms at 3x, 22.2 ms at 4x on 180 Hz). Giving up at
-            // pacer.periodNanos() (~11-12 ms) dropped 1-4 frames/s on 2x and ~35 frames/s
-            // on 4x into invisible OpenGL swaps and broke history pair continuity.
+            // Generous safety cap so the first batch after unpause/inventory/Alt-Tab never
+            // times out and breaks history pair continuity; canAcceptSoon() still breaks
+            // immediately if the window hides or starts an in-place swapchain rebuild.
             long waitBudget = Math.min(
-                    50_000_000L,
-                    Math.max(1_000_000L, Math.max(pacer.periodNanos(), batchBudget) + 6_000_000L));
+                    60_000_000L,
+                    Math.max(25_000_000L, Math.max(pacer.periodNanos(), batchBudget) + 15_000_000L));
             long deadline = waitedFrom + waitBudget;
-            // Spun, not parked.
-            //
-            // Parking here is the obvious economy and it is the wrong one. The point of
-            // waiting is to hold the game's frames on the mod's cadence, and a park hands
-            // the thread to the operating system, which returns it when it pleases - a
-            // scheduling delay landing in the middle of the one wait whose whole purpose is
-            // to be precise. Measured: parking after 200 us kept the median jitter near
-            // 2 ms but put seconds of 11 and 18 between the good ones; spinning ran 1.6 to
-            // 2.4 throughout. Spinning through a whole output step and parking after was
-            // still worse to watch than spinning the lot.
-            //
-            // The person watching the screen called the difference real twice, in both
-            // directions, before any of these numbers were looked at. That settles it: an
-            // idle core is worth less than an even picture, and this thread is going to
-            // wait either way.
-            while (claim == null && System.nanoTime() < deadline) {
-                // Do not spin while the worker is dead, failed, rebuilding its swapchain, or
-                // waiting out a hidden/busy window.
-                if (!presentThread.canAcceptSoon() || presentFailure.get() != null) {
+            // Spin while actively generating (where OS park jitter directly affects pacing),
+            // and yield briefly in menus/1:1 after a short spin so idle screens don't burn a core.
+            boolean spinOnly = generating;
+            long parkAfter = waitedFrom + 250_000L;
+            while (claim == null) {
+                long now = System.nanoTime();
+                if (now >= deadline || !presentThread.canAcceptSoon() || presentFailure.get() != null) {
                     break;
                 }
-                Thread.onSpinWait();
+                if (spinOnly || now < parkAfter) {
+                    Thread.onSpinWait();
+                } else {
+                    LockSupport.parkNanos(250_000L);
+                }
                 claim = presentThread.tryClaim();
             }
             long waited = System.nanoTime() - waitedFrom;
