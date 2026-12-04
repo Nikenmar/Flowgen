@@ -65,6 +65,10 @@ val shadercNatives: Configuration by configurations.creating {
 dependencies {
     compileOnly("net.caffeinemc:sodium-neoforge-mod:${prop("sodium_version")}")
 
+    testImplementation(platform("org.junit:junit-bom:5.11.4"))
+    testImplementation("org.junit.jupiter:junit-jupiter")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+
     // jarJar only packs the built artifact, so the development client would launch without
     // the Vulkan bindings and fail exactly where a user never would.
     "additionalRuntimeClasspath"("org.lwjgl:lwjgl-vulkan:${prop("lwjgl_version")}")
@@ -108,6 +112,10 @@ tasks.named<Jar>("jar") {
 tasks.withType<JavaCompile>().configureEach {
     options.encoding = "UTF-8"
     options.release = 21
+}
+
+tasks.named<Test>("test") {
+    useJUnitPlatform()
 }
 
 tasks.withType<ProcessResources>().configureEach {

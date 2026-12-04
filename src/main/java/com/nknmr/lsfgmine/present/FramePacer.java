@@ -121,61 +121,23 @@ final class FramePacer {
      * where the next rendered frame arrives, so nothing has to be cancelled to make room.
      */
     Plan plan(long outputStep, int maxGenerated) {
+        return plan(outputStep, maxGenerated,
+                (float) com.nknmr.lsfgmine.config.LsfgConfig.interpolationSkew());
+    }
+
+    Plan plan(long outputStep, int maxGenerated, float skew) {
         long period = periodNanos;
         if (period <= 0L || maxGenerated < 1) {
             return new Plan(0, new float[0], new long[0], period);
         }
-        // Exact fractions of the pair, computed fresh each time. A whole multiplier puts
-        // one generated frame halfway along and the real one at the end, and that answer
-        // does not depend on anything carried from the pair before.
-        //
-        // Carrying a phase was what an adaptive rate needed, and it drifts: the rendered
-        // period wobbles by a fraction of a millisecond from frame to frame and the
-        // division leaves a remainder, so the phase creeps positive and stays there. A
-        // phase of a few tens of microseconds puts the first tick at the very start of the
-        // pair instead of its middle, which makes the generated frame all but a copy of the
-        // real one before it. The interpolation is unharmed - it is asked for a frame at
-        // that instant and returns one - but the composite weighs how far the generated
-        // pixel is from the world beneath it, so a frame in the wrong place moves the
-        // interface alpha with it. That is the colour fringing that appears after a few
-        // seconds and never goes: the phase, once slipped, does not come back.
         int generated = Math.min(maxGenerated, Math.max(0, generatedFor(period, outputStep)));
         float[] timesteps = new float[generated];
         long[] offsets = new long[generated];
-        // Spaced by the output interval from the start of the pair, so the batch closes one
-        // interval before the pair does. Putting the real frame at the pair's end instead
-        // schedules it for the very moment the next rendered frame arrives, and the arrival
-        // of that frame cancels what is left of this batch - which shows up as
-        // interpolation coming and going and a ratio between one and two.
-        //
-        // Where a generated frame is shown and what it depicts are separate: it is
-        // displayed first and depicts the halfway point, because both frames it sits
-        // between were captured before the batch began.
         long step = period / (generated + 1);
-        // How far along the pair the generated frame depicts, skewed toward the newer of
-        // the two real frames by however much the player asked for.
-        //
-        // The true midpoint is the honest answer and it is the weak end of the dial. A
-        // person watching this mod at ninety rendered frames a second could not tell a
-        // build that generated from one that presented only real frames; at thirty to sixty
-        // they could. The reason is a threshold, not a fault: the eye discriminates motion
-        // down to about a pixel of displacement per frame, and a correct midpoint at a high
-        // base rate moves things by about that much.
-        //
-        // What made an earlier build feel alive was a synchronisation race that fed the
-        // flow estimate a torn mixture of two frames, so it found displacements larger than
-        // the true motion and put the generated frame further from the frame the eye had
-        // just seen. That is undefined behaviour and it is not coming back. This is the
-        // same effect as a number: the depicted instant slides from the midpoint toward the
-        // next real frame, which is the direction the motion channels prefer.
-        //
-        // At zero this is exactly the arithmetic upstream uses. At one the generated frame
-        // depicts the instant of the real frame that follows it, which is as far as the
-        // warp is defined to go.
-        float skew = (float) com.nknmr.lsfgmine.config.LsfgConfig.interpolationSkew();
+        float clampedSkew = Math.max(0.0f, Math.min(1.0f, skew));
         for (int i = 0; i < generated; i++) {
             float t = (float) (i + 1) / (float) (generated + 1);
-            timesteps[i] = Math.min(1.0f, t + skew * (1.0f - t));
+            timesteps[i] = Math.min(1.0f, t + clampedSkew * (1.0f - t));
             offsets[i] = (long) i * step;
         }
         return new Plan(generated, timesteps, offsets, (long) generated * step);
