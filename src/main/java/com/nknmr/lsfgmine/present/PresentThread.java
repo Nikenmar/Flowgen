@@ -758,103 +758,65 @@ final class PresentThread implements AutoCloseable {
         // to three frames a second still cancelled. Two batches cannot overlap in any case,
         // because this runs on one thread and a batch is only begun when a job is in hand;
         // the anchor is only here to stop the cadence resetting at every pair.
+        long batchStartedAt = System.nanoTime();
+        long syncNanos = 0L;
         if (paced && outputs > 1 && timeline != null && value > 0L) {
             // Wait for the compute submission (including OpenGL's glFinished wait and LSFG
             // passes) before anchoring software-paced deadlines. Without this, step 0 waits
             // on the GPU for several milliseconds while step 1+ are submitted on CPU deadlines
             // and flip immediately behind step 0, collapsing generated->real on-screen spacing
             // in IMMEDIATE/MAILBOX mode. Unused under display_sync (FIFO) where paced is false.
-            long syncStarted = System.nanoTime();
-            long giveUpAt = syncStarted + PRESENT_GIVE_UP_NANOS;
+            long giveUpAt = batchStartedAt + PRESENT_GIVE_UP_NANOS;
             while (!stopping && !timeline.await(value, POLL_NANOS)) {
                 if (System.nanoTime() > giveUpAt) {
                     break;
                 }
             }
-            FrameMetrics.time("pace_gpu_sync", System.nanoTime() - syncStarted);
+            syncNanos = System.nanoTime() - batchStartedAt;
+            FrameMetrics.time("pace_gpu_sync", syncNanos);
             if (stopping) {
                 return;
             }
         }
         long startedAt = System.nanoTime();
-        // The anchor does not wait for the interpolation, because nothing here needs it to.
-        //
-        // It was briefly set to the graph's measured cost, on the reasoning that the first
-        // output is due at the anchor and cannot exist before the graph has made it. True,
-        // and irrelevant: the present blit waits on the compute through a timeline
-        // semaphore, so the ordering is the device's business and correct whatever this
-        // thread believes. What the lead actually did was hold this thread still for the
-        // length of an interpolation on every batch - and this thread holding still is
-        // exactly what refuses the game's next frame, because the handoff cell is not free
-        // again until the batch is done.
-        //
-        // Measured with it at the graph's cost: the worker's cycle 14.5 ms against a game
-        // drawing every 11.6, sixty-nine frames taken of eighty-seven offered, seventeen
-        // refused for a full cell every second, and a ratio of 1.6 where the mod was
-        // showing a clean two-times of everything it took. The lead was three milliseconds
-        // of that gap.
-        //
-        // A quarter of a step remains, which is what it was tuned to: enough for the anchor
-        // to carry a cadence across pairs, not enough to be a delay.
-        long lead = Math.max(1L, stepNanos / 4L);
-        long base = Math.max(startedAt, Math.min(previousRealTarget, startedAt + lead));
+        long periodNanos = Math.max(1L, job.periodNanos());
+        long base;
+        long pacedStep = stepNanos;
+        if (paced && outputs > 1) {
+            // Anchor step 0 relative to the previous real frame's flip so a fast GPU sync
+            // does not flip Gen_0 too early, and fit the remaining (outputs - 1) intervals
+            // inside the remainder of periodNanos. Without fitting the remainder, a GPU sync
+            // longer than stepNanos makes cycle_time = sync + (M-1)*step > periodNanos, which
+            // feeds back into FramePacer and spirals rendered FPS down to 1/(M*sync) (e.g.
+            // 25 FPS on 4x when 4x graph takes ~9 ms).
+            boolean recentReal = lastPresentNanos != 0L
+                    && startedAt >= lastPresentNanos
+                    && (startedAt - lastPresentNanos) < periodNanos * 2L;
+            long desiredBase = recentReal ? lastPresentNanos + stepNanos : startedAt;
+            base = Math.max(startedAt, Math.min(desiredBase, startedAt + stepNanos));
+            long firstInterval = recentReal ? (base - lastPresentNanos) : syncNanos;
+            long remaining = periodNanos - firstInterval;
+            long minStep = Math.min(stepNanos, 1_500_000L);
+            pacedStep = Math.max(minStep, Math.min(stepNanos, remaining / (outputs - 1)));
+        } else {
+            long lead = Math.max(1L, stepNanos / 4L);
+            base = Math.max(startedAt, Math.min(previousRealTarget, startedAt + lead));
+        }
         int last = outputs - 1;
         for (int step = 0; step < outputs; step++) {
-            // A newer rendered frame cancels the rest of this batch - but never the real
-            // frame. The generated ones are the extra; the real one is the picture the game
-            // drew, and dropping it shows an interpolated frame in its place and nothing
-            // else. That is what was happening: the worker cannot record an interpolation
-            // of a full-screen frame faster than the game can draw the next one, so a new
-            // job was always waiting by the second step, and the real frame was cancelled
-            // on every batch. The counters said as much - one shown and one dropped per
-            // rendered frame - while F3 reported no gain at all.
-            //
-            // So when a newer frame arrives, skip straight to the real one and show it now.
-            // Pacing degrades to one present per rendered frame, which is what the machine
-            // can do; it does not degrade to showing the wrong frame.
-            //
-            // But a job waiting in the cell is not evidence of that. It is the normal
-            // resting state of a pipeline: the render thread claims a slot the moment one
-            // frees and commits at the end of its frame, so by the time a batch reaches its
-            // first step the next job is usually already in hand. Testing for it alone made
-            // the cancellation unconditional - every batch, every generated frame, the full
-            // cost of the interpolation paid and the result thrown away. The counters said
-            // so plainly: shown=45, dropped=45, one of each per rendered frame, exactly the
-            // reading this passage was written to cure. And with the ratio then stuck at
-            // one, the engagement policy concluded that nothing was reaching the screen and
-            // stood generation down, every few seconds, for the life of the session.
-            //
-            // So lateness has to be part of the test. A newer frame cancels the rest of the
-            // batch when this step's moment has already gone by; while the batch is still
-            // on schedule the newer frame simply waits its turn, which is what it is for.
-            long offset = step < last && step < job.offsets().length
-                    ? job.offsets()[step]
-                    : job.realOffset();
+            long offset = paced && outputs > 1
+                    ? (long) step * pacedStep
+                    : (step < last && step < job.offsets().length
+                            ? job.offsets()[step]
+                            : job.realOffset());
             long deadline = paced ? base + offset : System.nanoTime();
-            waitUntil(deadline, stepNanos);
+            waitUntil(deadline, pacedStep);
             long now = System.nanoTime();
-            // A late frame is shown late. It is not thrown away.
-            //
-            // This used to cancel a generated frame that had missed its moment, and cancel
-            // the rest of a batch when a newer job was waiting. Neither is what anyone else
-            // in this field does: Lossless Scaling, lsfg-vk and NVIDIA's own generator all
-            // hold the real frame back further and show the generated one late, and none of
-            // them cancels a batch because the game produced another frame. Cancelling is
-            // strictly worse than being late - the interpolation has already been computed
-            // and paid for in full by the time this is decided, so dropping it spends the
-            // whole cost and shows nothing for it, and it is the picture between two real
-            // frames, so leaving it out is a visible gap rather than a small mistiming.
-            //
-            // Counted, because how late the extras run is worth reading even when none of
-            // them are lost.
-            if (paced && step < last && now - deadline > stepNanos / 2L) {
+            if (paced && step < last && now - deadline > pacedStep / 2L) {
                 lateShown++;
                 lastLatenessNanos = now - deadline;
-                // Far enough behind that the anchor is describing a schedule that no longer
-                // exists. Move it to where the batch actually is rather than dragging the
-                // rest of the pair through a past that cannot be caught up with.
-                if (now - deadline > stepNanos * 4L) {
-                    base = now - (long) (step + 1) * stepNanos;
+                if (now - deadline > pacedStep * 4L) {
+                    base = now - (long) (step + 1) * pacedStep;
                 }
             }
             if (!presentOne(job, step, outputs, value)) {
@@ -864,15 +826,7 @@ final class PresentThread implements AutoCloseable {
             }
         }
         if (paced) {
-            // A pair lasts one rendered period, whatever the output interval is and however
-            // many frames were shown in it. Advancing this anchor by the outputs instead
-            // was the fault behind every reading of one: at a fractional rate those two
-            // quantities differ, the anchor gained a little lag on every pair, and by the
-            // time the worker reached the first deadline the next rendered frame was
-            // already waiting - which cancels the generated frames by design. At a whole
-            // multiple they happen to be equal, which is why only the fractional rate ever
-            // showed it.
-            previousRealTarget = base + job.periodNanos();
+            previousRealTarget = base + periodNanos;
         }
     }
 
