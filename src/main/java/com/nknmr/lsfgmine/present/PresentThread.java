@@ -167,6 +167,14 @@ final class PresentThread implements AutoCloseable {
     private long timelineValue;
     private long previousRealTarget;
     private long lastPresentNanos;
+    /**
+     * Exponentially smoothed duration of {@code vkQueuePresentKHR}. When the OS/driver
+     * itself blocks inside present (e.g. DWM throttling {@code IMMEDIATE} to the display
+     * refresh), adding our CPU {@link #waitUntil} on top double-waits and causes vblank
+     * misses and judder.
+     */
+    private static final long DRIVER_BLOCKING_PRESENT_NANOS = 1_500_000L;
+    private long presentDurationEmaNanos;
     private long reportAtNanos;
     private long shownAtReport;
     private long renderedAtReport;
@@ -519,6 +527,7 @@ final class PresentThread implements AutoCloseable {
                 Math.max(1, swapchain.imageCount() - swapchain.surfaceMinImageCount()));
         previousRealTarget = 0L;
         lastPresentNanos = 0L;
+        presentDurationEmaNanos = 0L;
         owner.noteSwapchainRebuild();
 
         boolean superseded = targetVsync != wantedVsync
@@ -706,7 +715,8 @@ final class PresentThread implements AutoCloseable {
         // and the panel does the spacing.
         boolean batched = activeRequestPacing && job.interpolate()
                 && (swapchain.paced() || swapchain.displaySynced());
-        boolean paced = batched && swapchain.paced();
+        boolean paced = batched && swapchain.paced()
+                && presentDurationEmaNanos < DRIVER_BLOCKING_PRESENT_NANOS;
         int outputs = batched ? Math.max(1, Math.min(effectiveMultiplier, job.generatedCount() + 1)) : 1;
         currentBatchGenerating = batched && outputs > 1;
         if (currentBatchGenerating) {
@@ -1063,7 +1073,11 @@ final class PresentThread implements AutoCloseable {
         }
         long started = System.nanoTime();
         int status = swapchain.presentStatus(imageIndex, semaphore, presentId);
-        FrameMetrics.time("present_cpu", System.nanoTime() - started);
+        long presentTook = System.nanoTime() - started;
+        FrameMetrics.time("present_cpu", presentTook);
+        presentDurationEmaNanos = presentDurationEmaNanos == 0L
+                ? presentTook
+                : (presentDurationEmaNanos * 7L + presentTook) / 8L;
         if (reflex != null && presentId != 0L) {
             reflex.mark(presentId, generated
                     ? NvLowLatency.MARKER_OUT_OF_BAND_PRESENT_END

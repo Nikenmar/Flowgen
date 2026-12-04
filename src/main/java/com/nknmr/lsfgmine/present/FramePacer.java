@@ -17,12 +17,17 @@ final class FramePacer {
     private static final long MIN_SAMPLE_NANOS = 1_000_000L;
     private static final long MAX_SAMPLE_NANOS = 250_000_000L;
     private static final int SAMPLE_COUNT = 5;
+    /** Consecutive out-of-band samples required before snapping the period estimate. */
+    private static final int OUTLIER_SNAP_COUNT = 3;
 
     private final long[] samples = new long[SAMPLE_COUNT];
     private int sampleCount;
     private int nextSample;
     private long previousTimestamp;
     private long periodNanos = DEFAULT_PERIOD_NANOS;
+    private int outlierDirection;
+    private int outlierCount;
+    private long outlierSum;
 
     /** Adds a rendered-frame timestamp and returns the current period estimate. */
     long sample(long timestampNanos) {
@@ -41,17 +46,28 @@ final class FramePacer {
             return periodNanos;
         }
         if (sample > periodNanos * 3L || sample * 3L < periodNanos) {
-            // The cadence changed rather than wobbled: a frame rate cap moved, a world
-            // loaded, a shader pack came on. Adopt it outright. The smoothing below moves
-            // the estimate by at most a quarter per frame and only accepts samples within
-            // three times of it, so a cadence this far away can never be reached by
-            // walking - and falling back to a fixed guess instead is worse still, because
-            // every sample of the new cadence is then rejected against that guess forever.
-            // That is what left a 10 fps world being paced against a 60 Hz estimate.
-            periodNanos = sample;
-            resetSamples(timestampNanos);
+            // A real cadence change (FPS cap moved, shader pack toggled, world loaded)
+            // persists across consecutive frames, whereas a single fast/slow frame after
+            // a handoff wait or GC pause is just an outlier. Snapping on one sample made
+            // periodNanos ping-pong between 2.3 ms and 23 ms under software pacing.
+            int direction = sample > periodNanos * 3L ? 1 : -1;
+            if (direction == outlierDirection) {
+                outlierCount++;
+                outlierSum += sample;
+            } else {
+                outlierDirection = direction;
+                outlierCount = 1;
+                outlierSum = sample;
+            }
+            if (outlierCount >= OUTLIER_SNAP_COUNT) {
+                periodNanos = outlierSum / outlierCount;
+                resetSamples(timestampNanos);
+            }
             return periodNanos;
         }
+        outlierDirection = 0;
+        outlierCount = 0;
+        outlierSum = 0L;
 
         samples[nextSample] = sample;
         nextSample = (nextSample + 1) % SAMPLE_COUNT;
@@ -187,5 +203,8 @@ final class FramePacer {
         sampleCount = 0;
         nextSample = 0;
         previousTimestamp = timestampNanos;
+        outlierDirection = 0;
+        outlierCount = 0;
+        outlierSum = 0L;
     }
 }
