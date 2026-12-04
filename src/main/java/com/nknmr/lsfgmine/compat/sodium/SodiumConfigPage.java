@@ -10,6 +10,7 @@
 package com.nknmr.lsfgmine.compat.sodium;
 
 import com.nknmr.lsfgmine.LSFGMine;
+import com.nknmr.lsfgmine.compat.BorderlessWindow;
 import com.nknmr.lsfgmine.config.LsfgConfig;
 import com.nknmr.lsfgmine.present.Presentation;
 import net.caffeinemc.mods.sodium.api.config.ConfigEntryPoint;
@@ -152,6 +153,21 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
                                 () -> indexOfLowLatency(LsfgConfig.lowLatency())
                         )
                         .setStorageHandler(LsfgConfig::save))
+                .addOption(builder.createIntegerOption(id("borderless_fullscreen"))
+                        .setName(Component.translatable("lsfgmine.options.borderless"))
+                        .setTooltip(Component.translatable("lsfgmine.options.borderless.tooltip"))
+                        .setRange(new Range(0, BORDERLESS_MODES.length - 1, 1))
+                        .setValueFormatter(value -> Component.translatable(
+                                "lsfgmine.options.borderless." + BORDERLESS_MODES[value]))
+                        .setDefaultValue(0)
+                        .setBinding(
+                                value -> {
+                                    LsfgConfig.setBorderlessFullscreen(BORDERLESS_MODES[value]);
+                                    BorderlessWindow.reapplyCurrentWindow();
+                                },
+                                () -> indexOfBorderless(LsfgConfig.borderlessFullscreen())
+                        )
+                        .setStorageHandler(LsfgConfig::save))
 ;
     }
 
@@ -161,10 +177,20 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
 
     /** In the order the slider walks them. */
     private static final String[] LOW_LATENCY_MODES = {"off", "on", "boost", "always"};
+    private static final String[] BORDERLESS_MODES = {"on", "compat", "off"};
 
     private static int indexOfLowLatency(String mode) {
         for (int i = 0; i < LOW_LATENCY_MODES.length; i++) {
             if (LOW_LATENCY_MODES[i].equals(mode)) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    private static int indexOfBorderless(String mode) {
+        for (int i = 0; i < BORDERLESS_MODES.length; i++) {
+            if (BORDERLESS_MODES[i].equals(mode)) {
                 return i;
             }
         }

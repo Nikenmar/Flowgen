@@ -9,6 +9,7 @@
  */
 package com.nknmr.lsfgmine.config;
 
+import com.nknmr.lsfgmine.compat.BorderlessWindow;
 import com.nknmr.lsfgmine.present.Presentation;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.OptionInstance;
@@ -47,6 +48,7 @@ public final class LsfgOptionsScreen extends OptionsSubScreen {
         // out the hard way; it stays readable from the properties file for whoever wants to.
         this.list.addSmall(performanceOption(), skewOption());
         this.list.addSmall(lowLatencyOption(), displaySyncOption());
+        this.list.addBig(borderlessOption());
     }
 
     private static OptionInstance<Boolean> enabledOption() {
@@ -154,6 +156,24 @@ public final class LsfgOptionsScreen extends OptionsSubScreen {
                 value -> {
                     LsfgConfig.setLowLatency(value);
                     LsfgConfig.save();
+                }
+        );
+    }
+
+    private static OptionInstance<String> borderlessOption() {
+        java.util.List<String> modes = java.util.List.of("on", "compat", "off");
+        return new OptionInstance<>(
+                "lsfgmine.options.borderless",
+                OptionInstance.cachedConstantTooltip(
+                        Component.translatable("lsfgmine.options.borderless.tooltip")),
+                (caption, value) -> Component.translatable(
+                        "lsfgmine.options.borderless." + value),
+                new OptionInstance.Enum<>(modes, com.mojang.serialization.Codec.STRING),
+                LsfgConfig.borderlessFullscreen(),
+                value -> {
+                    LsfgConfig.setBorderlessFullscreen(value);
+                    LsfgConfig.save();
+                    BorderlessWindow.reapplyCurrentWindow();
                 }
         );
     }

@@ -27,5 +27,10 @@
   "lsfgmine.options.low_latency.off": "Off",
   "lsfgmine.options.low_latency.on": "On",
   "lsfgmine.options.low_latency.boost": "On + Boost",
-  "lsfgmine.options.low_latency.always": "On, even while generating"
+  "lsfgmine.options.low_latency.always": "On, even while generating",
+  "lsfgmine.options.borderless": "Borderless Fullscreen",
+  "lsfgmine.options.borderless.tooltip": "Turns Minecraft's fullscreen (F11) into native-resolution borderless fullscreen, avoiding exclusive fullscreen VRAM budget limits while keeping Alt-Tab, PiP overlays, and G-Sync working. Compatibility adds 1 px to height as a fallback for drivers that misbehave at exact monitor bounds. Applies immediately.",
+  "lsfgmine.options.borderless.on": "On (Native)",
+  "lsfgmine.options.borderless.compat": "Compatibility (+1px)",
+  "lsfgmine.options.borderless.off": "Off"
 }

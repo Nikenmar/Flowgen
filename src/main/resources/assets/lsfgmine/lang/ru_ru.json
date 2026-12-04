@@ -27,5 +27,10 @@
   "lsfgmine.options.low_latency.off": "Выкл",
   "lsfgmine.options.low_latency.on": "Вкл",
   "lsfgmine.options.low_latency.boost": "Вкл + Boost",
-  "lsfgmine.options.low_latency.always": "Вкл, даже при генерации"
+  "lsfgmine.options.low_latency.always": "Вкл, даже при генерации",
+  "lsfgmine.options.borderless": "Полноэкранный без рамки",
+  "lsfgmine.options.borderless.tooltip": "Превращает полноэкранный режим Minecraft (F11) в нативный borderless fullscreen без потери бюджета VRAM, с рабочими Alt-Tab, PiP-окнами и G-Sync. Режим совместимости добавляет +1 px по высоте как запасной вариант для проблемных драйверов. Применяется сразу.",
+  "lsfgmine.options.borderless.on": "Вкл (Нативный)",
+  "lsfgmine.options.borderless.compat": "Совместимость (+1px)",
+  "lsfgmine.options.borderless.off": "Выкл"
 }

@@ -42,6 +42,7 @@ public final class LsfgConfig {
     private static final String KEY_LOW_LATENCY = "low_latency";
     private static final String KEY_SKEW = "interpolation_skew";
     private static final String KEY_DISPLAY_SYNC = "display_sync";
+    private static final String KEY_BORDERLESS_FULLSCREEN = "borderless_fullscreen";
     private static final String KEY_DUMP_FRAMES = "debug_dump_frames";
     private static final String KEY_DEBUG_METRICS = "debug_metrics";
 
@@ -75,6 +76,8 @@ public final class LsfgConfig {
     private static double interpolationSkew;
     /** Whether the panel is asked to follow our rate rather than the other way round. */
     private static boolean displaySync;
+    /** Built-in borderless fullscreen mode: {@code on}, {@code compat} (+1px), or {@code off}. */
+    private static String borderlessFullscreen = "on";
     /** Whether the once-a-second measurement lines are written to the log. */
     private static boolean debugMetrics;
 
@@ -109,6 +112,8 @@ public final class LsfgConfig {
         lowLatency = mode.equals("on") || mode.equals("boost") || mode.equals("always") ? mode : "off";
         interpolationSkew = clamp(readDouble(properties, KEY_SKEW, 0.0), 0.0, 1.0);
         displaySync = readBoolean(properties, KEY_DISPLAY_SYNC, false);
+        borderlessFullscreen = normalizeBorderlessMode(
+                properties.getProperty(KEY_BORDERLESS_FULLSCREEN, "on"));
         debugMetrics = readBoolean(properties, KEY_DEBUG_METRICS, false);
     }
 
@@ -126,6 +131,7 @@ public final class LsfgConfig {
         properties.setProperty(KEY_LOW_LATENCY, lowLatency);
         properties.setProperty(KEY_SKEW, Double.toString(interpolationSkew));
         properties.setProperty(KEY_DISPLAY_SYNC, Boolean.toString(displaySync));
+        properties.setProperty(KEY_BORDERLESS_FULLSCREEN, borderlessFullscreen);
         properties.setProperty(KEY_DEBUG_METRICS, Boolean.toString(debugMetrics));
         try {
             Path parent = FILE.getParent();
@@ -274,6 +280,28 @@ public final class LsfgConfig {
     public static synchronized void setDisplaySync(boolean enabled) {
         load();
         displaySync = enabled;
+    }
+
+    /**
+     * Built-in borderless fullscreen mode: {@code on} (native monitor bounds),
+     * {@code compat} (+1 px height fallback), or {@code off} (vanilla/external fullscreen).
+     */
+    public static synchronized String borderlessFullscreen() {
+        load();
+        return borderlessFullscreen;
+    }
+
+    public static synchronized void setBorderlessFullscreen(String value) {
+        load();
+        borderlessFullscreen = normalizeBorderlessMode(value);
+    }
+
+    private static String normalizeBorderlessMode(String value) {
+        if (value == null) {
+            return "on";
+        }
+        String mode = value.trim().toLowerCase(java.util.Locale.ROOT);
+        return mode.equals("compat") || mode.equals("off") ? mode : "on";
     }
 
     public static synchronized String lowLatency() {
