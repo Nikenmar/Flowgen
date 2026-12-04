@@ -280,7 +280,7 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
     // way. It stays readable from the properties file for whoever wants to try.
 
     /** In the order the slider walks them. */
-    private static final String[] LOW_LATENCY_MODES = {"off", "on", "boost", "always"};
+    private static final String[] LOW_LATENCY_MODES = {"off", "on", "boost"};
     private static final String[] BORDERLESS_MODES = {"on", "compat", "off"};
 
     private static int indexOfLowLatency(String mode) {

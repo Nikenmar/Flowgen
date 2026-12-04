@@ -685,9 +685,11 @@ public final class VulkanPresenter implements AutoCloseable {
         try {
             transport.signalFromGl(slot);
             signalled = true;
+            // Close the render-submit marker strictly before waking PresentThread so
+            // MARKER_RENDERSUBMIT_END can never race MARKER_PRESENT_START across threads.
+            reflexRenderEnd();
             commitInteropJob(thread, claim, job);
             transport.advanceSlot();
-            reflexRenderEnd();
         } catch (Throwable throwable) {
             if (signalled) {
                 // The handover has begun and cannot be taken back, so the job must reach
@@ -1535,11 +1537,11 @@ public final class VulkanPresenter implements AutoCloseable {
         if (reflex == null) {
             return;
         }
-        if (session.viewState() == ViewState.HIDDEN) {
-            // Nothing is presented while hidden, so a driver asked to pace frame starts to
-            // presents has nothing to pace against and answers every sleep with its timeout:
-            // a tenth of a second per frame, spent on a window nobody can see. An id of zero
-            // keeps every marker of this frame silent as well.
+        if (session.viewState() == ViewState.HIDDEN
+                || session.viewState() == ViewState.UNFOCUSED) {
+            // Nothing is presented while hidden or deduplicated in the background, so a
+            // driver asked to pace frame starts to presents has nothing to pace against and
+            // would stall on its 100 ms sleep timeout.
             framePresentId = 0L;
             return;
         }

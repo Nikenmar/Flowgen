@@ -111,8 +111,7 @@ public final class LsfgConfig {
         presentTest = properties.getProperty(KEY_PRESENT_TEST, "").trim();
         validation = readBoolean(properties, KEY_VALIDATION, false);
         dumpFrames = clamp(readInt(properties, KEY_DUMP_FRAMES, 0), 0, 16);
-        String mode = properties.getProperty(KEY_LOW_LATENCY, "off").trim().toLowerCase(java.util.Locale.ROOT);
-        lowLatency = mode.equals("on") || mode.equals("boost") || mode.equals("always") ? mode : "off";
+        lowLatency = normalizeLowLatency(properties.getProperty(KEY_LOW_LATENCY, "off"));
         interpolationSkew = clamp(readDouble(properties, KEY_SKEW, 0.0), 0.0, 1.0);
         displaySync = readBoolean(properties, KEY_DISPLAY_SYNC, false);
         borderlessFullscreen = normalizeBorderlessMode(
@@ -215,11 +214,21 @@ public final class LsfgConfig {
         return hdr;
     }
 
-    /** {@code off}, {@code on} or {@code boost}; anything else is taken as off. */
+    /** {@code off}, {@code on} or {@code boost}; legacy {@code always} maps to {@code on}. */
     public static synchronized void setLowLatency(String value) {
         load();
-        String mode = value == null ? "off" : value.trim().toLowerCase(java.util.Locale.ROOT);
-        lowLatency = mode.equals("on") || mode.equals("boost") || mode.equals("always") ? mode : "off";
+        lowLatency = normalizeLowLatency(value);
+    }
+
+    private static String normalizeLowLatency(String value) {
+        if (value == null) {
+            return "off";
+        }
+        String mode = value.trim().toLowerCase(java.util.Locale.ROOT);
+        if (mode.equals("always")) {
+            return "on";
+        }
+        return mode.equals("on") || mode.equals("boost") ? mode : "off";
     }
 
     public static synchronized void setHdr(boolean value) {

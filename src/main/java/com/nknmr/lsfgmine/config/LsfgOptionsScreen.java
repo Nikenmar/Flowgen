@@ -145,7 +145,7 @@ public final class LsfgOptionsScreen extends OptionsSubScreen {
      * the time.
      */
     private static OptionInstance<String> lowLatencyOption() {
-        java.util.List<String> modes = java.util.List.of("off", "on", "boost", "always");
+        java.util.List<String> modes = java.util.List.of("off", "on", "boost");
         return new OptionInstance<>(
                 "lsfgmine.options.low_latency",
                 OptionInstance.cachedConstantTooltip(
