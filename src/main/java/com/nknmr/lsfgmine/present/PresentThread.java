@@ -783,21 +783,19 @@ final class PresentThread implements AutoCloseable {
         long base;
         long pacedStep = stepNanos;
         if (paced && outputs > 1) {
-            // Anchor step 0 relative to the previous real frame's flip so a fast GPU sync
-            // does not flip Gen_0 too early, and fit the remaining (outputs - 1) intervals
-            // inside the remainder of periodNanos. Without fitting the remainder, a GPU sync
-            // longer than stepNanos makes cycle_time = sync + (M-1)*step > periodNanos, which
-            // feeds back into FramePacer and spirals rendered FPS down to 1/(M*sync) (e.g.
-            // 25 FPS on 4x when 4x graph takes ~9 ms).
-            boolean recentReal = lastPresentNanos != 0L
-                    && startedAt >= lastPresentNanos
-                    && (startedAt - lastPresentNanos) < periodNanos * 2L;
-            long desiredBase = recentReal ? lastPresentNanos + stepNanos : startedAt;
-            base = Math.max(startedAt, Math.min(desiredBase, startedAt + stepNanos));
-            long firstInterval = recentReal ? (base - lastPresentNanos) : syncNanos;
-            long remaining = periodNanos - firstInterval;
+            // Flip Gen_0 immediately once the GPU timeline completes (never hold it back to
+            // lastPresentNanos + stepNanos: holding before step 0 plus (outputs - 1) * step
+            // plus ~0.2 ms presentOne overhead makes every cycle strictly > periodNanos and
+            // spirals rendered FPS downward by ~1 ms/sec forever). Because OpenGL delivers
+            // frames every periodNanos, flipping Gen_0 at startedAt naturally spaces
+            // Real(N-1) -> Gen(N)_0 by stepNanos when the GPU finishes within a step, and
+            // capping the remaining (outputs - 1) intervals to (periodNanos - syncNanos - 0.5 ms)
+            // ensures PresentThread finishes before the next frame arrives with zero FPS drift.
+            base = startedAt;
+            long budgetForBatch = periodNanos - syncNanos - 500_000L;
             long minStep = Math.min(stepNanos, 1_500_000L);
-            pacedStep = Math.max(minStep, Math.min(stepNanos, remaining / (outputs - 1)));
+            long fitted = budgetForBatch / (outputs - 1);
+            pacedStep = Math.max(minStep, Math.min(stepNanos, fitted));
         } else {
             long lead = Math.max(1L, stepNanos / 4L);
             base = Math.max(startedAt, Math.min(previousRealTarget, startedAt + lead));
