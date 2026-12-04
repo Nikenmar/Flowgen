@@ -31,6 +31,7 @@ import java.util.concurrent.locks.LockSupport;
 import static org.lwjgl.vulkan.VK10.VK_COMMAND_BUFFER_LEVEL_PRIMARY;
 import static org.lwjgl.vulkan.VK10.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_TRANSFER_BIT;
 import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
 import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -137,7 +138,12 @@ final class PresentThread implements AutoCloseable {
      * and that one finished long ago.
      */
     private static final int COMPUTE_BUFFERS = 2;
+    /** Separate transfer buffers allow signalling vulkanFinished immediately after PBO copies. */
+    private final VkCommandBuffer[] transferCommandBuffers = new VkCommandBuffer[COMPUTE_BUFFERS];
     private final VkCommandBuffer[] computeCommandBuffers = new VkCommandBuffer[COMPUTE_BUFFERS];
+    /** Timeline value whose completion frees both command buffers and query slots of each index. */
+    private final long[] slotDoneValue = new long[COMPUTE_BUFFERS];
+    private long batchCounter;
     /** Two device timestamps around the interpolation, or zero when it has no counter. */
     private long queryPool;
     private double timestampPeriod;
@@ -372,6 +378,7 @@ final class PresentThread implements AutoCloseable {
             }
             timeline = TimelineSemaphore.create(context);
             for (int i = 0; i < COMPUTE_BUFFERS; i++) {
+                transferCommandBuffers[i] = allocateCommandBuffer();
                 computeCommandBuffers[i] = allocateCommandBuffer();
             }
             createGraphTimer();
@@ -602,127 +609,146 @@ final class PresentThread implements AutoCloseable {
         lastInterpolate = job.interpolate();
         lastPaced = activeRequestPacing && (swapchain.paced() || swapchain.displaySynced());
         lastTimestep = job.timesteps().length > 0 ? job.timesteps()[0] : 1.0f;
-        boolean submitted = false;
+        long value = submitCompute(job);
+        owner.noteRenderedFrame();
+        presentOutputs(job, value);
+        if (job.reportProbe()) {
+            owner.reportProbe();
+        }
+        int reportMultiplier = activeRequestPacing && job.interpolate()
+                && (swapchain.paced() || swapchain.displaySynced())
+                ? effectiveMultiplier : 1;
+        long reportStep = Math.max(
+                1L, job.stepNanos() * job.multiplier() / reportMultiplier);
+        reportIfDue(reportMultiplier, reportStep);
+    }
+
+    /**
+     * Submits the PBO -> image copies first (signalling {@code vulkanFinished} as soon as
+     * the ~0.7 ms copies finish so OpenGL can reuse the capture set early), then submits
+     * the LSFG interpolation and composite as a second timeline-chained submission when
+     * {@code job.interpolate()} is true.
+     * <p>
+     * Guarantees the binary {@code glFinished}/{@code vulkanFinished} handshake is drained
+     * exactly once if anything fails before the transfer submission succeeds.
+     */
+    private long submitCompute(PresentJob job) {
+        boolean interopSubmitted = false;
         try {
-            long value = submitCompute(job);
-            submitted = true;
-            owner.noteRenderedFrame();
-            presentOutputs(job, value);
-            if (job.reportProbe()) {
-                owner.reportProbe();
+            int index = (int) (batchCounter % COMPUTE_BUFFERS);
+            long reusable = slotDoneValue[index];
+            VkCommandBuffer transferBuffer = transferCommandBuffers[index];
+            VkCommandBuffer computeBuffer = computeCommandBuffers[index];
+            if (timeline != null && reusable > 0L) {
+                long waitedFrom = System.nanoTime();
+                while (!stopping && !timeline.await(reusable, POLL_NANOS)) {
+                    // Bounded so teardown cannot strand this daemon in a driver wait.
+                }
+                owner.noteInterpolationOverrun(System.nanoTime() - waitedFrom);
+                if (!timeline.await(reusable, 0L)) {
+                    throw new VkUtil.VulkanException(
+                            "Stopped while the previous interpolation was still running");
+                }
             }
-            int reportMultiplier = activeRequestPacing && job.interpolate()
-                    && (swapchain.paced() || swapchain.displaySynced())
-                    ? effectiveMultiplier : 1;
-            long reportStep = Math.max(
-                    1L, job.stepNanos() * job.multiplier() / reportMultiplier);
-            reportIfDue(reportMultiplier, reportStep);
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                final int base = index * 3;
+                VkUtil.check(vkResetCommandBuffer(transferBuffer, 0), "vkResetCommandBuffer (transfer)");
+                VkCommandBufferBeginInfo begin = VkCommandBufferBeginInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
+                        .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+                VkUtil.check(vkBeginCommandBuffer(transferBuffer, begin), "vkBeginCommandBuffer (transfer)");
+                if (queryPool != 0L) {
+                    readGraphTime(stack, index);
+                    vkCmdResetQueryPool(transferBuffer, queryPool, base, 3);
+                    vkCmdWriteTimestamp(transferBuffer,
+                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool, base);
+                }
+                owner.recordTransfer(stack, transferBuffer, job);
+                if (queryPool != 0L) {
+                    vkCmdWriteTimestamp(transferBuffer,
+                            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, base + 1);
+                    if (!job.interpolate()) {
+                        vkCmdWriteTimestamp(transferBuffer,
+                                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, base + 2);
+                        queryPending[index] = true;
+                    }
+                }
+                VkUtil.check(vkEndCommandBuffer(transferBuffer), "vkEndCommandBuffer (transfer)");
+
+                // Submit 1: wait on OpenGL capture, copy PBO -> private images, release PBO
+                // back to OpenGL immediately via vulkanFinished, and advance timeline.
+                long copyDone = timeline != null ? ++timelineValue : 0L;
+                VkSubmitInfo transferSubmit = VkSubmitInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
+                        .waitSemaphoreCount(1)
+                        .pWaitSemaphores(stack.longs(owner.glFinishedHandle(job.captureSlot())))
+                        .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT))
+                        .pCommandBuffers(stack.pointers(transferBuffer));
+                if (timeline != null) {
+                    VkTimelineSemaphoreSubmitInfo transferTimeline =
+                            VkTimelineSemaphoreSubmitInfo.calloc(stack)
+                                    .sType(VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO)
+                                    .pWaitSemaphoreValues(stack.longs(0L))
+                                    .pSignalSemaphoreValues(stack.longs(copyDone, 0L));
+                    transferSubmit.pNext(transferTimeline.address())
+                            .pSignalSemaphores(stack.longs(
+                                    timeline.handle(), owner.vulkanFinishedHandle(job.captureSlot())));
+                } else {
+                    transferSubmit.pSignalSemaphores(
+                            stack.longs(owner.vulkanFinishedHandle(job.captureSlot())));
+                }
+                VkUtil.check(
+                        vkQueueSubmit(context.queue(), transferSubmit, 0L),
+                        "vkQueueSubmit (frame transfer)");
+                interopSubmitted = true;
+                owner.noteVulkanSubmission();
+
+                if (!job.interpolate()) {
+                    slotDoneValue[index] = copyDone;
+                    batchCounter++;
+                    return copyDone;
+                }
+
+                // Submit 2: wait on copyDone, run LSFG interpolation + HUD composite,
+                // signal computeDone for the presentation blits.
+                VkUtil.check(vkResetCommandBuffer(computeBuffer, 0), "vkResetCommandBuffer (compute)");
+                VkUtil.check(vkBeginCommandBuffer(computeBuffer, begin), "vkBeginCommandBuffer (compute)");
+                owner.recordInterpolation(stack, computeBuffer, job);
+                if (queryPool != 0L) {
+                    vkCmdWriteTimestamp(computeBuffer,
+                            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, base + 2);
+                    queryPending[index] = true;
+                }
+                VkUtil.check(vkEndCommandBuffer(computeBuffer), "vkEndCommandBuffer (compute)");
+
+                long computeDone = timeline != null ? ++timelineValue : 0L;
+                VkSubmitInfo computeSubmit = VkSubmitInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
+                        .pCommandBuffers(stack.pointers(computeBuffer));
+                if (timeline != null) {
+                    VkTimelineSemaphoreSubmitInfo computeTimeline =
+                            VkTimelineSemaphoreSubmitInfo.calloc(stack)
+                                    .sType(VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO)
+                                    .pWaitSemaphoreValues(stack.longs(copyDone))
+                                    .pSignalSemaphoreValues(stack.longs(computeDone));
+                    computeSubmit.pNext(computeTimeline.address())
+                            .waitSemaphoreCount(1)
+                            .pWaitSemaphores(stack.longs(timeline.handle()))
+                            .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT))
+                            .pSignalSemaphores(stack.longs(timeline.handle()));
+                }
+                VkUtil.check(
+                        vkQueueSubmit(context.queue(), computeSubmit, 0L),
+                        "vkQueueSubmit (frame compute)");
+                slotDoneValue[index] = computeDone;
+                batchCounter++;
+                return computeDone;
+            }
         } catch (Throwable throwable) {
-            if (!submitted) {
+            if (!interopSubmitted) {
                 drainInterop(job.captureSlot());
             }
             throw throwable;
-        }
-    }
-
-    private long submitCompute(PresentJob job) {
-        // Which buffer this recording goes into, and which submission last used it.
-        int index = (int) (timelineValue % COMPUTE_BUFFERS);
-        long reusable = timelineValue - (COMPUTE_BUFFERS - 1);
-        VkCommandBuffer computeCommandBuffer = computeCommandBuffers[index];
-        if (timeline != null && reusable > 0L) {
-            // How long this blocks is the number the engagement rule needs. Not how long an
-            // interpolation takes - that cannot be had from here, because by the time the
-            // next job arrives the GPU has usually long finished - but whether it finished
-            // before the game had drawn the next frame. If it did, this returns at once and
-            // the graph fits inside a rendered frame. If it did not, the wait is exactly
-            // the amount by which it overran.
-            long waitedFrom = System.nanoTime();
-            while (!stopping && !timeline.await(reusable, POLL_NANOS)) {
-                // Bounded so teardown cannot strand this daemon in a driver wait.
-            }
-            owner.noteInterpolationOverrun(System.nanoTime() - waitedFrom);
-
-            // The wait is bounded so a stop can interrupt it, which means reaching here
-            // does not prove the previous submission finished. Recording over a command
-            // buffer the GPU is still executing is undefined and loses the device, so
-            // stop instead: the caller has not marked the job submitted, so it drains the
-            // handover semaphore, and teardown waits the device idle before anything is
-            // destroyed. Giving up a frame during shutdown costs nothing.
-            if (!timeline.await(reusable, 0L)) {
-                throw new VkUtil.VulkanException(
-                        "Stopped while the previous interpolation was still running");
-            }
-        }
-        try (MemoryStack stack = MemoryStack.stackPush()) {
-            VkUtil.check(vkResetCommandBuffer(computeCommandBuffer, 0), "vkResetCommandBuffer");
-            VkCommandBufferBeginInfo begin = VkCommandBufferBeginInfo.calloc(stack)
-                    .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
-                    .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
-            VkUtil.check(vkBeginCommandBuffer(computeCommandBuffer, begin), "vkBeginCommandBuffer");
-            // What the interpolation costs the device, which is the number the engagement
-            // rule cannot supply. Its wait above says only whether the graph finished
-            // before the game drew again, and by then the GPU has usually long since
-            // finished - so the wait is zero on a fast machine whatever the graph cost.
-            // These two ticks are the duration itself, and the timeline wait just above
-            // guarantees the previous pair's ticks are already readable.
-            // Its own three slots, read before they are reset. The submission that wrote
-            // them is the one just waited for, so the results are there.
-            final int base = index * 3;
-            if (queryPool != 0L) {
-                readGraphTime(stack, index);
-                vkCmdResetQueryPool(computeCommandBuffer, queryPool, base, 3);
-                vkCmdWriteTimestamp(computeCommandBuffer,
-                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool, base);
-            }
-            owner.recordCompute(stack, computeCommandBuffer, job, buffer -> {
-                if (queryPool != 0L) {
-                    vkCmdWriteTimestamp(
-                            buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, base + 1);
-                }
-            });
-            if (queryPool != 0L) {
-                vkCmdWriteTimestamp(computeCommandBuffer,
-                        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, base + 2);
-                queryPending[index] = true;
-            }
-            VkUtil.check(vkEndCommandBuffer(computeCommandBuffer), "vkEndCommandBuffer");
-
-            // A non-solid job enters the cell only after OpenGL has signalled glFinished.
-            // The worker therefore cannot submit this wait first.
-            VkSubmitInfo submit = VkSubmitInfo.calloc(stack)
-                    .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
-                    // The count has to be set by hand. LWJGL's pWaitSemaphores and
-                    // pWaitDstStageMask write only the pointers - neither touches
-                    // waitSemaphoreCount, which calloc left at zero, and a submission with
-                    // a count of zero has no waits at all however many handles it carries.
-                    // Every wait this mod believed it was queuing was being discarded: the
-                    // compute did not wait for OpenGL to finish writing the capture, and
-                    // the blits did not wait for their swapchain image. That is what the
-                    // validation layer was reporting a day ago as an acquire semaphore
-                    // still signalled and a write after present, and it was dismissed as
-                    // cosmetic.
-                    .waitSemaphoreCount(1)
-                    .pWaitSemaphores(stack.longs(owner.glFinishedHandle(job.captureSlot())))
-                    .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT))
-                    .pCommandBuffers(stack.pointers(computeCommandBuffer));
-            long value = 0L;
-            if (timeline != null) {
-                value = ++timelineValue;
-                VkTimelineSemaphoreSubmitInfo timelineInfo = VkTimelineSemaphoreSubmitInfo.calloc(stack)
-                        .sType(VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO)
-                        .pWaitSemaphoreValues(stack.longs(0L))
-                        .pSignalSemaphoreValues(stack.longs(value, 0L));
-                submit.pNext(timelineInfo.address())
-                        .pSignalSemaphores(stack.longs(
-                                timeline.handle(), owner.vulkanFinishedHandle(job.captureSlot())));
-            } else {
-                submit.pSignalSemaphores(
-                        stack.longs(owner.vulkanFinishedHandle(job.captureSlot())));
-            }
-            VkUtil.check(vkQueueSubmit(context.queue(), submit, 0L), "vkQueueSubmit (frame compute)");
-            owner.noteVulkanSubmission();
-            return value;
         }
     }
 
@@ -1252,6 +1278,7 @@ final class PresentThread implements AutoCloseable {
 
     private void destroyVulkanState() {
         if (swapchain == null && frameRing == null && timeline == null
+                && transferCommandBuffers[0] == null
                 && computeCommandBuffers[0] == null
                 && queryPool == 0L) {
             return;
@@ -1268,11 +1295,17 @@ final class PresentThread implements AutoCloseable {
             fail(throwable);
         }
         for (int i = 0; i < COMPUTE_BUFFERS; i++) {
+            if (transferCommandBuffers[i] != null) {
+                vkFreeCommandBuffers(
+                        context.device(), context.commandPool(), transferCommandBuffers[i]);
+                transferCommandBuffers[i] = null;
+            }
             if (computeCommandBuffers[i] != null) {
                 vkFreeCommandBuffers(
                         context.device(), context.commandPool(), computeCommandBuffers[i]);
                 computeCommandBuffers[i] = null;
             }
+            slotDoneValue[i] = 0L;
         }
         if (timeline != null) {
             timeline.close();

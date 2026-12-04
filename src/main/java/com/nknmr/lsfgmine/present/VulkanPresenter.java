@@ -1373,9 +1373,12 @@ public final class VulkanPresenter implements AutoCloseable {
         }
     }
 
-    void recordCompute(
-            MemoryStack stack, VkCommandBuffer commandBuffer, PresentJob job,
-            java.util.function.Consumer<VkCommandBuffer> afterCaptureCopies) {
+    /**
+     * Records only the PBO -> Vulkan image copies so the transfer submission can signal
+     * {@code vulkanFinished} and hand the capture set back to OpenGL immediately, before
+     * the ~3-4 ms LSFG compute graph runs.
+     */
+    void recordTransfer(MemoryStack stack, VkCommandBuffer commandBuffer, PresentJob job) {
         if (job.epoch() != epoch) {
             throw new IllegalStateException("A stale present job reached the current capture resources");
         }
@@ -1395,13 +1398,12 @@ public final class VulkanPresenter implements AutoCloseable {
         recordCaptureCopies(stack, commandBuffer,
                 slots == null ? null : slots[job.historyIndex()],
                 job.worldCaptured() && slots != null, job.captureSlot());
-        // The copies are moving a full screen twice and the interpolation is what the
-        // budget is meant to be for. Told apart here because they sit in the same command
-        // buffer and the one bracket around both has been read as "the graph costs three
-        // milliseconds" all evening.
-        afterCaptureCopies.accept(commandBuffer);
-        if (!job.interpolate()) {
-            return;
+    }
+
+    /** Records the LSFG interpolation graph and HUD composite for an interpolated batch. */
+    void recordInterpolation(MemoryStack stack, VkCommandBuffer commandBuffer, PresentJob job) {
+        if (job.epoch() != epoch) {
+            throw new IllegalStateException("A stale present job reached the current capture resources");
         }
         // Only needed when interpolating: close the cross-batch transfer-read -> shader-write
         // edge on composedOutputs and graph images in a single global memory barrier instead
