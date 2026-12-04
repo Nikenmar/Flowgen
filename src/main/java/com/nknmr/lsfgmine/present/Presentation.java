@@ -11,12 +11,13 @@ package com.nknmr.lsfgmine.present;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.nknmr.lsfgmine.LSFGMine;
-import com.nknmr.lsfgmine.config.LosslessLocator;
+import com.nknmr.lsfgmine.backend.BackendPipelines;
+import com.nknmr.lsfgmine.backend.BackendRegistry;
+import com.nknmr.lsfgmine.backend.FrameGeneratorBackend;
 import com.nknmr.lsfgmine.compat.BlurStrength;
 import com.nknmr.lsfgmine.compat.RuntimeSafety;
 import com.nknmr.lsfgmine.config.LsfgConfig;
 import com.nknmr.lsfgmine.core.SessionController;
-import com.nknmr.lsfgmine.lsfg.LsfgPipelines;
 import com.nknmr.lsfgmine.vulkan.LargeStack;
 import com.nknmr.lsfgmine.vulkan.VkContext;
 import com.nknmr.lsfgmine.vulkan.VkUtil;
@@ -38,7 +39,6 @@ import org.lwjgl.vulkan.VkWin32SurfaceCreateInfoKHR;
 import org.lwjgl.vulkan.VkInstance;
 
 import java.nio.ByteBuffer;
-import java.nio.file.Path;
 import java.nio.LongBuffer;
 
 /**
@@ -63,7 +63,7 @@ public final class Presentation {
     private static long surface;
     private static VkContext context;
     private static VulkanPresenter presenter;
-    private static LsfgPipelines lsfg;
+    private static BackendPipelines backendPipelines;
 
     private static boolean started;
 
@@ -186,7 +186,7 @@ public final class Presentation {
         // and still puts every frame on the screen, because handing the window back is
         // what cannot be undone - but none of that is this line's business. With the box
         // unticked the debug line reads exactly as it would with the mod uninstalled.
-        if (active == null || active.parked() || !engaged() || lsfg == null
+        if (active == null || active.parked() || !engaged() || backendPipelines == null
                 || !original.contains(" fps")) {
             // Read the counter only when the line is going to use it. Draining it on a
             // frame that then returns the vanilla string loses a second of presents, and
@@ -437,83 +437,60 @@ public final class Presentation {
     }
 
     /**
-     * Compiles the frame generation passes, if a copy of Lossless Scaling can be found.
-     * <p>
-     * Failing is not fatal and never touches presentation: without these the mod simply
-     * shows every frame once, which is what it does today anyway. Compiling them here
-     * rather than on the first interpolated frame means a shader the driver rejects is
-     * reported when the feature is switched on.
+     * Compiles the active frame-generation backend's pipelines on the live Vulkan device.
+     * Failing or missing runtime files are non-fatal: frames are still presented 1:1.
      */
     private static void loadFrameGeneration() {
-        Path dll = LosslessLocator.find();
-        if (dll == null) {
-            LSFGMine.LOGGER.info("Lossless Scaling was not found; frames are presented one for one");
-            return;
-        }
-        compiledPerformance = LsfgConfig.performance();
-        compiledHdr = LsfgConfig.hdr();
+        FrameGeneratorBackend backend = BackendRegistry.active();
+        compiledBackendId = backend.id();
+        compiledConfigFingerprint = compileFingerprint();
         compileAttempted = true;
-        if (compiledHdr) {
-            // InteropBuffer, FrameImage and CompositePass are 8-bit RGBA8; passing hdr=true
-            // would patch the generate shader to rgba16f against an RGBA8 storage image.
-            LSFGMine.LOGGER.warn(
-                    "hdr=true is configured, but the OpenGL capture transport is 8-bit RGBA8; "
-                            + "compiling frame generation in 8-bit SDR mode");
-        }
-        try {
-            lsfg = LsfgPipelines.create(
-                    context,
-                    dll,
-                    compiledPerformance,
-                    false
-            );
-            presenter.setFrameGeneration(lsfg);
-        } catch (Throwable throwable) {
-            lsfg = null;
-            LSFGMine.LOGGER.error("Could not compile the frame generation passes", throwable);
+        backendPipelines = backend.compile(context);
+        if (backendPipelines != null) {
+            presenter.setFrameGeneration(backendPipelines);
         }
     }
 
-    /**
-     * The variant the passes were last compiled as, or asked to be when compiling failed.
-     * Remembering the attempt rather than the result is what keeps a variant that will not
-     * compile from being compiled again on every frame.
-     */
-    private static boolean compiledPerformance;
-    private static boolean compiledHdr;
+    /** Tracks the last backend + pipeline-level settings attempted so a failed build does not spin. */
+    private static String compiledBackendId = "";
+    private static String compiledConfigFingerprint = "";
     private static boolean compileAttempted;
 
+    private static String compileFingerprint() {
+        return LsfgConfig.backend() + "|" + LsfgConfig.performance() + "|"
+                + LsfgConfig.hdr() + "|" + LsfgConfig.dllPath();
+    }
+
     /**
-     * Compiles the passes again when the variant they were compiled as is no longer the one
-     * asked for - the performance switch, or HDR.
-     * <p>
-     * Every other setting applies on the frame it changes, and these two did not apply at
-     * all: the passes were compiled once, when the takeover engaged, and nothing asked
-     * again. The presenter gives the old passes up first, with everything built on them,
-     * and only then are they closed; a worker that will not stop in time leaves all of it
-     * as it was, and the question is asked again on the next frame.
+     * Recompiles backend pipelines when the selected backend or a pipeline-level option
+     * (performance variant, HDR, DLL path) changes.
      */
     private static void refreshFrameGeneration(VulkanPresenter active) {
         if (!compileAttempted) {
             return;
         }
-        if (LsfgConfig.performance() == compiledPerformance && LsfgConfig.hdr() == compiledHdr) {
+        FrameGeneratorBackend wantedBackend = BackendRegistry.active();
+        boolean backendMatches = wantedBackend.id().equals(compiledBackendId);
+        boolean configMatches = backendPipelines != null
+                ? backendPipelines.matchesCurrentConfig()
+                : compileFingerprint().equals(compiledConfigFingerprint);
+        if (backendMatches && configMatches) {
             return;
         }
         if (!active.releaseFrameGeneration()) {
             return;
         }
-        closeQuietly(lsfg, "the frame generation pipelines");
-        lsfg = null;
+        closeQuietly(backendPipelines, "the frame generation pipelines");
+        backendPipelines = null;
         LSFGMine.LOGGER.info(
-                "Compiling the frame generation passes again: performance={}, hdr={}",
-                LsfgConfig.performance(), LsfgConfig.hdr());
+                "Compiling frame generation backend '{}' again: performance={}, hdr={}",
+                wantedBackend.id(), LsfgConfig.performance(), LsfgConfig.hdr());
         loadFrameGeneration();
     }
 
-    /** The compiled frame generation passes, or {@code null} when there are none. */
-    public static LsfgPipelines frameGeneration() {
-        return lsfg;
+    /** The compiled backend pipelines, or {@code null} when frame generation is unavailable. */
+    public static BackendPipelines backendPipelines() {
+        return backendPipelines;
     }
 
     /**
@@ -992,11 +969,11 @@ public final class Presentation {
             // exactly the complaint this whole path exists to answer. A retry allocates a
             // fresh device beside the one that leaked, which is worth it for a switch that
             // works.
-            lsfg = null;
+            backendPipelines = null;
             return;
         }
-        closeQuietly(lsfg, "the frame generation pipelines");
-        lsfg = null;
+        closeQuietly(backendPipelines, "the frame generation pipelines");
+        backendPipelines = null;
         // The device, the surface and the instance all stay: see engage(). What was
         // costing memory has already gone with the presenter above.
     }

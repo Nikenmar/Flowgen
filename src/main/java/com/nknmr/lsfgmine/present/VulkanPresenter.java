@@ -10,15 +10,15 @@
 package com.nknmr.lsfgmine.present;
 
 import com.nknmr.lsfgmine.LSFGMine;
+import com.nknmr.lsfgmine.backend.BackendPipelines;
+import com.nknmr.lsfgmine.backend.BackendSession;
+import com.nknmr.lsfgmine.backend.FrameInputs;
+import com.nknmr.lsfgmine.backend.OutputSelection;
 import com.nknmr.lsfgmine.config.LsfgConfig;
 import com.nknmr.lsfgmine.core.DisplayMonitor;
 import com.nknmr.lsfgmine.core.EngagementPolicy;
 import com.nknmr.lsfgmine.core.SessionController;
 import com.nknmr.lsfgmine.diag.Diagnostics;
-import com.nknmr.lsfgmine.lsfg.CompositePass;
-import com.nknmr.lsfgmine.lsfg.LsfgGraph;
-import com.nknmr.lsfgmine.lsfg.LsfgPipeline;
-import com.nknmr.lsfgmine.lsfg.LsfgPipelines;
 import com.nknmr.lsfgmine.vulkan.FrameImage;
 import com.nknmr.lsfgmine.vulkan.InteropBuffer;
 import com.nknmr.lsfgmine.vulkan.InteropSemaphore;
@@ -161,29 +161,11 @@ public final class VulkanPresenter implements AutoCloseable {
     private int captureSlot;
     private VkImage2D[] history;
     private VkImage2D realFrame;
-    private LsfgPipelines lsfgPipelines;
-    private LsfgGraph lsfgGraph;
-    private final List<VkImage2D> generatedOutputs = new ArrayList<>();
-    private final List<VkImage2D> composedOutputs = new ArrayList<>();
+    private BackendPipelines backendPipelines;
+    private BackendSession backendSession;
     private volatile FrameDump frameDump;
     /** When the requested dump should start recording. */
     private volatile long dumpArmedAt;
-    /**
-     * One composite per generated frame per history parity.
-     * <p>
-     * The composite finds the interface by comparing the finished frame against the world
-     * that was drawn under it, and that world lands in whichever history slot this frame's
-     * turn gave it. Binding one slot for good makes the comparison right on every other
-     * frame and wrong on the rest, where the whole moving scene differs from the previous
-     * world and is therefore taken for interface. Indexed {@code parity * generated + i}.
-     */
-    /** Shared composite compute pipelines, compiled once per presenter instead of per rebuild. */
-    private LsfgPipeline compositePipeline;
-    private LsfgPipeline maskCompositePipeline;
-    private final List<CompositePass> composites = new ArrayList<>();
-
-    /** The classifier on its own, one per history parity, built for generated frame zero. */
-    private final List<CompositePass> maskComposites = new ArrayList<>();
 
     private PresentThread presentThread;
     /** A worker that did not stop when asked; nothing may be built while it is here. */
@@ -234,19 +216,6 @@ public final class VulkanPresenter implements AutoCloseable {
     private long framePresentId;
     private boolean renderSubmitClosed = true;
     private int resourceMultiplier;
-    /** The flow scale the current graph was built with. */
-    private double resourceFlowScale;
-    /** When the flow scale waiting to settle was first seen, or zero. */
-    private long flowScaleSeenAt;
-    private double pendingFlowScale;
-    /**
-     * How long a new flow scale has to stay put before the graph is built for it.
-     * <p>
-     * The setting is a slider, and a slider being dragged sets every value it passes
-     * through. Each one is a rebuild - a worker restart, the transport and the graph
-     * allocated again - so following the drag would rebuild on every frame of it.
-     */
-    private static final long FLOW_SCALE_SETTLE_NANOS = 500_000_000L;
     private long epoch;
 
     public VulkanPresenter(VkContext context, long surface) {
@@ -270,9 +239,9 @@ public final class VulkanPresenter implements AutoCloseable {
         return session.isWindowHidden();
     }
 
-    public void setFrameGeneration(LsfgPipelines pipelines) {
-        lsfgPipelines = pipelines;
-        // Allow the next frame to build the graph immediately after a live recompile.
+    public void setFrameGeneration(BackendPipelines pipelines) {
+        backendPipelines = pipelines;
+        // Allow the next frame to build the backend session immediately after a live recompile.
         lastGraphAttemptNanos = 0L;
         lastAttemptFailed = false;
     }
@@ -305,7 +274,7 @@ public final class VulkanPresenter implements AutoCloseable {
                     frameDump = null;
                 }
                 destroyFrameGeneration();
-                lsfgPipelines = null;
+                backendPipelines = null;
                 worldCaptured = false;
                 policy.suspend();
                 worker.resetTimersForGraphChange();
@@ -318,29 +287,9 @@ public final class VulkanPresenter implements AutoCloseable {
             return false;
         }
         destroyCapture();
-        lsfgPipelines = null;
+        backendPipelines = null;
         rebuildRequested = true;
         return true;
-    }
-
-    /**
-     * Whether the flow scale has moved away from the graph's and stayed there long enough to
-     * be worth building for. See {@link #FLOW_SCALE_SETTLE_NANOS}.
-     */
-    private boolean flowScaleChanged() {
-        double wanted = LsfgConfig.flowScale();
-        if (session.isCold() || lsfgPipelines == null || worldCapture[0] == null
-                || wanted == resourceFlowScale) {
-            flowScaleSeenAt = 0L;
-            return false;
-        }
-        long now = System.nanoTime();
-        if (flowScaleSeenAt == 0L || wanted != pendingFlowScale) {
-            pendingFlowScale = wanted;
-            flowScaleSeenAt = now;
-            return false;
-        }
-        return now - flowScaleSeenAt >= FLOW_SCALE_SETTLE_NANOS;
     }
 
     /**
@@ -560,14 +509,19 @@ public final class VulkanPresenter implements AutoCloseable {
         //
         // Neither applies while cold: the graph and the history are missing there on
         // purpose, and rebuilding them on the next frame would undo the release it follows.
-        boolean graphMissing = !session.isCold() && lsfgPipelines != null && lsfgGraph == null
+        boolean graphMissing = !session.isCold() && backendPipelines != null
+                && backendSession == null
                 && System.nanoTime() - lastGraphAttemptNanos > GRAPH_RETRY_NANOS;
         boolean warmedBack = !session.isCold() && worldCapture[0] != null && history == null;
         boolean needsFullCaptureRebuild = worldCapture[0] == null
                 || !worldCapture[0].matches(width, height) || rebuildRequested;
+        String backendRebuildReason = !needsFullCaptureRebuild && !session.isCold()
+                && backendPipelines != null && backendSession != null
+                ? backendPipelines.sessionRebuildReason(backendSession, width, height, multiplier)
+                : null;
         boolean needsGraphRebuild = !needsFullCaptureRebuild
                 && (resourceMultiplier != multiplier || graphMissing || warmedBack
-                        || flowScaleChanged());
+                        || backendRebuildReason != null);
         boolean waiting = lastAttemptFailed
                 && System.nanoTime() - lastGraphAttemptNanos < GRAPH_RETRY_NANOS;
         if ((needsFullCaptureRebuild || needsGraphRebuild) && !waiting) {
@@ -589,7 +543,7 @@ public final class VulkanPresenter implements AutoCloseable {
                         warmedBack ? "leaving cold"
                                 : resourceMultiplier != multiplier ? "multiplier changed"
                                         : graphMissing ? "graph missing"
-                                                : "flow scale changed",
+                                                : backendRebuildReason,
                         session.viewState());
                 rebuildFrameGenerationInPlace(width, height, multiplier);
             }
@@ -775,9 +729,9 @@ public final class VulkanPresenter implements AutoCloseable {
         SessionController.PairCheck pair = session.checkPair(realFrames, capturedAt);
         if (pair.adjacent() && !pair.inTime() && worldCaptured && inWorld) {
             FrameMetrics.count("pairs_stale_in_time");
-            session.resetWarmUp(SessionController.DEFAULT_WARM_UP_PAIRS);
+            session.resetWarmUp(warmUpPairCount());
         }
-        boolean interpolate = lsfgGraph != null && realFrames > 0 && inWorld && worldCaptured
+        boolean interpolate = backendSession != null && realFrames > 0 && inWorld && worldCaptured
                 && worthwhile && pair.fresh();
         boolean warmingUp = interpolate && session.consumeWarmUp();
         if (warmingUp) {
@@ -797,12 +751,12 @@ public final class VulkanPresenter implements AutoCloseable {
             diagnostics.reportNotInterpolating(
                     client.level != null, client.isPaused(),
                     client.screen == null ? "none" : client.screen.getClass().getSimpleName(),
-                    lsfgGraph != null, realFrames, worldCaptured, multiplier,
+                    backendSession != null, realFrames, worldCaptured, multiplier,
                     pacer.periodNanos(), displayMonitor.refreshPeriodNanos(session.isWindowHidden()),
                     policy.graphCostNanos(), policy.isGenerating());
         }
         if (inWorld && !interpolate) {
-            diagnostics.noteRefusal(lsfgGraph == null, realFrames == 0, worldCaptured);
+            diagnostics.noteRefusal(backendSession == null, realFrames == 0, worldCaptured);
         }
         int sequence = inWorld ? realFrames : 0;
         int nextRealFrames = inWorld ? realFrames + 1 : 0;
@@ -958,9 +912,10 @@ public final class VulkanPresenter implements AutoCloseable {
     }
 
     private boolean pacingDesired(boolean captures, int multiplier) {
-        // Keep the swapchain pacing-capable while cold (graph released, pipelines still
+        // Keep the swapchain pacing-capable while cold (session released, pipelines still
         // compiled) so entering or leaving cold never forces a swapchain rebuild.
-        boolean generationCapable = lsfgGraph != null || (session.isCold() && lsfgPipelines != null);
+        boolean generationCapable = backendSession != null
+                || (session.isCold() && backendPipelines != null);
         return captures && generationCapable && multiplier > 1 && context.timelineSemaphores();
     }
 
@@ -1052,13 +1007,10 @@ public final class VulkanPresenter implements AutoCloseable {
             worldCaptured = false;
             policy.suspend();
             session.markWarm();
-            session.restartPairing(SessionController.DEFAULT_WARM_UP_PAIRS);
             realFrames = 0;
             probed = false;
             imagesInitialised = false;
             resourceMultiplier = multiplier;
-            resourceFlowScale = LsfgConfig.flowScale();
-            flowScaleSeenAt = 0L;
 
             for (int slot = 0; slot < SLOTS; slot++) {
                 if (glFinished[slot] == null) {
@@ -1078,6 +1030,7 @@ public final class VulkanPresenter implements AutoCloseable {
                         VkImage2D.create(context, width, height, FrameImage.FORMAT)
                 };
                 buildFrameGeneration(width, height, multiplier);
+                session.restartPairing(warmUpPairCount());
                 if (keepWorkerAlive) {
                     // Worker is quiesced with queue idle, so transitioning/clearing the new
                     // images here is externally synchronised on the command pool and queue.
@@ -1138,15 +1091,13 @@ public final class VulkanPresenter implements AutoCloseable {
                 allocatedHistory = true;
             }
             session.markWarm();
-            session.restartPairing(SessionController.DEFAULT_WARM_UP_PAIRS);
             worldCaptured = false;
             policy.suspend();
             probed = false;
             resourceMultiplier = multiplier;
-            resourceFlowScale = LsfgConfig.flowScale();
-            flowScaleSeenAt = 0L;
 
             buildFrameGeneration(width, height, multiplier);
+            session.restartPairing(warmUpPairCount());
 
             List<Long> newImages = new ArrayList<>();
             if (allocatedHistory && history != null) {
@@ -1154,14 +1105,8 @@ public final class VulkanPresenter implements AutoCloseable {
                     newImages.add(image.image());
                 }
             }
-            for (VkImage2D image : generatedOutputs) {
-                newImages.add(image.image());
-            }
-            for (VkImage2D image : composedOutputs) {
-                newImages.add(image.image());
-            }
-            if (lsfgGraph != null) {
-                for (long image : lsfgGraph.imageHandles()) {
+            if (backendSession != null) {
+                for (long image : backendSession.imageHandles()) {
                     newImages.add(image);
                 }
             }
@@ -1185,58 +1130,22 @@ public final class VulkanPresenter implements AutoCloseable {
     }
 
     private void buildFrameGeneration(int width, int height, int multiplier) {
-        if (lsfgPipelines == null) {
+        if (backendPipelines == null) {
             return;
         }
-        int generatedFrames = Math.max(1, multiplier - 1);
         try {
-            for (int i = 0; i < generatedFrames; i++) {
-                generatedOutputs.add(VkImage2D.create(context, width, height, FrameImage.FORMAT));
-                composedOutputs.add(VkImage2D.create(context, width, height, FrameImage.FORMAT));
-            }
-            // The variant is the compiled passes', never the setting's. The setting can change
-            // between compiling and building, and a graph laid out for performance passes
-            // over quality pipelines binds images where the shaders do not expect them.
-            lsfgGraph = new LsfgGraph(
-                    context, lsfgPipelines, history[0], history[1], generatedOutputs,
-                    resourceFlowScale, lsfgPipelines.performance(), lsfgPipelines.hdr());
-            if (compositePipeline == null) {
-                compositePipeline = CompositePass.createPipeline(context);
-            }
-            for (int parity = 0; parity < history.length; parity++) {
-                for (int i = 0; i < generatedFrames; i++) {
-                    composites.add(CompositePass.bind(
-                            context, lsfgGraph.pool(), compositePipeline,
-                            generatedOutputs.get(i), realFrame,
-                            history[parity], composedOutputs.get(i)));
-                }
-            }
-            // Only when asked for. The classifier's own picture is an instrument.
-            if ("mask".equals(LsfgConfig.presentTest())) {
-                if (maskCompositePipeline == null) {
-                    maskCompositePipeline = CompositePass.createMaskPipeline(context);
-                }
-                for (int parity = 0; parity < history.length; parity++) {
-                    maskComposites.add(CompositePass.bind(
-                            context, lsfgGraph.pool(), maskCompositePipeline,
-                            generatedOutputs.get(0), realFrame,
-                            history[parity], composedOutputs.get(0)));
-                }
-            }
-            LSFGMine.LOGGER.info(
-                    "Frame generation ready at {}x{}: {} generated frame(s) per rendered frame",
-                    width, height, generatedFrames);
-        LSFGMine.LOGGER.info(
-                "Video memory held by the mod: {} MB. This is device-local and it is held "
-                        + "whether or not anything is being generated. A card already near "
-                        + "its limit will start evicting to system memory once this is "
-                        + "added, and evicted memory makes the same shaders several times "
-                        + "slower without anything leaking.",
-                com.nknmr.lsfgmine.vulkan.VkImage2D.residentBytes() / (1024 * 1024));
+            backendSession = backendPipelines.createSession(
+                    context, history, realFrame, width, height, multiplier);
         } catch (Throwable throwable) {
-            LSFGMine.LOGGER.error("Could not build the frame generation graph", throwable);
+            LSFGMine.LOGGER.error("Could not build the frame generation session", throwable);
             destroyFrameGeneration();
         }
+    }
+
+    private int warmUpPairCount() {
+        return backendSession != null
+                ? backendSession.warmUpPairCount()
+                : SessionController.DEFAULT_WARM_UP_PAIRS;
     }
 
     void recordCompute(
@@ -1259,107 +1168,19 @@ public final class VulkanPresenter implements AutoCloseable {
                 slots == null ? null : slots[job.historyIndex()],
                 job.worldCaptured() && slots != null, job.captureSlot());
         afterCaptureCopies.accept(commandBuffer);
-        if (!job.interpolate()) {
+        BackendSession activeSession = backendSession;
+        if (!job.interpolate() || activeSession == null) {
             return;
         }
-        // Only needed when interpolating: close the cross-batch transfer-read -> shader-write
-        // edge on composedOutputs (1-3 images on MemoryStack, zero heap allocation). Graph
-        // and raw images are only read by transfer when a diagnostic is active.
-        if (!composedOutputs.isEmpty()) {
-            VkImageMemoryBarrier.Buffer composedBarriers =
-                    VkImageMemoryBarrier.calloc(composedOutputs.size(), stack);
-            for (int i = 0; i < composedOutputs.size(); i++) {
-                fillGeneralBarrier(
-                        composedBarriers.get(i), composedOutputs.get(i).image(),
-                        VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-            }
-            vkCmdPipelineBarrier(
-                    commandBuffer,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    0, null, null, composedBarriers);
-        }
-        if (job.rawDiagnostic() >= 0 && !generatedOutputs.isEmpty()) {
-            VkImageMemoryBarrier.Buffer rawBarriers =
-                    VkImageMemoryBarrier.calloc(generatedOutputs.size(), stack);
-            for (int i = 0; i < generatedOutputs.size(); i++) {
-                fillGeneralBarrier(
-                        rawBarriers.get(i), generatedOutputs.get(i).image(),
-                        VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-            }
-            vkCmdPipelineBarrier(
-                    commandBuffer,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    0, null, null, rawBarriers);
-        }
-        if (job.probeDiagnostic() >= 0) {
-            long[] graphHandles = lsfgGraph.imageHandles();
-            if (graphHandles.length > 0) {
-                VkImageMemoryBarrier.Buffer graphBarriers =
-                        VkImageMemoryBarrier.calloc(graphHandles.length);
-                try {
-                    for (int i = 0; i < graphHandles.length; i++) {
-                        fillGeneralBarrier(
-                                graphBarriers.get(i), graphHandles[i],
-                                VK_ACCESS_TRANSFER_READ_BIT,
-                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-                    }
-                    vkCmdPipelineBarrier(
-                            commandBuffer,
-                            VK_PIPELINE_STAGE_TRANSFER_BIT,
-                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                            0, null, null, graphBarriers);
-                } finally {
-                    graphBarriers.free();
-                }
-            }
-        }
-        // Graph slots are sized for the multiplier; this pair may generate fewer, and the
-        // warp wants t in [0, 1] for that count, not for the maximum. Safe: the previous
-        // interpolation has already finished on the GPU.
-        float[] timesteps = job.timesteps();
-        int wanted = Math.min(job.generatedCount(), generatedOutputs.size());
-        for (int i = 0; i < wanted && i < timesteps.length; i++) {
-            lsfgGraph.setTimestep(i, timesteps[i]);
-        }
-        FrameMetrics.count("shared_stages");
-        lsfgGraph.recordShared(commandBuffer, job.frameSequence());
-        // The composite has to read the world this frame actually drew, which is the slot
-        // the capture just went into, not a fixed one.
-        int parity = job.historyIndex();
-        if (job.maskOnly() && !maskComposites.isEmpty()) {
-            // Only the classifier, into output zero, and nothing else: the picture is not
-            // what is being looked at.
-            FrameMetrics.count("generated_stages");
-            lsfgGraph.recordGenerated(commandBuffer, job.frameSequence(), 0);
-            maskComposites.get(parity).record(commandBuffer, job.compositeStrength());
-            generalBarrier(
-                    stack, commandBuffer, composedOutputs.get(0).image(),
-                    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-            return;
-        }
-        for (int i = 0; i < wanted; i++) {
-            FrameMetrics.count("generated_stages");
-            lsfgGraph.recordGenerated(commandBuffer, job.frameSequence(), i);
-            composites.get(parity * generatedOutputs.size() + i)
-                    .record(commandBuffer, job.compositeStrength());
-        }
-        if (wanted > 0) {
-            VkImageMemoryBarrier.Buffer outputBarriers =
-                    VkImageMemoryBarrier.calloc(wanted, stack);
-            for (int i = 0; i < wanted; i++) {
-                fillGeneralBarrier(
-                        outputBarriers.get(i), composedOutputs.get(i).image(),
-                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-            }
-            vkCmdPipelineBarrier(
-                    commandBuffer,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    0, null, null, outputBarriers);
-        }
+        activeSession.recordFrame(stack, commandBuffer, new FrameInputs(
+                job.frameSequence(),
+                job.historyIndex(),
+                job.timesteps(),
+                job.generatedCount(),
+                job.compositeStrength(),
+                job.maskOnly(),
+                job.rawDiagnostic(),
+                job.probeDiagnostic()));
     }
 
     private void recordCaptureCopies(
@@ -1494,55 +1315,19 @@ public final class VulkanPresenter implements AutoCloseable {
     private VkImage2D choosePresentedImage(
             MemoryStack stack, VkCommandBuffer commandBuffer, PresentJob job,
             int step, int totalSteps) {
-        // Diagnostics apply to every present in the batch, not only the first. Under
-        // pacing the first present is already the generated frame and the last is the real
-        // one, so a diagnostic that only touched the first would show exactly what an
-        // undiagnosed run shows, and could not separate them. Applied to all of them,
-        // `generated` shows nothing but interpolated frames and `real` nothing but real
-        // ones - which is what tells a bad interpolation from a bad alternation.
-        if (job.realOnly()) {
+        BackendSession activeSession = backendSession;
+        if (activeSession == null) {
             return realFrame;
         }
-        if (job.maskOnly()) {
-            return job.interpolate() ? composedOutputs.get(0) : realFrame;
-        }
-        if (job.interpolate()) {
-            if (job.rawDiagnostic() >= 0 && job.rawDiagnostic() < generatedOutputs.size()) {
-                VkImage2D raw = generatedOutputs.get(job.rawDiagnostic());
-                generalBarrier(
-                        stack, commandBuffer, raw.image(),
-                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-                return raw;
-            }
-            if (job.rawDiagnostic() != -2) {
-                return realFrame;
-            }
-            if (job.generatedDiagnostic() >= 0
-                    && job.generatedDiagnostic() < composedOutputs.size()) {
-                return composedOutputs.get(job.generatedDiagnostic());
-            }
-            if (job.generatedDiagnostic() != -2) {
-                return realFrame;
-            }
-            if (job.probeDiagnostic() >= 0) {
-                VkImage2D probe = lsfgGraph.probe(job.probeDiagnostic());
-                if (probe != null) {
-                    generalBarrier(
-                            stack, commandBuffer, probe.image(),
-                            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-                    return probe;
-                }
-            }
-            if (job.probeDiagnostic() != -2) {
-                return realFrame;
-            }
-        }
-        if (job.interpolate() && step < totalSteps - 1 && step < composedOutputs.size()) {
-            return composedOutputs.get(step);
-        }
-        return realFrame;
+        return activeSession.selectOutput(stack, commandBuffer, realFrame, new OutputSelection(
+                step,
+                totalSteps,
+                job.interpolate(),
+                job.realOnly(),
+                job.maskOnly(),
+                job.rawDiagnostic(),
+                job.generatedDiagnostic(),
+                job.probeDiagnostic()));
     }
 
     void recordSolidColour(
@@ -1582,15 +1367,9 @@ public final class VulkanPresenter implements AutoCloseable {
                 images.add(image.image());
             }
         }
-        for (VkImage2D image : generatedOutputs) {
-            images.add(image.image());
-        }
-        for (VkImage2D image : composedOutputs) {
-            images.add(image.image());
-        }
         images.add(realFrame.image());
-        if (lsfgGraph != null) {
-            for (long image : lsfgGraph.imageHandles()) {
+        if (backendSession != null) {
+            for (long image : backendSession.imageHandles()) {
                 images.add(image);
             }
         }
@@ -1702,8 +1481,9 @@ public final class VulkanPresenter implements AutoCloseable {
     }
 
     void reportProbe() {
-        if (lsfgGraph != null && !generatedOutputs.isEmpty()) {
-            ChainProbe.report(context, lsfgGraph, generatedOutputs.get(0));
+        BackendSession activeSession = backendSession;
+        if (activeSession != null) {
+            activeSession.reportProbe();
         }
     }
 
@@ -1737,7 +1517,7 @@ public final class VulkanPresenter implements AutoCloseable {
         if (session.viewState() != ViewState.ACTIVE) {
             return "Nothing is generated while a screen is open or the window is in the background.";
         }
-        if (worldCapture[0] == null || lsfgGraph == null) {
+        if (worldCapture[0] == null || backendSession == null) {
             return "Nothing to dump yet - frame generation has not started.";
         }
         try {
@@ -1848,7 +1628,7 @@ public final class VulkanPresenter implements AutoCloseable {
     }
 
     private void restartPairing(boolean forgetCadence) {
-        session.restartPairing(SessionController.DEFAULT_WARM_UP_PAIRS);
+        session.restartPairing(warmUpPairCount());
         if (forgetCadence) {
             pacer.reset();
             diagnostics.resetDrawTimer();
@@ -1865,7 +1645,7 @@ public final class VulkanPresenter implements AutoCloseable {
         if (action >= 0 || !noStrandedWorker()) {
             return;
         }
-        if (lsfgGraph == null && history == null) {
+        if (backendSession == null && history == null) {
             session.markCold();
             return;
         }
@@ -1921,7 +1701,7 @@ public final class VulkanPresenter implements AutoCloseable {
                 reason,
                 policy.isGenerating(),
                 policy.isStoodDown(),
-                lsfgGraph != null,
+                backendSession != null,
                 captureSlot,
                 worldCaptured);
     }
@@ -1933,7 +1713,7 @@ public final class VulkanPresenter implements AutoCloseable {
             }
             return false;
         }
-        if (observe(ViewState.read()) != ViewState.ACTIVE || lsfgGraph == null) {
+        if (observe(ViewState.read()) != ViewState.ACTIVE || backendSession == null) {
             return false;
         }
         generationWorthwhile(Math.max(1, resourceMultiplier));
@@ -2093,24 +1873,15 @@ public final class VulkanPresenter implements AutoCloseable {
             }
         }
         VkImage2D real = realFrame;
-        LsfgGraph graph = lsfgGraph;
+        BackendSession activeSession = backendSession;
+        String backendFragment = activeSession == null
+                ? ", graph 0, generated 0, composed 0"
+                : activeSession.memoryReportFragment();
         return String.format(
-                ", memory MB: world transport %d, final transport %d, real %d, history %d, "
-                        + "graph %d, generated %d, composed %d%s",
+                ", memory MB: world transport %d, final transport %d, real %d, history %d%s%s",
                 world >> 20, finished >> 20, real == null ? 0L : real.memoryBytes() >> 20,
-                histories >> 20, graph == null ? 0L : graph.memoryBytes() >> 20,
-                sumMemory(generatedOutputs) >> 20, sumMemory(composedOutputs) >> 20,
+                histories >> 20, backendFragment,
                 session.isCold() ? " (cold)" : "");
-    }
-
-    private static long sumMemory(List<VkImage2D> images) {
-        long total = 0L;
-        // Copied first and null-checked: the render thread may be clearing the list while
-        // this reads it, and a report is not worth a lock on the frame path.
-        for (VkImage2D image : images.toArray(new VkImage2D[0])) {
-            total += image == null ? 0L : image.memoryBytes();
-        }
-        return total;
     }
 
     void noteRenderedFrame() {
@@ -2294,26 +2065,10 @@ public final class VulkanPresenter implements AutoCloseable {
     }
 
     private void destroyFrameGeneration() {
-        if (lsfgGraph != null) {
-            lsfgGraph.close();
-            lsfgGraph = null;
+        if (backendSession != null) {
+            backendSession.close();
+            backendSession = null;
         }
-        for (CompositePass composite : maskComposites) {
-            composite.close();
-        }
-        maskComposites.clear();
-        for (CompositePass composite : composites) {
-            composite.close();
-        }
-        composites.clear();
-        for (VkImage2D image : generatedOutputs) {
-            image.close();
-        }
-        generatedOutputs.clear();
-        for (VkImage2D image : composedOutputs) {
-            image.close();
-        }
-        composedOutputs.clear();
     }
 
     private static void memoryBarrier(
@@ -2401,14 +2156,6 @@ public final class VulkanPresenter implements AutoCloseable {
             return false;
         }
         destroyCapture();
-        if (compositePipeline != null) {
-            compositePipeline.close();
-            compositePipeline = null;
-        }
-        if (maskCompositePipeline != null) {
-            maskCompositePipeline.close();
-            maskCompositePipeline = null;
-        }
         // After the worker has stopped, since it unbinds on its way out and may still mark
         // a present until then. A stranded worker from an earlier stop is still using it.
         if (noStrandedWorker()) {

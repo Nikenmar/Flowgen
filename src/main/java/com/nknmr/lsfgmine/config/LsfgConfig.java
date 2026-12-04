@@ -32,6 +32,7 @@ public final class LsfgConfig {
     private static final Path FILE = Paths.get("config", "lsfgmine.properties");
 
     private static final String KEY_ENABLED = "enabled";
+    private static final String KEY_BACKEND = "backend";
     private static final String KEY_MULTIPLIER = "multiplier";
     private static final String KEY_FLOW_SCALE = "flow_scale";
     private static final String KEY_PERFORMANCE = "performance";
@@ -55,6 +56,7 @@ public final class LsfgConfig {
     private static boolean loaded;
 
     private static boolean enabled;
+    private static String backend = "lsfg";
     private static int multiplier = 2;
     /**
      * How much of the frame the flow search looks at.
@@ -100,6 +102,7 @@ public final class LsfgConfig {
             }
         }
         enabled = readBoolean(properties, KEY_ENABLED, false);
+        backend = normalizeBackend(properties.getProperty(KEY_BACKEND, "lsfg"));
         multiplier = clamp(readInt(properties, KEY_MULTIPLIER, 2), MIN_MULTIPLIER, MAX_MULTIPLIER);
         flowScale = clamp(readDouble(properties, KEY_FLOW_SCALE, DEFAULT_FLOW_SCALE), MIN_FLOW_SCALE, MAX_FLOW_SCALE);
         performance = readBoolean(properties, KEY_PERFORMANCE, false);
@@ -120,6 +123,7 @@ public final class LsfgConfig {
     public static synchronized void save() {
         Properties properties = new Properties();
         properties.setProperty(KEY_ENABLED, Boolean.toString(enabled));
+        properties.setProperty(KEY_BACKEND, backend);
         properties.setProperty(KEY_MULTIPLIER, Integer.toString(multiplier));
         properties.setProperty(KEY_FLOW_SCALE, Double.toString(flowScale));
         properties.setProperty(KEY_PERFORMANCE, Boolean.toString(performance));
@@ -155,6 +159,25 @@ public final class LsfgConfig {
     public static synchronized void setEnabled(boolean value) {
         load();
         enabled = value;
+    }
+
+    /** Selected frame-generation backend id (default {@code "lsfg"}). */
+    public static synchronized String backend() {
+        load();
+        return backend;
+    }
+
+    public static synchronized void setBackend(String value) {
+        load();
+        backend = normalizeBackend(value);
+    }
+
+    private static String normalizeBackend(String value) {
+        if (value == null) {
+            return "lsfg";
+        }
+        String normalized = value.trim().toLowerCase(java.util.Locale.ROOT);
+        return normalized.isEmpty() ? "lsfg" : normalized;
     }
 
     public static synchronized int multiplier() {

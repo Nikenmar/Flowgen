@@ -7,7 +7,7 @@
  * Foundation, either version 3 of the License, or (at your option) any later
  * version.
  */
-package com.nknmr.lsfgmine.present;
+package com.nknmr.lsfgmine.backend.lsfg;
 
 import com.nknmr.lsfgmine.LSFGMine;
 import com.nknmr.lsfgmine.lsfg.LsfgGraph;
@@ -60,15 +60,8 @@ import static org.lwjgl.vulkan.VK10.vkQueueSubmit;
 import static org.lwjgl.vulkan.VK10.vkUnmapMemory;
 
 /**
- * Reads intermediate images back and says whether anything is in them.
- * <p>
- * A chain of compute passes that produces a black frame reports nothing at all: every
- * dispatch succeeds, the driver stays up, and the only symptom is the absence of an image.
- * The one way to find where it stops is to look at what each stage left behind, and doing
- * that by eye costs a game restart per guess. This walks the whole chain in one pass and
- * says which stage is the first to hold nothing.
- * <p>
- * Diagnostic only, and slow by construction: it stalls the device for each image.
+ * Reads intermediate LSFG graph images back to the host and reports non-zero coverage for
+ * diagnostic inspection. Slow by construction: stalls the device for each stage.
  */
 final class ChainProbe {
     private ChainProbe() {
