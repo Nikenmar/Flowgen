@@ -728,7 +728,16 @@ public final class VulkanPresenter implements AutoCloseable {
             // handoff, only while extra frames are actually being made, and only for as
             // long as a batch could reasonably still be running.
             long waitedFrom = System.nanoTime();
-            long deadline = waitedFrom + Math.max(1_000_000L, pacer.periodNanos());
+            long refresh = refreshPeriodNanos();
+            long batchBudget = refresh > 0L ? (long) multiplier * refresh : 0L;
+            // A batch under display_sync takes at least multiplier * refreshPeriod (e.g.
+            // 11.1 ms at 2x, 16.7 ms at 3x, 22.2 ms at 4x on 180 Hz). Giving up at
+            // pacer.periodNanos() (~11-12 ms) dropped 1-4 frames/s on 2x and ~35 frames/s
+            // on 4x into invisible OpenGL swaps and broke history pair continuity.
+            long waitBudget = Math.min(
+                    50_000_000L,
+                    Math.max(1_000_000L, Math.max(pacer.periodNanos(), batchBudget) + 6_000_000L));
+            long deadline = waitedFrom + waitBudget;
             // Spun, not parked.
             //
             // Parking here is the obvious economy and it is the wrong one. The point of
