@@ -44,19 +44,12 @@ versionRange = "[1.21.1,1.21.2)"
 ordering = "NONE"
 side = "CLIENT"
 
-# Required, because exclusive fullscreen breaks this mod and nothing here can fix it.
+# Exclusive fullscreen breaks cross-API Vulkan presentation on Windows (Windows re-partitions
+# the card's VRAM budget from ~11 GB to ~8 GB, slowing compute and copies several-fold over
+# twenty seconds). LSFGMine handles this directly via its built-in native-resolution borderless
+# fullscreen controller paired with VK_EXT_full_screen_exclusive (DISALLOWED), so no external
+# borderless mod is required.
 #
-# Windows re-partitions the card's memory budget when a window takes exclusive fullscreen.
-# Measured on a 12 GB card: the budget fell from 11229 MB to 8286 while usage barely moved,
-# and one second later the interpolation went from 3.35 ms to 23.96 and a plain
-# buffer-to-image copy from 0.78 to 4.35 - the frame rate sliding from eighty to fifteen
-# over twenty seconds with nothing failing and nothing leaking. It cost several days,
-# because it looks exactly like a fault in this mod's own scheduling and it never happens in
-# a window.
-#
-# Cubes Without Borders keeps the game borderless, which is the whole of the fix. It is
-# declared required rather than suggested because the failure is silent, gradual, and
-# indistinguishable from the mod simply being bad.
 # Iris and Sodium, which this mod is built on rather than merely compatible with: the
 # capture is taken from Iris's finished frame, and the interpolation is only clean with a
 # shader pack running.
@@ -77,11 +70,4 @@ modId = "sodium"
 type = "required"
 versionRange = "[0.8.13-beta.2,)"
 ordering = "AFTER"
-side = "CLIENT"
-
-[[dependencies.lsfgmine]]
-modId = "cubes_without_borders"
-type = "required"
-versionRange = "[3.0.0,)"
-ordering = "NONE"
 side = "CLIENT"

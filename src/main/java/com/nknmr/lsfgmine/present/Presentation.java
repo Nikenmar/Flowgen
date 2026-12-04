@@ -285,9 +285,9 @@ public final class Presentation {
     /**
      * Two things the loader cannot check, asked again on every frame.
      * <p>
-     * Iris and Cubes Without Borders being installed proves the jars resolved. It proves
-     * nothing about a shader pack being <em>active</em>, and nothing about the window not
-     * being in exclusive fullscreen - and both of those are silent failures. Without a pack
+     * Iris being installed proves the jar resolved. It proves nothing about a shader pack
+     * being <em>active</em>, and nothing about the window not being in exclusive fullscreen
+     * (if built-in borderless was turned off) - and both of those are silent failures. Without a pack
      * the interpolation is visibly wrong on foliage; in exclusive fullscreen Windows
      * re-cuts the card's memory budget and everything slows several-fold over twenty
      * seconds while nothing fails and nothing leaks, which cost days of looking in the

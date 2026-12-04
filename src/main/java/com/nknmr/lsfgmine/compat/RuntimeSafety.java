@@ -17,16 +17,15 @@ import java.lang.reflect.Method;
 /**
  * Live environment checks the loader cannot make.
  * <p>
- * Iris and Cubes Without Borders being installed only proves the jars resolved.
- * Generation is only clean with a shader pack actually running, and exclusive
- * fullscreen re-partitions the card's memory budget until the picture decays
- * and looks like a fault here. Both are live settings, so the answers are
- * re-read every frame and never written into {@code Presentation.unavailable}.
+ * Iris being installed only proves the jar resolved — generation is only clean with a
+ * shader pack actually running. Exclusive fullscreen re-partitions the card's memory budget
+ * on Windows until the picture decays and looks like a fault here. Both are live settings,
+ * so the answers are re-read every frame and never written into
+ * {@code Presentation.unavailable}.
  * <p>
- * Neither ally is on the compile classpath. The handles are cached; the
- * returned state is not. A missing method is unverifiable, not "inactive":
- * standing down because our reflection missed a renamed {@code v0} method
- * would disable a working install, which is worse than a warning.
+ * LSFGMine provides its own built-in borderless fullscreen controller ({@link BorderlessWindow})
+ * and verifies the GLFW window directly; optional reflection against Cubes Without Borders is
+ * retained only as a fallback when built-in borderless is explicitly turned off.
  */
 public final class RuntimeSafety {
     public enum Pack { ACTIVE, INACTIVE, UNVERIFIABLE }
@@ -53,7 +52,7 @@ public final class RuntimeSafety {
 
     static final String PACK_REASON = "Enable an Iris shader pack";
     static final String EXCLUSIVE_REASON =
-            "Pick a borderless fullscreen type in Cubes Without Borders, not Exclusive";
+            "Switch off Exclusive Fullscreen (enable Borderless Fullscreen in LSFGMine settings)";
     static final String PACK_UNVERIFIABLE =
             "Could not read whether an Iris shader pack is active";
     static final String WINDOW_UNVERIFIABLE =
@@ -110,23 +109,31 @@ public final class RuntimeSafety {
     }
 
     private static WindowMode nativeWindow() {
+        long handle = glfwWindowHandle();
+        if (handle == 0L) {
+            return WindowMode.UNVERIFIABLE;
+        }
+        if (BorderlessWindow.isActive()) {
+            return isGlfwExclusive(handle) ? WindowMode.EXCLUSIVE : WindowMode.SAFE;
+        }
         Handles h = handles();
         if (h.fullscreenInstance != null && h.fullscreenMode != null) {
             try {
                 String mode = nameOf(h.fullscreenMode.invoke(h.fullscreenInstance));
                 if ("OFF".equals(mode)) {
-                    return WindowMode.SAFE;
+                    return isGlfwExclusive(handle) ? WindowMode.EXCLUSIVE : WindowMode.SAFE;
                 }
                 if (mode != null) {
-                    return fromType("BORDERLESS".equals(mode));
+                    WindowMode cwbMode = fromType("BORDERLESS".equals(mode));
+                    if (cwbMode != WindowMode.UNVERIFIABLE) {
+                        return cwbMode;
+                    }
                 }
-            } catch (Throwable throwable) {
-                // A ClassCastException here is the mixin not applying; that is
-                // unverifiable CWB, not "CWB absent".
+            } catch (Throwable ignored) {
+                // Fall through to GLFW's direct monitor check.
             }
-            return WindowMode.UNVERIFIABLE;
         }
-        return glfwExclusive() ? WindowMode.EXCLUSIVE : WindowMode.UNVERIFIABLE;
+        return isGlfwExclusive(handle) ? WindowMode.EXCLUSIVE : WindowMode.SAFE;
     }
 
     /**
@@ -178,28 +185,37 @@ public final class RuntimeSafety {
         return value instanceof Enum<?> enumerated ? enumerated.name() : String.valueOf(value);
     }
 
-    /**
-     * GLFW's definition of exclusive fullscreen: the window is on a monitor.
-     * Borderless, including CWB's default Windows type, is a windowed window
-     * and returns 0. Not used when CWB already answered BORDERLESS, because
-     * one configurable CWB type calls glfwSetWindowMonitor with a real monitor
-     * and then patches Win32 styles — standing down there is a false positive.
-     */
-    private static boolean glfwExclusive() {
+    private static long glfwWindowHandle() {
         try {
             Minecraft client = Minecraft.getInstance();
             if (client == null || client.getWindow() == null) {
-                return false;
+                return 0L;
             }
-            long window = client.getWindow().getWindow();
-            if (window == 0L) {
-                return false;
-            }
+            return client.getWindow().getWindow();
+        } catch (Throwable throwable) {
+            return 0L;
+        }
+    }
+
+    private static boolean isGlfwExclusive(long window) {
+        if (window == 0L) {
+            return false;
+        }
+        try {
             long monitor = GLFW.glfwGetWindowMonitor(window);
             return monitor != 0L && monitor != -1L;
         } catch (Throwable throwable) {
             return false;
         }
+    }
+
+    /**
+     * GLFW's definition of exclusive fullscreen: the window is on a monitor.
+     * Borderless, including LSFGMine's built-in mode, is a windowed window
+     * and returns 0.
+     */
+    private static boolean glfwExclusive() {
+        return isGlfwExclusive(glfwWindowHandle());
     }
 
     private static Handles handles() {
