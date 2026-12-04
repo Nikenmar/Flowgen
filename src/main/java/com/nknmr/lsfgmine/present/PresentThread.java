@@ -281,16 +281,6 @@ final class PresentThread implements AutoCloseable {
                 && !swapchainRebuildRequested && swapchain != null && !owner.isWindowHidden();
     }
 
-    /** Whether the current live swapchain already has enough images for {@code requested}. */
-    boolean supportsMultiplier(int requested) {
-        VkSwapchain active = swapchain;
-        if (active == null) {
-            return false;
-        }
-        int available = Math.max(1, active.imageCount() - active.surfaceMinImageCount());
-        return available >= Math.max(1, requested);
-    }
-
     /**
      * Requests an in-place swapchain rebuild on this worker (using {@code oldSwapchain})
      * without killing the thread or tearing down capture/graph resources.

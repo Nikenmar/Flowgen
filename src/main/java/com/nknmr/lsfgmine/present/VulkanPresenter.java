@@ -1124,8 +1124,10 @@ public final class VulkanPresenter implements AutoCloseable {
             stopPresentThread();
         }
         if (presentThread != null) {
-            boolean needMultiplierSwapchain = presentThreadMultiplier != multiplier
-                    && !presentThread.supportsMultiplier(multiplier);
+            // Always match swapchain image count to the active multiplier — including when
+            // stepping back down (e.g. 4x -> 2x) — so FIFO under display_sync does not stay
+            // stuck with 6 swapchain images and extra queue latency.
+            boolean needMultiplierSwapchain = presentThreadMultiplier != multiplier;
             if (restartPresentThread || presentThreadPaced != paced
                     || presentThreadVsync != vsync || needMultiplierSwapchain) {
                 String reason = restartPresentThread ? "settings changed (vsync/display_sync/reflex)"
@@ -1406,34 +1408,57 @@ public final class VulkanPresenter implements AutoCloseable {
         if (!job.interpolate()) {
             return;
         }
-        // Only needed when interpolating: batch per-image cross-batch barriers for
-        // composedOutputs and graph images into a single vkCmdPipelineBarrier call (off-stack
-        // so large graphs never risk LWJGL's 64 KB MemoryStack limit) without triggering a
-        // global L2 flush.
-        long[] graphHandles = lsfgGraph.imageHandles();
-        int totalBarriers = composedOutputs.size() + graphHandles.length;
-        if (totalBarriers > 0) {
-            VkImageMemoryBarrier.Buffer barriers = VkImageMemoryBarrier.calloc(totalBarriers);
-            try {
-                int idx = 0;
-                for (VkImage2D output : composedOutputs) {
-                    fillGeneralBarrier(
-                            barriers.get(idx++), output.image(),
-                            VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+        // Only needed when interpolating: close the cross-batch transfer-read -> shader-write
+        // edge on composedOutputs (1-3 images on MemoryStack, zero heap allocation). Graph
+        // and raw images are only read by transfer when a diagnostic is active.
+        if (!composedOutputs.isEmpty()) {
+            VkImageMemoryBarrier.Buffer composedBarriers =
+                    VkImageMemoryBarrier.calloc(composedOutputs.size(), stack);
+            for (int i = 0; i < composedOutputs.size(); i++) {
+                fillGeneralBarrier(
+                        composedBarriers.get(i), composedOutputs.get(i).image(),
+                        VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+            }
+            vkCmdPipelineBarrier(
+                    commandBuffer,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0, null, null, composedBarriers);
+        }
+        if (job.rawDiagnostic() >= 0 && !generatedOutputs.isEmpty()) {
+            VkImageMemoryBarrier.Buffer rawBarriers =
+                    VkImageMemoryBarrier.calloc(generatedOutputs.size(), stack);
+            for (int i = 0; i < generatedOutputs.size(); i++) {
+                fillGeneralBarrier(
+                        rawBarriers.get(i), generatedOutputs.get(i).image(),
+                        VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+            }
+            vkCmdPipelineBarrier(
+                    commandBuffer,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0, null, null, rawBarriers);
+        }
+        if (job.probeDiagnostic() >= 0) {
+            long[] graphHandles = lsfgGraph.imageHandles();
+            if (graphHandles.length > 0) {
+                VkImageMemoryBarrier.Buffer graphBarriers =
+                        VkImageMemoryBarrier.calloc(graphHandles.length);
+                try {
+                    for (int i = 0; i < graphHandles.length; i++) {
+                        fillGeneralBarrier(
+                                graphBarriers.get(i), graphHandles[i],
+                                VK_ACCESS_TRANSFER_READ_BIT,
+                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+                    }
+                    vkCmdPipelineBarrier(
+                            commandBuffer,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            0, null, null, graphBarriers);
+                } finally {
+                    graphBarriers.free();
                 }
-                for (long image : graphHandles) {
-                    fillGeneralBarrier(
-                            barriers.get(idx++), image,
-                            VK_ACCESS_TRANSFER_READ_BIT,
-                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-                }
-                vkCmdPipelineBarrier(
-                        commandBuffer,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT,
-                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                        0, null, null, barriers);
-            } finally {
-                barriers.free();
             }
         }
         // Graph slots are sized for the multiplier; this pair may generate fewer, and the
