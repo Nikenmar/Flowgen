@@ -2134,10 +2134,16 @@ public final class VulkanPresenter implements AutoCloseable {
         // ratio near one means the work is pure waste.
         boolean reaching = !generating || ratioSamples < 4
                 || achievedRatio > 1.0d + (multiplier - 1) * 0.25d;
-        // A frame shown above the refresh rate is never scanned out, so within a
-        // twentieth of it there is nothing left to gain.
+        // When display_sync or VSync ties output to the monitor's refresh rate, generating
+        // frames once rendered FPS is already within 5% of refresh cannot put extra frames
+        // on screen. When running uncapped (display_sync=false and vsync=false -> IMMEDIATE),
+        // allow generation above refresh as long as the GPU graph fits inside the frame
+        // budget (keeping a 500 FPS rendered ceiling so blank menus do not spin).
         long target = refreshPeriodNanos();
-        boolean roomToShow = target == 0L || period > target * 21L / 20L;
+        boolean refreshBound = displaySyncWanted || vsync;
+        boolean roomToShow = refreshBound
+                ? (target == 0L || period > target * 21L / 20L)
+                : period > 2_000_000L;
         // An unmeasured cost is a reason to try, not a reason to refuse: the only way to
         // learn it is to interpolate once. The refresh test has already excluded the case
         // where trying is pointless, so the trial can only happen where it might pay.

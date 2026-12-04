@@ -758,6 +758,24 @@ final class PresentThread implements AutoCloseable {
         // to three frames a second still cancelled. Two batches cannot overlap in any case,
         // because this runs on one thread and a batch is only begun when a job is in hand;
         // the anchor is only here to stop the cadence resetting at every pair.
+        if (paced && outputs > 1 && timeline != null && value > 0L) {
+            // Wait for the compute submission (including OpenGL's glFinished wait and LSFG
+            // passes) before anchoring software-paced deadlines. Without this, step 0 waits
+            // on the GPU for several milliseconds while step 1+ are submitted on CPU deadlines
+            // and flip immediately behind step 0, collapsing generated->real on-screen spacing
+            // in IMMEDIATE/MAILBOX mode. Unused under display_sync (FIFO) where paced is false.
+            long syncStarted = System.nanoTime();
+            long giveUpAt = syncStarted + PRESENT_GIVE_UP_NANOS;
+            while (!stopping && !timeline.await(value, POLL_NANOS)) {
+                if (System.nanoTime() > giveUpAt) {
+                    break;
+                }
+            }
+            FrameMetrics.time("pace_gpu_sync", System.nanoTime() - syncStarted);
+            if (stopping) {
+                return;
+            }
+        }
         long startedAt = System.nanoTime();
         // The anchor does not wait for the interpolation, because nothing here needs it to.
         //
