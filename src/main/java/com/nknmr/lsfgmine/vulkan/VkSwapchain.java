@@ -16,10 +16,15 @@ import org.lwjgl.vulkan.VkExtent2D;
 import org.lwjgl.vulkan.VkPresentInfoKHR;
 import org.lwjgl.vulkan.VkSurfaceCapabilitiesKHR;
 import org.lwjgl.vulkan.VkSurfaceFormatKHR;
+import org.lwjgl.vulkan.VkSurfaceFullScreenExclusiveInfoEXT;
 import org.lwjgl.vulkan.VkSwapchainCreateInfoKHR;
 
 import java.nio.IntBuffer;
 import java.nio.LongBuffer;
+
+import static org.lwjgl.vulkan.EXTFullScreenExclusive.VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT;
+import static org.lwjgl.vulkan.EXTFullScreenExclusive.VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
+import static org.lwjgl.vulkan.EXTFullScreenExclusive.VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT;
 
 import static org.lwjgl.vulkan.KHRSurface.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 import static org.lwjgl.vulkan.KHRSurface.VK_PRESENT_MODE_FIFO_KHR;
@@ -253,11 +258,20 @@ public final class VkSwapchain implements AutoCloseable {
             // Reflex; it was a swapchain created as though Reflex were always on.
             boolean wantsLatency = context.lowLatency() != null
                     && !LsfgConfig.lowLatency().equals("off");
-            long latencyInfo = wantsLatency
+            long pNext = wantsLatency
                     ? NvLowLatency.swapchainLatencyCreateInfo(stack, true) : 0L;
+            boolean fseDisallowed = context.fullScreenExclusiveControl();
+            if (fseDisallowed) {
+                VkSurfaceFullScreenExclusiveInfoEXT fseInfo =
+                        VkSurfaceFullScreenExclusiveInfoEXT.calloc(stack)
+                                .sType(VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT)
+                                .pNext(pNext)
+                                .fullScreenExclusive(VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT);
+                pNext = fseInfo.address();
+            }
             VkSwapchainCreateInfoKHR createInfo = VkSwapchainCreateInfoKHR.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR)
-                    .pNext(latencyInfo)
+                    .pNext(pNext)
                     .surface(surface)
                     .minImageCount(minImages)
                     .imageFormat(surfaceFormat)
@@ -296,9 +310,9 @@ public final class VkSwapchain implements AutoCloseable {
 
             LSFGMine.LOGGER.info(
                     "Vulkan swapchain: {}x{}, images={}, presentMode={}, vsync={}, "
-                            + "pacedRequested={}, paced={}, displaySynced={}, inPlace={}",
+                            + "pacedRequested={}, paced={}, displaySynced={}, fseDisallowed={}, inPlace={}",
                     width, height, images.length, presentModeName(presentMode), vsync,
-                    paced, pacingAvailable, displaySynced, oldSwapchain != 0L
+                    paced, pacingAvailable, displaySynced, fseDisallowed, oldSwapchain != 0L
             );
             // Not a complaint when FIFO was the point. Display sync asks for it on
             // purpose, and the chain still carries a whole batch - the panel spaces it
@@ -496,7 +510,8 @@ public final class VkSwapchain implements AutoCloseable {
             if (result == VK_TIMEOUT || result == VK_NOT_READY) {
                 return TIMEOUT;
             }
-            if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+            if (result == VK_ERROR_OUT_OF_DATE_KHR
+                    || result == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) {
                 return OUT_OF_DATE;
             }
             if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
@@ -559,7 +574,8 @@ public final class VkSwapchain implements AutoCloseable {
                     .pImageIndices(stack.ints(imageIndex));
 
             int result = vkQueuePresentKHR(context.queue(), presentInfo);
-            if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+            if (result == VK_ERROR_OUT_OF_DATE_KHR
+                    || result == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) {
                 return PRESENT_OUT_OF_DATE;
             }
             if (result == VK_SUBOPTIMAL_KHR) {

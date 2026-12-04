@@ -49,6 +49,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
+import static org.lwjgl.vulkan.EXTFullScreenExclusive.VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME;
+import static org.lwjgl.vulkan.KHRGetSurfaceCapabilities2.VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
 import static org.lwjgl.vulkan.KHRSurface.VK_KHR_SURFACE_EXTENSION_NAME;
 import static org.lwjgl.vulkan.KHRWin32Surface.VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
 import static org.lwjgl.vulkan.KHRExternalMemoryWin32.VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME;
@@ -73,6 +75,7 @@ import static org.lwjgl.vulkan.VK10.vkDestroyDevice;
 import static org.lwjgl.vulkan.VK10.vkDestroyInstance;
 import static org.lwjgl.vulkan.VK10.vkDestroyPipelineCache;
 import static org.lwjgl.vulkan.VK10.vkEnumerateDeviceExtensionProperties;
+import static org.lwjgl.vulkan.VK10.vkEnumerateInstanceExtensionProperties;
 import static org.lwjgl.vulkan.VK10.vkEnumerateInstanceLayerProperties;
 import static org.lwjgl.vulkan.VK10.vkEnumeratePhysicalDevices;
 import static org.lwjgl.vulkan.VK10.vkGetDeviceQueue;
@@ -171,6 +174,8 @@ public final class VkContext implements AutoCloseable {
     private final boolean float16;
     private final boolean timelineSemaphores;
     private final boolean memoryBudgetAvailable;
+    /** Whether {@code VK_EXT_full_screen_exclusive} is enabled on this device. */
+    private final boolean fullScreenExclusiveControl;
     /** Reflex, or null when the driver has no low-latency extension. */
     private final NvLowLatency lowLatency;
 
@@ -187,6 +192,7 @@ public final class VkContext implements AutoCloseable {
             boolean float16,
             boolean timelineSemaphores,
             boolean memoryBudgetAvailable,
+            boolean fullScreenExclusiveControl,
             NvLowLatency lowLatency
     ) {
         this.instance = instance;
@@ -201,6 +207,7 @@ public final class VkContext implements AutoCloseable {
         this.float16 = float16;
         this.timelineSemaphores = timelineSemaphores;
         this.memoryBudgetAvailable = memoryBudgetAvailable;
+        this.fullScreenExclusiveControl = fullScreenExclusiveControl;
         this.lowLatency = lowLatency;
     }
 
@@ -232,15 +239,21 @@ public final class VkContext implements AutoCloseable {
 
     /** Creates the instance the window surface and the device are both built from. */
     public static VkInstance createInstance() {
+        Set<String> availableInstance = availableInstanceExtensions();
         try (MemoryStack stack = MemoryStack.stackPush()) {
             // Named directly rather than asked of GLFW. LWJGL's GLFW bindings live in
             // Minecraft's own module, which cannot see the Vulkan bindings this mod brings
             // with it, so anything in GLFW that mentions a Vulkan type is unusable here.
             // These two are what a Win32 surface needs, and this mod is Windows-only.
-            PointerBuffer surfaceExtensions = stack.pointers(
-                    stack.UTF8(VK_KHR_SURFACE_EXTENSION_NAME),
-                    stack.UTF8(VK_KHR_WIN32_SURFACE_EXTENSION_NAME)
-            );
+            List<String> extensions = new ArrayList<>();
+            extensions.add(VK_KHR_SURFACE_EXTENSION_NAME);
+            extensions.add(VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
+            // Required by VK_EXT_full_screen_exclusive so swapchains can explicitly opt out
+            // of automatic exclusive fullscreen promotion on native-resolution borderless
+            // windows.
+            if (availableInstance.contains(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)) {
+                extensions.add(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+            }
 
             VkApplicationInfo applicationInfo = VkApplicationInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_APPLICATION_INFO)
@@ -258,19 +271,19 @@ public final class VkContext implements AutoCloseable {
                 );
             }
             if (validate) {
-                // The debug messenger extension has to join the surface ones, so the list
-                // is rebuilt rather than appended to.
-                surfaceExtensions = stack.pointers(
-                        stack.UTF8(VK_KHR_SURFACE_EXTENSION_NAME),
-                        stack.UTF8(VK_KHR_WIN32_SURFACE_EXTENSION_NAME),
-                        stack.UTF8(EXTDebugUtils.VK_EXT_DEBUG_UTILS_EXTENSION_NAME)
-                );
+                extensions.add(EXTDebugUtils.VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
             }
+
+            PointerBuffer enabledExtensions = stack.mallocPointer(extensions.size());
+            for (String extension : extensions) {
+                enabledExtensions.put(stack.UTF8(extension));
+            }
+            enabledExtensions.flip();
 
             VkInstanceCreateInfo createInfo = VkInstanceCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO)
                     .pApplicationInfo(applicationInfo)
-                    .ppEnabledExtensionNames(surfaceExtensions);
+                    .ppEnabledExtensionNames(enabledExtensions);
             if (validate) {
                 createInfo.ppEnabledLayerNames(stack.pointers(stack.UTF8(VALIDATION_LAYER)));
                 LSFGMine.LOGGER.info("Vulkan validation layer enabled");
@@ -283,6 +296,34 @@ public final class VkContext implements AutoCloseable {
                 attachMessenger(instance);
             }
             return instance;
+        }
+    }
+
+    private static Set<String> availableInstanceExtensions() {
+        int count;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            IntBuffer pCount = stack.mallocInt(1);
+            if (vkEnumerateInstanceExtensionProperties((ByteBuffer) null, pCount, null) != 0) {
+                return Set.of();
+            }
+            count = pCount.get(0);
+        }
+        if (count <= 0) {
+            return Set.of();
+        }
+        VkExtensionProperties.Buffer properties = VkExtensionProperties.malloc(count);
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            IntBuffer pCount = stack.ints(count);
+            if (vkEnumerateInstanceExtensionProperties((ByteBuffer) null, pCount, properties) != 0) {
+                return Set.of();
+            }
+            Set<String> names = new HashSet<>();
+            for (VkExtensionProperties property : properties) {
+                names.add(property.extensionNameString());
+            }
+            return names;
+        } finally {
+            properties.free();
         }
     }
 
@@ -509,6 +550,16 @@ public final class VkContext implements AutoCloseable {
             if (budget) {
                 required.add(MEMORY_BUDGET_EXTENSION);
             }
+            // Lets swapchains request VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT so a borderless
+            // window sized to the exact monitor extent stays in Independent Flip / DWM instead
+            // of being silently promoted into Exclusive Fullscreen (which cuts VRAM budget on
+            // Windows and breaks Alt-Tab / PiP overlays).
+            boolean fullScreenExclusiveControl =
+                    instance.getCapabilities().VK_KHR_get_surface_capabilities2
+                            && present.contains(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+            if (fullScreenExclusiveControl) {
+                required.add(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+            }
             PointerBuffer extensionNames = stack.mallocPointer(required.size());
             for (String extension : required) {
                 extensionNames.put(stack.UTF8(extension));
@@ -603,6 +654,7 @@ public final class VkContext implements AutoCloseable {
                     float16,
                     timelineSemaphores,
                     budget,
+                    fullScreenExclusiveControl,
                     lowLatency ? NvLowLatency.create(device) : null
             );
         }
@@ -748,6 +800,11 @@ public final class VkContext implements AutoCloseable {
     /** Whether timeline semaphores were reported and enabled for this device. */
     public boolean timelineSemaphores() {
         return timelineSemaphores;
+    }
+
+    /** Whether {@code VK_EXT_full_screen_exclusive} was enabled for swapchain FSE control. */
+    public boolean fullScreenExclusiveControl() {
+        return fullScreenExclusiveControl;
     }
 
     /** Destroys the device; the instance belongs to the caller. */
