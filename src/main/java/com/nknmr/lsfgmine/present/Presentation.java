@@ -452,12 +452,19 @@ public final class Presentation {
         compiledPerformance = LsfgConfig.performance();
         compiledHdr = LsfgConfig.hdr();
         compileAttempted = true;
+        if (compiledHdr) {
+            // InteropBuffer, FrameImage and CompositePass are 8-bit RGBA8; passing hdr=true
+            // would patch the generate shader to rgba16f against an RGBA8 storage image.
+            LSFGMine.LOGGER.warn(
+                    "hdr=true is configured, but the OpenGL capture transport is 8-bit RGBA8; "
+                            + "compiling frame generation in 8-bit SDR mode");
+        }
         try {
             lsfg = LsfgPipelines.create(
                     context,
                     dll,
-                    LsfgConfig.performance(),
-                    LsfgConfig.hdr()
+                    compiledPerformance,
+                    false
             );
             presenter.setFrameGeneration(lsfg);
         } catch (Throwable throwable) {
@@ -797,20 +804,44 @@ public final class Presentation {
         int previousSkipPixels = GL11.glGetInteger(GL11.GL_PACK_SKIP_PIXELS);
         int previousSkipRows = GL11.glGetInteger(GL11.GL_PACK_SKIP_ROWS);
         try {
-            GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, sourceFramebuffer);
-            GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, sharedBuffer);
-            GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, 4);
-            GL11.glPixelStorei(GL11.GL_PACK_ROW_LENGTH, 0);
-            GL11.glPixelStorei(GL11.GL_PACK_SKIP_PIXELS, 0);
-            GL11.glPixelStorei(GL11.GL_PACK_SKIP_ROWS, 0);
+            if (previousRead != sourceFramebuffer) {
+                GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, sourceFramebuffer);
+            }
+            if (previousPackBuffer != sharedBuffer) {
+                GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, sharedBuffer);
+            }
+            if (previousAlignment != 4) {
+                GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, 4);
+            }
+            if (previousRowLength != 0) {
+                GL11.glPixelStorei(GL11.GL_PACK_ROW_LENGTH, 0);
+            }
+            if (previousSkipPixels != 0) {
+                GL11.glPixelStorei(GL11.GL_PACK_SKIP_PIXELS, 0);
+            }
+            if (previousSkipRows != 0) {
+                GL11.glPixelStorei(GL11.GL_PACK_SKIP_ROWS, 0);
+            }
             GL11.glReadPixels(0, 0, width, height, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, 0L);
         } finally {
-            GL11.glPixelStorei(GL11.GL_PACK_SKIP_ROWS, previousSkipRows);
-            GL11.glPixelStorei(GL11.GL_PACK_SKIP_PIXELS, previousSkipPixels);
-            GL11.glPixelStorei(GL11.GL_PACK_ROW_LENGTH, previousRowLength);
-            GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, previousAlignment);
-            GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, previousPackBuffer);
-            GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, previousRead);
+            if (previousSkipRows != 0) {
+                GL11.glPixelStorei(GL11.GL_PACK_SKIP_ROWS, previousSkipRows);
+            }
+            if (previousSkipPixels != 0) {
+                GL11.glPixelStorei(GL11.GL_PACK_SKIP_PIXELS, previousSkipPixels);
+            }
+            if (previousRowLength != 0) {
+                GL11.glPixelStorei(GL11.GL_PACK_ROW_LENGTH, previousRowLength);
+            }
+            if (previousAlignment != 4) {
+                GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, previousAlignment);
+            }
+            if (previousPackBuffer != sharedBuffer) {
+                GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, previousPackBuffer);
+            }
+            if (previousRead != sourceFramebuffer) {
+                GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, previousRead);
+            }
         }
     }
 
