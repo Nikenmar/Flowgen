@@ -10,6 +10,9 @@
 package com.nknmr.lsfgmine.compat.sodium;
 
 import com.nknmr.lsfgmine.LSFGMine;
+import com.nknmr.lsfgmine.backend.BackendAvailability;
+import com.nknmr.lsfgmine.backend.BackendRegistry;
+import com.nknmr.lsfgmine.backend.FrameGeneratorBackend;
 import com.nknmr.lsfgmine.compat.BorderlessWindow;
 import com.nknmr.lsfgmine.config.LsfgConfig;
 import com.nknmr.lsfgmine.present.Presentation;
@@ -18,6 +21,7 @@ import net.caffeinemc.mods.sodium.api.config.option.OptionImpact;
 import net.caffeinemc.mods.sodium.api.config.option.Range;
 import net.caffeinemc.mods.sodium.api.config.structure.ConfigBuilder;
 import net.caffeinemc.mods.sodium.api.config.structure.OptionGroupBuilder;
+import net.minecraft.ChatFormatting;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 
@@ -58,7 +62,9 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
                     .setNonTintedIcon(id("textures/gui/icon.png"))
                     .addPage(builder.createOptionPage()
                             .setName(Component.translatable("lsfgmine.options.title"))
-                            .addOptionGroup(group(builder)));
+                            .addOptionGroup(statusGroup(builder))
+                            .addOptionGroup(generationGroup(builder))
+                            .addOptionGroup(presentationGroup(builder)));
         } catch (Throwable throwable) {
             // Sodium turns anything thrown here into a crash report. A settings page is not
             // worth that, and this is the part of the mod most exposed to a Sodium beta
@@ -67,7 +73,106 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
         }
     }
 
-    private static OptionGroupBuilder group(ConfigBuilder builder) {
+    /** Single-element enum backing read-only live status rows in Sodium's config UI. */
+    private enum StatusAnchor {
+        LIVE
+    }
+
+    private static OptionGroupBuilder statusGroup(ConfigBuilder builder) {
+        return builder.createOptionGroup()
+                .setName(Component.translatable("lsfgmine.options.group.status"))
+                .addOption(builder.createEnumOption(id("status"), StatusAnchor.class)
+                        .setName(Component.translatable("lsfgmine.options.status"))
+                        .setTooltip(ignored -> liveStatusTooltip())
+                        .setElementNameProvider(ignored -> liveStatusLabel())
+                        .setDefaultValue(StatusAnchor.LIVE)
+                        .setBinding(ignored -> {}, () -> StatusAnchor.LIVE)
+                        .setStorageHandler(() -> {})
+                        .setEnabled(false)
+                        .setControlHiddenWhenDisabled(false))
+                .addOption(builder.createEnumOption(id("backend"), StatusAnchor.class)
+                        .setName(Component.translatable("lsfgmine.options.backend"))
+                        .setTooltip(ignored -> activeBackendTooltip())
+                        .setElementNameProvider(ignored -> Component.literal(
+                                BackendRegistry.active().shortName()).withStyle(ChatFormatting.AQUA))
+                        .setDefaultValue(StatusAnchor.LIVE)
+                        .setBinding(ignored -> {}, () -> StatusAnchor.LIVE)
+                        .setStorageHandler(() -> {})
+                        .setEnabled(false)
+                        .setControlHiddenWhenDisabled(false));
+    }
+
+    private static Component liveStatusLabel() {
+        if (Presentation.unavailableReason() != null) {
+            return Component.translatable("lsfgmine.options.status.unavailable")
+                    .withStyle(ChatFormatting.RED);
+        }
+        String environment = Presentation.environmentReason();
+        if (environment != null && !Presentation.environmentIsWarning()) {
+            return Component.translatable("lsfgmine.options.status.stood_down")
+                    .withStyle(ChatFormatting.GOLD);
+        }
+        BackendAvailability availability = BackendRegistry.active().checkAvailability();
+        if (!availability.available()) {
+            return Component.translatable("lsfgmine.options.status.missing")
+                    .withStyle(ChatFormatting.RED);
+        }
+        if (environment != null && Presentation.environmentIsWarning()) {
+            return Component.translatable("lsfgmine.options.status.warning")
+                    .withStyle(ChatFormatting.YELLOW);
+        }
+        if (Presentation.isGenerating()) {
+            return Component.translatable("lsfgmine.options.status.generating")
+                    .withStyle(ChatFormatting.GREEN);
+        }
+        if (LsfgConfig.enabled()) {
+            return Component.translatable("lsfgmine.options.status.ready")
+                    .withStyle(ChatFormatting.GREEN);
+        }
+        return Component.translatable("lsfgmine.options.status.off")
+                .withStyle(ChatFormatting.GRAY);
+    }
+
+    private static Component liveStatusTooltip() {
+        String unavailable = Presentation.unavailableReason();
+        if (unavailable != null) {
+            return Component.translatable("lsfgmine.options.unavailable", unavailable);
+        }
+        String environment = Presentation.environmentReason();
+        if (environment != null) {
+            return Component.translatable(
+                    Presentation.environmentIsWarning()
+                            ? "lsfgmine.options.unverified"
+                            : "lsfgmine.options.stood_down",
+                    environment);
+        }
+        FrameGeneratorBackend backend = BackendRegistry.active();
+        BackendAvailability availability = backend.checkAvailability();
+        if (!availability.available()) {
+            return Component.translatable("lsfgmine.options.dll.hint");
+        }
+        return Component.translatable(
+                "lsfgmine.options.status.ready_detail",
+                backend.displayName(),
+                availability.detail());
+    }
+
+    private static Component activeBackendTooltip() {
+        FrameGeneratorBackend backend = BackendRegistry.active();
+        BackendAvailability availability = backend.checkAvailability();
+        if (!availability.available()) {
+            return Component.translatable(
+                    "lsfgmine.options.backend.tooltip_missing",
+                    backend.displayName(),
+                    availability.detail());
+        }
+        return Component.translatable(
+                "lsfgmine.options.backend.tooltip",
+                backend.displayName(),
+                availability.detail());
+    }
+
+    private static OptionGroupBuilder generationGroup(ConfigBuilder builder) {
         return builder.createOptionGroup()
                 .setName(Component.translatable("lsfgmine.options.group"))
                 .addOption(builder.createBooleanOption(id("enabled"))
@@ -129,18 +234,18 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
                                 value -> LsfgConfig.setInterpolationSkew(value / 100.0),
                                 () -> percent(LsfgConfig.interpolationSkew())
                         )
-                        .setStorageHandler(LsfgConfig::save))
+                        .setStorageHandler(LsfgConfig::save));
+    }
+
+    private static OptionGroupBuilder presentationGroup(ConfigBuilder builder) {
+        return builder.createOptionGroup()
+                .setName(Component.translatable("lsfgmine.options.group.presentation"))
                 .addOption(builder.createBooleanOption(id("display_sync"))
                         .setName(Component.translatable("lsfgmine.options.display_sync"))
                         .setTooltip(Component.translatable("lsfgmine.options.display_sync.tooltip"))
                         .setDefaultValue(false)
                         .setBinding(LsfgConfig::setDisplaySync, LsfgConfig::displaySync)
                         .setStorageHandler(LsfgConfig::save))
-
-                // A range rather than an enum: the four modes are ordered - off, on, on
-                // with the clock boost, and on even while generating - and a slider over
-                // them needs nothing of Sodium's API beyond what the other options here
-                // already use.
                 .addOption(builder.createIntegerOption(id("low_latency"))
                         .setName(Component.translatable("lsfgmine.options.low_latency"))
                         .setTooltip(Component.translatable("lsfgmine.options.low_latency.tooltip"))
@@ -167,8 +272,7 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
                                 },
                                 () -> indexOfBorderless(LsfgConfig.borderlessFullscreen())
                         )
-                        .setStorageHandler(LsfgConfig::save))
-;
+                        .setStorageHandler(LsfgConfig::save));
     }
 
     // HDR is not offered here. The sixteen-bit path exists and has never been run on a

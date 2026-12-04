@@ -32,5 +32,19 @@
   "lsfgmine.options.borderless.tooltip": "Turns Minecraft's fullscreen (F11) into native-resolution borderless fullscreen, avoiding exclusive fullscreen VRAM budget limits while keeping Alt-Tab, PiP overlays, and G-Sync working. Compatibility adds 1 px to height as a fallback for drivers that misbehave at exact monitor bounds. Applies immediately.",
   "lsfgmine.options.borderless.on": "On (Native)",
   "lsfgmine.options.borderless.compat": "Compatibility (+1px)",
-  "lsfgmine.options.borderless.off": "Off"
+  "lsfgmine.options.borderless.off": "Off",
+  "lsfgmine.options.group.status": "Status",
+  "lsfgmine.options.group.presentation": "Presentation & Window",
+  "lsfgmine.options.status": "Status",
+  "lsfgmine.options.status.generating": "Generating",
+  "lsfgmine.options.status.ready": "Ready",
+  "lsfgmine.options.status.off": "Off",
+  "lsfgmine.options.status.stood_down": "Stood down",
+  "lsfgmine.options.status.warning": "Warning",
+  "lsfgmine.options.status.missing": "Not found",
+  "lsfgmine.options.status.unavailable": "Unavailable",
+  "lsfgmine.options.status.ready_detail": "Active backend: %s (%s)",
+  "lsfgmine.options.backend": "Backend",
+  "lsfgmine.options.backend.tooltip": "Active frame generation backend: %s. Loaded from: %s",
+  "lsfgmine.options.backend.tooltip_missing": "Selected backend: %s. %s"
 }

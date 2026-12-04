@@ -54,6 +54,11 @@ public final class LsfgBackend implements FrameGeneratorBackend {
     }
 
     @Override
+    public String shortName() {
+        return "LSFG 3.1";
+    }
+
+    @Override
     public BackendCapabilities capabilities() {
         return CAPABILITIES;
     }

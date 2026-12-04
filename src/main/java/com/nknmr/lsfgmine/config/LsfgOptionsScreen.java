@@ -9,6 +9,9 @@
  */
 package com.nknmr.lsfgmine.config;
 
+import com.nknmr.lsfgmine.backend.BackendAvailability;
+import com.nknmr.lsfgmine.backend.BackendRegistry;
+import com.nknmr.lsfgmine.backend.FrameGeneratorBackend;
 import com.nknmr.lsfgmine.compat.BorderlessWindow;
 import com.nknmr.lsfgmine.present.Presentation;
 import net.minecraft.ChatFormatting;
@@ -18,8 +21,6 @@ import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.options.OptionsSubScreen;
 import net.minecraft.network.chat.Component;
-
-import java.nio.file.Path;
 
 /**
  * The mod's settings, as a standard Minecraft options page reached from Video Settings.
@@ -244,12 +245,13 @@ public final class LsfgOptionsScreen extends OptionsSubScreen {
             line += 11;
         }
 
-        Path dll = LosslessLocator.find();
-        Component status = dll != null
+        FrameGeneratorBackend backend = BackendRegistry.active();
+        BackendAvailability availability = backend.checkAvailability();
+        Component status = availability.available()
                 ? Component.translatable("lsfgmine.options.dll.found").withStyle(ChatFormatting.GREEN)
                 : Component.translatable("lsfgmine.options.dll.missing").withStyle(ChatFormatting.RED);
-        Component detail = dll != null
-                ? Component.literal(dll.toString()).withStyle(ChatFormatting.DARK_GRAY)
+        Component detail = availability.available()
+                ? Component.literal(availability.detail()).withStyle(ChatFormatting.DARK_GRAY)
                 : Component.translatable("lsfgmine.options.dll.hint").withStyle(ChatFormatting.GRAY);
 
         graphics.drawCenteredString(this.font, status, this.width / 2, line, 0xFFFFFF);

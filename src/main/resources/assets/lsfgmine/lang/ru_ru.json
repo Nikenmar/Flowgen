@@ -32,5 +32,19 @@
   "lsfgmine.options.borderless.tooltip": "Превращает полноэкранный режим Minecraft (F11) в нативный borderless fullscreen без потери бюджета VRAM, с рабочими Alt-Tab, PiP-окнами и G-Sync. Режим совместимости добавляет +1 px по высоте как запасной вариант для проблемных драйверов. Применяется сразу.",
   "lsfgmine.options.borderless.on": "Вкл (Нативный)",
   "lsfgmine.options.borderless.compat": "Совместимость (+1px)",
-  "lsfgmine.options.borderless.off": "Выкл"
+  "lsfgmine.options.borderless.off": "Выкл",
+  "lsfgmine.options.group.status": "Статус",
+  "lsfgmine.options.group.presentation": "Вывод и окно",
+  "lsfgmine.options.status": "Статус",
+  "lsfgmine.options.status.generating": "Активно",
+  "lsfgmine.options.status.ready": "Готово",
+  "lsfgmine.options.status.off": "Выкл",
+  "lsfgmine.options.status.stood_down": "Приостановлено",
+  "lsfgmine.options.status.warning": "Предупреждение",
+  "lsfgmine.options.status.missing": "Не найден",
+  "lsfgmine.options.status.unavailable": "Недоступно",
+  "lsfgmine.options.status.ready_detail": "Активный бэкенд: %s (%s)",
+  "lsfgmine.options.backend": "Бэкенд",
+  "lsfgmine.options.backend.tooltip": "Активный бэкенд генерации кадров: %s. Путь: %s",
+  "lsfgmine.options.backend.tooltip_missing": "Выбранный бэкенд: %s. %s"
 }

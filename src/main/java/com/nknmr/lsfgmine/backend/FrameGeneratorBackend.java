@@ -19,8 +19,13 @@ public interface FrameGeneratorBackend {
     /** Stable config identifier (for example {@code "lsfg"} or {@code "dlss-g"}). */
     String id();
 
-    /** Human-readable name for logs and settings screens. */
+    /** Human-readable name for logs and tooltips. */
     String displayName();
+
+    /** Compact label for narrow UI controls (defaults to {@link #displayName()}). */
+    default String shortName() {
+        return displayName();
+    }
 
     BackendCapabilities capabilities();
 
