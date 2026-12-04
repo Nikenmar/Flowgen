@@ -104,7 +104,7 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
                                 5
                         ))
                         .setValueFormatter(value -> Component.literal(value + "%"))
-                        .setDefaultValue(percent(LsfgConfig.MAX_FLOW_SCALE))
+                        .setDefaultValue(percent(LsfgConfig.DEFAULT_FLOW_SCALE))
                         .setBinding(
                                 value -> LsfgConfig.setFlowScale(value / 100.0D),
                                 () -> percent(LsfgConfig.flowScale())

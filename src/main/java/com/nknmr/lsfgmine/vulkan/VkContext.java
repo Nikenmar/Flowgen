@@ -92,7 +92,6 @@ import static org.lwjgl.vulkan.VK12.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2
 public final class VkContext implements AutoCloseable {
     private static final int API_VERSION = VK_API_VERSION_1_2;
     private static final String MEMORY_BUDGET_EXTENSION = "VK_EXT_memory_budget";
-    private static boolean memoryBudgetAvailable;
 
     /**
      * What the driver says the card's local memory is doing, or an empty string.
@@ -160,6 +159,7 @@ public final class VkContext implements AutoCloseable {
     private final String deviceName;
     private final boolean float16;
     private final boolean timelineSemaphores;
+    private final boolean memoryBudgetAvailable;
     /** Reflex, or null when the driver has no low-latency extension. */
     private final NvLowLatency lowLatency;
 
@@ -174,6 +174,7 @@ public final class VkContext implements AutoCloseable {
             String deviceName,
             boolean float16,
             boolean timelineSemaphores,
+            boolean memoryBudgetAvailable,
             NvLowLatency lowLatency
     ) {
         this.instance = instance;
@@ -186,6 +187,7 @@ public final class VkContext implements AutoCloseable {
         this.deviceName = deviceName;
         this.float16 = float16;
         this.timelineSemaphores = timelineSemaphores;
+        this.memoryBudgetAvailable = memoryBudgetAvailable;
         this.lowLatency = lowLatency;
     }
 
@@ -494,7 +496,6 @@ public final class VkContext implements AutoCloseable {
             if (budget) {
                 required.add(MEMORY_BUDGET_EXTENSION);
             }
-            memoryBudgetAvailable = budget;
             PointerBuffer extensionNames = stack.mallocPointer(required.size());
             for (String extension : required) {
                 extensionNames.put(stack.UTF8(extension));
@@ -585,6 +586,7 @@ public final class VkContext implements AutoCloseable {
                     nameOf(physicalDevice),
                     float16,
                     timelineSemaphores,
+                    budget,
                     lowLatency ? NvLowLatency.create(device) : null
             );
         }

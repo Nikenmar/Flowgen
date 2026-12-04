@@ -49,6 +49,7 @@ public final class LsfgConfig {
     public static final int MAX_MULTIPLIER = 4;
     public static final double MIN_FLOW_SCALE = 0.25D;
     public static final double MAX_FLOW_SCALE = 1.0D;
+    public static final double DEFAULT_FLOW_SCALE = 0.8D;
 
     private static boolean loaded;
 
@@ -62,7 +63,7 @@ public final class LsfgConfig {
      * best-looking result, and it costs the whole difference at a resolution where the
      * graph already takes three milliseconds of a six millisecond step.
      */
-    private static double flowScale = 0.8D;
+    private static double flowScale = DEFAULT_FLOW_SCALE;
     private static boolean performance;
     private static boolean hdr;
     private static String dllPath = "";
@@ -97,7 +98,7 @@ public final class LsfgConfig {
         }
         enabled = readBoolean(properties, KEY_ENABLED, false);
         multiplier = clamp(readInt(properties, KEY_MULTIPLIER, 2), MIN_MULTIPLIER, MAX_MULTIPLIER);
-        flowScale = clamp(readDouble(properties, KEY_FLOW_SCALE, 0.8D), MIN_FLOW_SCALE, MAX_FLOW_SCALE);
+        flowScale = clamp(readDouble(properties, KEY_FLOW_SCALE, DEFAULT_FLOW_SCALE), MIN_FLOW_SCALE, MAX_FLOW_SCALE);
         performance = readBoolean(properties, KEY_PERFORMANCE, false);
         hdr = readBoolean(properties, KEY_HDR, false);
         dllPath = properties.getProperty(KEY_DLL_PATH, "").trim();
