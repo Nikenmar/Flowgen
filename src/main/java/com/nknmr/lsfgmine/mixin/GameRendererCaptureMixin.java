@@ -31,6 +31,24 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(GameRenderer.class)
 public abstract class GameRendererCaptureMixin {
+    /**
+     * Marks frames where {@code GameRenderer.render} actually entered its render body
+     * (past {@code !minecraft.noRender}, which throttling mods such as Dynamic FPS override
+     * to skip rendering while keeping the 15 Hz background loop alive).
+     */
+    @Inject(
+            method = "render(Lnet/minecraft/client/DeltaTracker;Z)V",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lcom/mojang/blaze3d/systems/RenderSystem;viewport(IIII)V",
+                    ordinal = 0
+            ),
+            require = 0
+    )
+    private void lsfgmine$noteFrameRendered(DeltaTracker deltaTracker, boolean renderLevel, CallbackInfo ci) {
+        Presentation.noteFrameRendered();
+    }
+
     @Inject(
             method = "render(Lnet/minecraft/client/DeltaTracker;Z)V",
             at = @At(

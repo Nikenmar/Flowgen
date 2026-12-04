@@ -70,6 +70,18 @@ public final class Presentation {
     private static boolean framePresented;
 
     /**
+     * Incremented inside {@code GameRenderer.render} only when Minecraft actually rendered
+     * a frame (past {@code !minecraft.noRender}). Remains 0 if the optional mixin did not
+     * apply, which automatically disables background deduplication as a safe fallback.
+     */
+    private static long renderSerial;
+    private static long lastPresentedRenderSerial = -1L;
+    private static ViewState lastPresentedView;
+    private static int lastPresentedWidth;
+    private static int lastPresentedHeight;
+    private static long lastPresentedRebuilds = -1L;
+
+    /**
      * Set when this frame's colour buffer was blurred after the world was read out of it.
      * <p>
      * Cleared once a frame at the end of {@link #presentOrBlit}, which is the only point
@@ -497,6 +509,39 @@ public final class Presentation {
     }
 
     /**
+     * Called from {@code GameRenderer.render} once it has passed the {@code noRender} gate,
+     * distinguishing a freshly rendered image from a skipped background loop iteration
+     * (for example under Dynamic FPS's 15 Hz unfocused loop).
+     */
+    public static void noteFrameRendered() {
+        renderSerial++;
+        FrameMetrics.count("fresh_rendered_frames");
+    }
+
+    private static void resetPresentedFrameTracking() {
+        lastPresentedRenderSerial = -1L;
+        lastPresentedView = null;
+        lastPresentedWidth = 0;
+        lastPresentedHeight = 0;
+        lastPresentedRebuilds = -1L;
+    }
+
+    private static boolean shouldSkipUnchangedUnfocused(
+            VulkanPresenter active, ViewState view, RenderTarget target) {
+        return active != null
+                && view == ViewState.UNFOCUSED
+                && active.windowClaimed()
+                && renderSerial > 0L
+                && renderSerial == lastPresentedRenderSerial
+                && lastPresentedView == ViewState.UNFOCUSED
+                && target.width == lastPresentedWidth
+                && target.height == lastPresentedHeight
+                && active.rebuildTotal() == lastPresentedRebuilds
+                && !active.hasPendingMaintenance()
+                && !"clear".equals(LsfgConfig.presentTest());
+    }
+
+    /**
      * Puts the frame Minecraft just finished on screen — through Vulkan when the takeover
      * is engaged and the frame can be presented, and through Minecraft's own blit
      * otherwise.
@@ -511,6 +556,7 @@ public final class Presentation {
             // Release any claim acquired during captureWorld() before the window became
             // hidden, because present()/endFrame() will not run on this frame.
             active.cancelPendingClaim();
+            resetPresentedFrameTracking();
             // Nothing here reaches anyone. Not presented, because a swapchain has nothing
             // to show a minimised window and asking is how a worker ends up rebuilt every
             // frame; not blitted and swapped either, because once a swapchain has existed
@@ -519,7 +565,24 @@ public final class Presentation {
             // present suppresses it.
             FrameMetrics.count("hidden_frames");
             framePresented = true;
-        } else if (!present(target)) {
+        } else if (shouldSkipUnchangedUnfocused(active, view, target)) {
+            // Dynamic FPS (and similar mods) keep Minecraft's loop ticking at ~15 Hz while
+            // skipping GameRenderer.render. Once the latest rendered image is already on
+            // the Vulkan swapchain, repeating the PBO readback and present does nothing
+            // visible; keep the last swapchain image on screen and suppress the GL swap.
+            active.cancelPendingClaim();
+            FrameMetrics.count("unchanged_unfocused_frames");
+            framePresented = true;
+        } else if (present(target)) {
+            if (active != null) {
+                lastPresentedRenderSerial = renderSerial;
+                lastPresentedView = view;
+                lastPresentedWidth = target.width;
+                lastPresentedHeight = target.height;
+                lastPresentedRebuilds = active.rebuildTotal();
+            }
+        } else {
+            resetPresentedFrameTracking();
             target.blitToScreen(windowWidth, windowHeight);
         }
         blurDrawn = false;
@@ -862,6 +925,7 @@ public final class Presentation {
         VulkanPresenter active = presenter;
         presenter = null;
         framePresented = false;
+        resetPresentedFrameTracking();
         // Each of these is closed on its own, because a failure in one must not strand the
         // rest. Teardown is where a broken session walks out, and a throw from here escapes
         // through the very handler that exists to hand the frame back to OpenGL - the blit

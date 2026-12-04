@@ -527,6 +527,16 @@ public final class VulkanPresenter implements AutoCloseable {
         return windowClaimed;
     }
 
+    /** Whether the presenter has pending failure/rebuild work that needs {@link #beginFrame}. */
+    boolean hasPendingMaintenance() {
+        return presentFailure.get() != null
+                || rebuildRequested
+                || restartPresentThread
+                || presentThread == null
+                || !presentThread.alive()
+                || presentThread.outOfDate();
+    }
+
     public int beginFrame(int width, int height, boolean forWorldCapture) {
         // The game's cadence, measured on every frame it draws rather than on the frames
         // this mod happened to take.
