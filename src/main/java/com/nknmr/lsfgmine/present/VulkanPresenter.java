@@ -1383,24 +1383,18 @@ public final class VulkanPresenter implements AutoCloseable {
         }
     }
 
-    /**
-     * Records only the PBO -> Vulkan image copies so the transfer submission can signal
-     * {@code vulkanFinished} and hand the capture set back to OpenGL immediately, before
-     * the ~3-4 ms LSFG compute graph runs.
-     */
-    void recordTransfer(MemoryStack stack, VkCommandBuffer commandBuffer, PresentJob job) {
+    void recordCompute(
+            MemoryStack stack, VkCommandBuffer commandBuffer, PresentJob job,
+            java.util.function.Consumer<VkCommandBuffer> afterCaptureCopies) {
         if (job.epoch() != epoch) {
             throw new IllegalStateException("A stale present job reached the current capture resources");
         }
-        // Close the cross-batch WAR/WAW edge before copying new captures into realFrame
-        // (and history when capturing the world): a prior batch's blit/compute may still be
-        // reading them. One global memory barrier replaces per-image barrier loops.
-        memoryBarrier(
-                stack, commandBuffer,
-                VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT);
+        // Close the cross-batch transfer-read -> transfer-write edge on realFrame using a
+        // scoped per-image barrier (avoiding global VkMemoryBarrier L2 flushes on NVIDIA).
+        generalBarrier(
+                stack, commandBuffer, realFrame.image(),
+                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         // Read once: a cold release on the render thread nulls the field, and although it
         // waits for this worker to be idle first, a job holding a world only exists while
         // the history does.
@@ -1408,22 +1402,40 @@ public final class VulkanPresenter implements AutoCloseable {
         recordCaptureCopies(stack, commandBuffer,
                 slots == null ? null : slots[job.historyIndex()],
                 job.worldCaptured() && slots != null, job.captureSlot());
-    }
-
-    /** Records the LSFG interpolation graph and HUD composite for an interpolated batch. */
-    void recordInterpolation(MemoryStack stack, VkCommandBuffer commandBuffer, PresentJob job) {
-        if (job.epoch() != epoch) {
-            throw new IllegalStateException("A stale present job reached the current capture resources");
+        afterCaptureCopies.accept(commandBuffer);
+        if (!job.interpolate()) {
+            return;
         }
-        // Only needed when interpolating: close the cross-batch transfer-read -> shader-write
-        // edge on composedOutputs and graph images in a single global memory barrier instead
-        // of ~100 individual vkCmdPipelineBarrier calls.
-        memoryBarrier(
-                stack, commandBuffer,
-                VK_ACCESS_TRANSFER_READ_BIT,
-                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        // Only needed when interpolating: batch per-image cross-batch barriers for
+        // composedOutputs and graph images into a single vkCmdPipelineBarrier call (off-stack
+        // so large graphs never risk LWJGL's 64 KB MemoryStack limit) without triggering a
+        // global L2 flush.
+        long[] graphHandles = lsfgGraph.imageHandles();
+        int totalBarriers = composedOutputs.size() + graphHandles.length;
+        if (totalBarriers > 0) {
+            VkImageMemoryBarrier.Buffer barriers = VkImageMemoryBarrier.calloc(totalBarriers);
+            try {
+                int idx = 0;
+                for (VkImage2D output : composedOutputs) {
+                    fillGeneralBarrier(
+                            barriers.get(idx++), output.image(),
+                            VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+                }
+                for (long image : graphHandles) {
+                    fillGeneralBarrier(
+                            barriers.get(idx++), image,
+                            VK_ACCESS_TRANSFER_READ_BIT,
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+                }
+                vkCmdPipelineBarrier(
+                        commandBuffer,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0, null, null, barriers);
+            } finally {
+                barriers.free();
+            }
+        }
         // Graph slots are sized for the multiplier; this pair may generate fewer, and the
         // warp wants t in [0, 1] for that count, not for the maximum. Safe: the previous
         // interpolation has already finished on the GPU.
@@ -1443,8 +1455,8 @@ public final class VulkanPresenter implements AutoCloseable {
             FrameMetrics.count("generated_stages");
             lsfgGraph.recordGenerated(commandBuffer, job.frameSequence(), 0);
             maskComposites.get(parity).record(commandBuffer, job.compositeStrength());
-            memoryBarrier(
-                    stack, commandBuffer,
+            generalBarrier(
+                    stack, commandBuffer, composedOutputs.get(0).image(),
                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             return;
@@ -1456,10 +1468,18 @@ public final class VulkanPresenter implements AutoCloseable {
                     .record(commandBuffer, job.compositeStrength());
         }
         if (wanted > 0) {
-            memoryBarrier(
-                    stack, commandBuffer,
-                    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkImageMemoryBarrier.Buffer outputBarriers =
+                    VkImageMemoryBarrier.calloc(wanted, stack);
+            for (int i = 0; i < wanted; i++) {
+                fillGeneralBarrier(
+                        outputBarriers.get(i), composedOutputs.get(i).image(),
+                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            }
+            vkCmdPipelineBarrier(
+                    commandBuffer,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0, null, null, outputBarriers);
         }
     }
 
@@ -1475,7 +1495,8 @@ public final class VulkanPresenter implements AutoCloseable {
         // Sized from the real frame, which every set of resources has; the world slot is
         // absent while cold.
         copy.get(0).imageExtent().set(realFrame.width(), realFrame.height(), 1);
-        if (copyWorld && world != null) {
+        boolean hasWorld = copyWorld && world != null;
+        if (hasWorld) {
             vkCmdCopyBufferToImage(
                     commandBuffer, worldCapture[slot].buffer(), world.image(),
                     VK_IMAGE_LAYOUT_GENERAL, copy);
@@ -1483,14 +1504,38 @@ public final class VulkanPresenter implements AutoCloseable {
         vkCmdCopyBufferToImage(
                 commandBuffer, finalCapture[slot].buffer(), realFrame.image(),
                 VK_IMAGE_LAYOUT_GENERAL, copy);
-        // One global memory barrier covers both copied images without allocating arrays or
-        // barriering an untouched world slot on 1:1 frames.
-        memoryBarrier(
-                stack, commandBuffer,
+        VkImageMemoryBarrier.Buffer copyBarriers =
+                VkImageMemoryBarrier.calloc(hasWorld ? 2 : 1, stack);
+        fillGeneralBarrier(
+                copyBarriers.get(0), realFrame.image(),
                 VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+        if (hasWorld) {
+            fillGeneralBarrier(
+                    copyBarriers.get(1), world.image(),
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+        }
+        vkCmdPipelineBarrier(
+                commandBuffer,
                 VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, null, null, copyBarriers);
+    }
+
+    private static void fillGeneralBarrier(
+            VkImageMemoryBarrier barrier, long image, int srcAccess, int dstAccess) {
+        barrier.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
+                .srcAccessMask(srcAccess)
+                .dstAccessMask(dstAccess)
+                .oldLayout(VK_IMAGE_LAYOUT_GENERAL)
+                .newLayout(VK_IMAGE_LAYOUT_GENERAL)
+                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .image(image);
+        barrier.subresourceRange()
+                .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).baseMipLevel(0).levelCount(1)
+                .baseArrayLayer(0).layerCount(1);
     }
 
     void recordPresentBlit(

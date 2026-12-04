@@ -79,9 +79,6 @@ public final class VkSwapchain implements AutoCloseable {
     /** Returned by {@link #presentStatus} when the chain is out of date and must be rebuilt. */
     public static final int PRESENT_OUT_OF_DATE = 2;
 
-    /** Whether the details have already reached the log once this session. */
-    private static boolean reported;
-
     private final VkContext context;
     private final long surface;
     private final long swapchain;
@@ -297,22 +294,12 @@ public final class VkSwapchain implements AutoCloseable {
             long[] images = new long[count.get(0)];
             pImages.get(images);
 
-            if (reported) {
-                LSFGMine.LOGGER.debug(
-                        "Vulkan swapchain: {}x{}, images={}, presentMode={}, vsync={}, "
-                                + "pacedRequested={}, paced={}, displaySynced={}, inPlace={}",
-                        width, height, images.length, presentModeName(presentMode), vsync,
-                        paced, pacingAvailable, displaySynced, oldSwapchain != 0L
-                );
-            } else {
-                reported = true;
-                LSFGMine.LOGGER.info(
-                        "Vulkan swapchain: {}x{}, images={}, presentMode={}, vsync={}, "
-                                + "pacedRequested={}, paced={}, displaySynced={}",
-                        width, height, images.length, presentModeName(presentMode), vsync,
-                        paced, pacingAvailable, displaySynced
-                );
-            }
+            LSFGMine.LOGGER.info(
+                    "Vulkan swapchain: {}x{}, images={}, presentMode={}, vsync={}, "
+                            + "pacedRequested={}, paced={}, displaySynced={}, inPlace={}",
+                    width, height, images.length, presentModeName(presentMode), vsync,
+                    paced, pacingAvailable, displaySynced, oldSwapchain != 0L
+            );
             // Not a complaint when FIFO was the point. Display sync asks for it on
             // purpose, and the chain still carries a whole batch - the panel spaces it
             // instead of this mod's clock - so warning that pacing was refused says the

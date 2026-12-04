@@ -17,7 +17,7 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDescriptorBufferInfo;
 import org.lwjgl.vulkan.VkDescriptorImageInfo;
-import org.lwjgl.vulkan.VkMemoryBarrier;
+import org.lwjgl.vulkan.VkImageMemoryBarrier;
 import org.lwjgl.vulkan.VkWriteDescriptorSet;
 
 import java.util.ArrayList;
@@ -29,10 +29,12 @@ import static org.lwjgl.vulkan.VK10.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 import static org.lwjgl.vulkan.VK10.VK_DESCRIPTOR_TYPE_SAMPLER;
 import static org.lwjgl.vulkan.VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 import static org.lwjgl.vulkan.VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+import static org.lwjgl.vulkan.VK10.VK_IMAGE_ASPECT_COLOR_BIT;
 import static org.lwjgl.vulkan.VK10.VK_IMAGE_LAYOUT_GENERAL;
 import static org.lwjgl.vulkan.VK10.VK_PIPELINE_BIND_POINT_COMPUTE;
 import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+import static org.lwjgl.vulkan.VK10.VK_QUEUE_FAMILY_IGNORED;
+import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 import static org.lwjgl.vulkan.VK10.VK_WHOLE_SIZE;
 import static org.lwjgl.vulkan.VK10.vkCmdBindDescriptorSets;
@@ -54,36 +56,38 @@ import static org.lwjgl.vulkan.VK10.vkUpdateDescriptorSets;
 public final class LsfgPass {
     private final LsfgPipeline pipeline;
     private final long descriptorSet;
+    private final long[] readImages;
+    private final long[] writtenImages;
 
-    private LsfgPass(LsfgPipeline pipeline, long descriptorSet) {
+    private LsfgPass(LsfgPipeline pipeline, long descriptorSet, long[] readImages, long[] writtenImages) {
         this.pipeline = pipeline;
         this.descriptorSet = descriptorSet;
+        this.readImages = readImages;
+        this.writtenImages = writtenImages;
     }
 
-    /**
-     * Records a compute memory barrier, binds pipeline/descriptors, and dispatches
-     * {@code groupsX} x {@code groupsY}.
-     * <p>
-     * All images stay in {@code VK_IMAGE_LAYOUT_GENERAL} with no queue ownership transfer,
-     * so a single global {@code VkMemoryBarrier} covers RAW, WAW and WAR dependencies across
-     * every bound image without emitting dozens of per-image barrier structs per dispatch.
-     */
+    /** Records the barriers, binds everything and dispatches {@code groupsX} x {@code groupsY}. */
     public void dispatch(VkCommandBuffer commandBuffer, int groupsX, int groupsY) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            VkMemoryBarrier.Buffer barrier = VkMemoryBarrier.calloc(1, stack);
-            barrier.get(0)
-                    .sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER)
-                    .srcAccessMask(VK_ACCESS_SHADER_WRITE_BIT)
-                    .dstAccessMask(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+            int count = readImages.length + writtenImages.length;
+            VkImageMemoryBarrier.Buffer barriers = VkImageMemoryBarrier.calloc(count, stack);
+
+            int index = 0;
+            for (long image : readImages) {
+                barrier(barriers.get(index++), image, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+            }
+            for (long image : writtenImages) {
+                barrier(barriers.get(index++), image, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+            }
 
             vkCmdPipelineBarrier(
                     commandBuffer,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     0,
-                    barrier,
                     null,
-                    null
+                    null,
+                    barriers
             );
             vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline());
             vkCmdBindDescriptorSets(
@@ -96,6 +100,23 @@ public final class LsfgPass {
             );
             vkCmdDispatch(commandBuffer, Math.max(1, groupsX), Math.max(1, groupsY), 1);
         }
+    }
+
+    private static void barrier(VkImageMemoryBarrier barrier, long image, int srcAccess, int dstAccess) {
+        barrier.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER)
+                .srcAccessMask(srcAccess)
+                .dstAccessMask(dstAccess)
+                .oldLayout(VK_IMAGE_LAYOUT_GENERAL)
+                .newLayout(VK_IMAGE_LAYOUT_GENERAL)
+                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .image(image);
+        barrier.subresourceRange()
+                .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
+                .baseMipLevel(0)
+                .levelCount(1)
+                .baseArrayLayer(0)
+                .layerCount(1);
     }
 
     /**
@@ -231,7 +252,11 @@ public final class LsfgPass {
                 vkUpdateDescriptorSets(context.device(), writes, null);
             }
 
-            return new LsfgPass(pipeline, descriptorSet);
+            List<VkImage2D> read = new ArrayList<>(sampled);
+            read.addAll(storageReadOnly);
+            List<VkImage2D> written = new ArrayList<>(storage);
+            written.removeAll(storageReadOnly);
+            return new LsfgPass(pipeline, descriptorSet, handles(read), handles(written));
         }
 
         private static void expect(int actual, int expected, String what) {
@@ -240,6 +265,14 @@ public final class LsfgPass {
                         "pass binds " + actual + " " + what + " but its shader declares " + expected
                 );
             }
+        }
+
+        private static long[] handles(List<VkImage2D> images) {
+            long[] handles = new long[images.size()];
+            for (int i = 0; i < images.size(); i++) {
+                handles[i] = images.get(i).image();
+            }
+            return handles;
         }
     }
 }
