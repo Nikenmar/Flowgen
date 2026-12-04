@@ -27,9 +27,6 @@ import org.lwjgl.glfw.GLFWVulkan;
 import org.lwjgl.opengl.EXTMemoryObject;
 import org.lwjgl.opengl.GL;
 import org.lwjgl.opengl.GL11;
-import org.lwjgl.opengl.GL15;
-import org.lwjgl.opengl.GL21;
-import org.lwjgl.opengl.GL30;
 import org.lwjgl.opengl.GLCapabilities;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.windows.User32;
@@ -628,24 +625,11 @@ public final class Presentation {
 
             // Everything able to decline this frame happens inside beginFrame, before any
             // OpenGL work is committed, so a refusal here costs nothing but a fallback.
-            if (active.beginFrame(width, height, false) == 0) {
-                // A refused frame goes back to OpenGL, and the mod does not try to be
-                // clever about it.
-                //
-                // It was briefly dropped instead, to keep a single presenter on the window
-                // - the argument being that a WGL swap takes the composition source from
-                // the Vulkan chain. The argument is sound and the remedy was not: a frame
-                // nobody presents is a frame nobody presents, and the two attempts at it
-                // produced a still picture the first time and a black flicker the second.
-                // Whatever the mod is doing, the game's own presentation is the floor it
-                // must never fall through.
+            if (!active.beginFrame(width, height, false)) {
                 return false;
             }
 
-            long captureStarted = System.nanoTime();
-            readIntoSharedBuffer(target.frameBufferId, active.finalGlBuffer(), width, height);
-            FrameMetrics.time("final_capture_cpu", System.nanoTime() - captureStarted);
-            FrameMetrics.count("final_captures");
+            active.captureFinal(target.frameBufferId, width, height);
 
             boolean accepted = active.endFrame();
             framePresented = accepted;
@@ -708,127 +692,12 @@ public final class Presentation {
             RenderTarget target = Minecraft.getInstance().getMainRenderTarget();
             int width = target.width;
             int height = target.height;
-            int worldBuffer = active.beginFrame(width, height, true);
-            if (worldBuffer == 0) {
+            if (!active.beginFrame(width, height, true)) {
                 return;
             }
-            long captureStarted = System.nanoTime();
-            readIntoSharedBuffer(target.frameBufferId, worldBuffer, width, height);
-            FrameMetrics.time("world_capture_cpu", System.nanoTime() - captureStarted);
-            FrameMetrics.count("world_captures");
-            active.markWorldCaptured();
+            active.captureWorld(target.frameBufferId, width, height);
         } catch (Throwable throwable) {
             absorbMidFrameFailure(throwable, "Could not capture the world");
-        }
-    }
-
-    /**
-     * Reads Minecraft's finished frame into the memory Vulkan shares.
-     * <p>
-     * The destination is a pixel-pack buffer whose storage belongs to Vulkan, so this is a
-     * copy within the GPU rather than a readback to the host - nothing here waits on the
-     * CPU. The pack state is set rather than assumed: every one of these parameters can
-     * silently change the row layout, and the whole reason the frame travels as a buffer
-     * is that both sides can be certain of exactly how the rows are arranged.
-     * <p>
-     * Written against OpenGL 3.0 entry points, because Minecraft's context is 3.2 core and
-     * the direct-state-access versions of these calls are not in it. Every binding is put
-     * back before returning: this runs in the middle of Minecraft's frame, and its state
-     * tracker assumes nothing else touched them.
-     */
-    /**
-     * How long the readback itself costs the render thread, reported once a second.
-     * <p>
-     * This is the hole in every measurement so far. The waits that were timed - for the
-     * worker's submission, for a handoff slot - all read microseconds while the rendered
-     * rate collapsed, and that was taken as proof the mod was not blocking the game. But a
-     * driver that stalls does it inside the call, and glReadPixels is a call nothing timed.
-     * If the render thread is being held anywhere in this mod, it is here.
-     */
-    private static long readbackNanos;
-    private static int readbackCount;
-    private static long readbackWorst;
-    private static long readbackReportAt;
-
-    private static void reportReadback() {
-        long now = System.nanoTime();
-        if (readbackReportAt == 0L) {
-            readbackReportAt = now + 1_000_000_000L;
-            return;
-        }
-        if (now < readbackReportAt) {
-            return;
-        }
-        readbackReportAt = now + 1_000_000_000L;
-        if (LsfgConfig.debugMetrics()) {
-            LSFGMine.LOGGER.info(
-                    "Frame readback: {} reads, {} ms total, {} ms worst",
-                    readbackCount, readbackNanos / 1.0e6, readbackWorst / 1.0e6);
-        }
-        readbackNanos = 0L;
-        readbackCount = 0;
-        readbackWorst = 0L;
-    }
-
-    private static void readIntoSharedBuffer(int sourceFramebuffer, int sharedBuffer, int width, int height) {
-        long startedAt = System.nanoTime();
-        try {
-            readIntoSharedBufferTimed(sourceFramebuffer, sharedBuffer, width, height);
-        } finally {
-            long took = System.nanoTime() - startedAt;
-            readbackNanos += took;
-            readbackWorst = Math.max(readbackWorst, took);
-            readbackCount++;
-            reportReadback();
-        }
-    }
-
-    private static void readIntoSharedBufferTimed(int sourceFramebuffer, int sharedBuffer, int width, int height) {
-        int previousRead = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
-        int previousPackBuffer = GL11.glGetInteger(GL21.GL_PIXEL_PACK_BUFFER_BINDING);
-        int previousAlignment = GL11.glGetInteger(GL11.GL_PACK_ALIGNMENT);
-        int previousRowLength = GL11.glGetInteger(GL11.GL_PACK_ROW_LENGTH);
-        int previousSkipPixels = GL11.glGetInteger(GL11.GL_PACK_SKIP_PIXELS);
-        int previousSkipRows = GL11.glGetInteger(GL11.GL_PACK_SKIP_ROWS);
-        try {
-            if (previousRead != sourceFramebuffer) {
-                GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, sourceFramebuffer);
-            }
-            if (previousPackBuffer != sharedBuffer) {
-                GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, sharedBuffer);
-            }
-            if (previousAlignment != 4) {
-                GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, 4);
-            }
-            if (previousRowLength != 0) {
-                GL11.glPixelStorei(GL11.GL_PACK_ROW_LENGTH, 0);
-            }
-            if (previousSkipPixels != 0) {
-                GL11.glPixelStorei(GL11.GL_PACK_SKIP_PIXELS, 0);
-            }
-            if (previousSkipRows != 0) {
-                GL11.glPixelStorei(GL11.GL_PACK_SKIP_ROWS, 0);
-            }
-            GL11.glReadPixels(0, 0, width, height, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, 0L);
-        } finally {
-            if (previousSkipRows != 0) {
-                GL11.glPixelStorei(GL11.GL_PACK_SKIP_ROWS, previousSkipRows);
-            }
-            if (previousSkipPixels != 0) {
-                GL11.glPixelStorei(GL11.GL_PACK_SKIP_PIXELS, previousSkipPixels);
-            }
-            if (previousRowLength != 0) {
-                GL11.glPixelStorei(GL11.GL_PACK_ROW_LENGTH, previousRowLength);
-            }
-            if (previousAlignment != 4) {
-                GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, previousAlignment);
-            }
-            if (previousPackBuffer != sharedBuffer) {
-                GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, previousPackBuffer);
-            }
-            if (previousRead != sourceFramebuffer) {
-                GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, previousRead);
-            }
         }
     }
 
