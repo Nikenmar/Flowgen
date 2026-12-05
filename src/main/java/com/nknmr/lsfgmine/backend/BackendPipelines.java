@@ -34,11 +34,11 @@ public interface BackendPipelines extends AutoCloseable {
     /** Human-readable reason for {@link #sessionNeedsRebuild}, or {@code null} when unchanged. */
     String sessionRebuildReason(BackendSession session, int width, int height, int multiplier);
 
-    /** Allocates a new {@link BackendSession} bound to {@code history} and {@code realFrame}. */
+    /** Allocates a new {@link BackendSession} bound to {@code history} and {@code realFrames}. */
     BackendSession createSession(
             VkContext context,
             VkImage2D[] history,
-            VkImage2D realFrame,
+            VkImage2D[] realFrames,
             int width,
             int height,
             int multiplier

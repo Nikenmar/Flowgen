@@ -16,6 +16,7 @@ package com.nknmr.lsfgmine.backend;
 public record OutputSelection(
         int step,
         int totalSteps,
+        int outputSlot,
         boolean interpolate,
         boolean realOnly,
         boolean maskOnly,

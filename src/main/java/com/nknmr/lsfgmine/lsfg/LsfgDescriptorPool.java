@@ -43,10 +43,10 @@ import static org.lwjgl.vulkan.VK10.vkDestroyDescriptorPool;
  * down — so the pool is created without that capability.
  */
 public final class LsfgDescriptorPool implements AutoCloseable {
-    private static final Limits BASE = new Limits(51, 3, 51, 165, 172);
-    private static final Limits BASE_PERFORMANCE = new Limits(51, 3, 51, 91, 102);
-    private static final Limits GENERATED = new Limits(93, 54, 147, 567, 261);
-    private static final Limits GENERATED_PERFORMANCE = new Limits(93, 54, 147, 339, 183);
+    private static final Limits BASE = new Limits(53, 3, 51, 165, 180);
+    private static final Limits BASE_PERFORMANCE = new Limits(53, 3, 51, 91, 110);
+    private static final Limits GENERATED = new Limits(95, 54, 147, 567, 269);
+    private static final Limits GENERATED_PERFORMANCE = new Limits(95, 54, 147, 339, 191);
 
     private final VkContext context;
     private final long pool;

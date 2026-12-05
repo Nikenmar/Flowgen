@@ -11,6 +11,7 @@ package com.nknmr.lsfgmine.present;
 
 import com.nknmr.lsfgmine.LSFGMine;
 import com.nknmr.lsfgmine.config.LsfgConfig;
+import com.nknmr.lsfgmine.core.SoftwarePacer;
 import com.nknmr.lsfgmine.vulkan.NvLowLatency;
 import com.nknmr.lsfgmine.vulkan.TimelineSemaphore;
 import com.nknmr.lsfgmine.vulkan.VkContext;
@@ -31,6 +32,7 @@ import java.util.concurrent.locks.LockSupport;
 import static org.lwjgl.vulkan.VK10.VK_COMMAND_BUFFER_LEVEL_PRIMARY;
 import static org.lwjgl.vulkan.VK10.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_TRANSFER_BIT;
 import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
 import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -74,6 +76,8 @@ final class PresentThread implements AutoCloseable {
      */
     private static final long IDLE_PARK_NANOS = 50_000_000L;
     private static final long SPIN_MARGIN_NANOS = 2_000_000L;
+    /** Never start recording a prefetched compute job closer than this to the next present deadline. */
+    private static final long PREFETCH_GUARD_NANOS = 1_200_000L;
     private static final long SHUTDOWN_TIMEOUT_MILLIS = 5_000L;
     /** How long a present may wait on the driver before the frame is written off. */
     private static final long PRESENT_GIVE_UP_NANOS = 100_000_000L;
@@ -118,6 +122,12 @@ final class PresentThread implements AutoCloseable {
     private volatile VkSwapchain swapchain;
     private FrameRing frameRing;
     private TimelineSemaphore timeline;
+    private TimelineSemaphore presentTimeline;
+    private long presentTimelineValue;
+    private final long[] slotLastPresentValue = new long[2];
+    private volatile PresentJob prefetchedJob;
+    private long prefetchedValue;
+    private final SoftwarePacer softwarePacer = new SoftwarePacer();
     private int consecutiveSuboptimal;
     /** Frames shown and rendered strictly inside interpolated batches in the current report second. */
     private long windowGenShown;
@@ -351,6 +361,7 @@ final class PresentThread implements AutoCloseable {
         java.util.Arrays.fill(queryPending, false);
         windowGenShown = 0L;
         windowGenRendered = 0L;
+        softwarePacer.reset();
     }
 
     private void markSwapchainOutOfDate(String reason) {
@@ -396,6 +407,7 @@ final class PresentThread implements AutoCloseable {
                                 + "device does not report");
             }
             timeline = TimelineSemaphore.create(context);
+            presentTimeline = TimelineSemaphore.create(context);
             for (int i = 0; i < COMPUTE_BUFFERS; i++) {
                 computeCommandBuffers[i] = allocateCommandBuffer();
             }
@@ -422,6 +434,9 @@ final class PresentThread implements AutoCloseable {
                 break;
             }
             if (quiesced) {
+                prefetchedJob = null;
+                prefetchedValue = 0L;
+                softwarePacer.reset();
                 PresentJob pending = cell.getAndSet(null);
                 wakeSlotWaiter();
                 try {
@@ -436,6 +451,9 @@ final class PresentThread implements AutoCloseable {
             }
             try {
                 if (swapchainRebuildRequested || swapchain == null) {
+                    prefetchedJob = null;
+                    prefetchedValue = 0L;
+                    softwarePacer.reset();
                     PresentJob pending = cell.getAndSet(null);
                     wakeSlotWaiter();
                     if (pending != null && !pending.solidColour()) {
@@ -446,6 +464,14 @@ final class PresentThread implements AutoCloseable {
                         LockSupport.parkNanos(IDLE_PARK_NANOS);
                         continue;
                     }
+                }
+                PresentJob readyJob = prefetchedJob;
+                if (readyJob != null) {
+                    long readyValue = prefetchedValue;
+                    prefetchedJob = null;
+                    prefetchedValue = 0L;
+                    consumeSubmitted(readyJob, readyValue);
+                    continue;
                 }
                 PresentJob job = cell.getAndSet(null);
                 if (job == null) {
@@ -558,6 +584,9 @@ final class PresentThread implements AutoCloseable {
         previousRealTarget = 0L;
         lastPresentNanos = 0L;
         presentDurationEmaNanos = 0L;
+        slotLastPresentValue[0] = 0L;
+        slotLastPresentValue[1] = 0L;
+        softwarePacer.reset();
         owner.noteSwapchainRebuild();
 
         boolean superseded = targetVsync != wantedVsync
@@ -592,7 +621,8 @@ final class PresentThread implements AutoCloseable {
         accepting = false;
         wakeSlotWaiter();
         long giveUpAt = System.nanoTime() + timeoutNanos;
-        while (thread.isAlive() && (!initialised || busy || claimed.get() || cell.get() != null)) {
+        while (thread.isAlive() && (!initialised || busy || claimed.get()
+                || cell.get() != null || prefetchedJob != null)) {
             if (System.nanoTime() > giveUpAt) {
                 resumeAccepting();
                 return false;
@@ -601,11 +631,17 @@ final class PresentThread implements AutoCloseable {
             LockSupport.parkNanos(POLL_NANOS);
         }
         int result = org.lwjgl.vulkan.VK10.vkQueueWaitIdle(context.queue());
+        if (result == 0 && context.hasDedicatedComputeQueue()) {
+            result = org.lwjgl.vulkan.VK10.vkQueueWaitIdle(context.computeQueue());
+        }
         if (result != 0) {
             resumeAccepting();
             LSFGMine.LOGGER.warn("Could not wait the queue idle before releasing images: {}", result);
             return false;
         }
+        slotLastPresentValue[0] = 0L;
+        slotLastPresentValue[1] = 0L;
+        softwarePacer.reset();
         return true;
     }
 
@@ -620,39 +656,46 @@ final class PresentThread implements AutoCloseable {
 
     private void consume(PresentJob job) throws Throwable {
         if (job.solidColour()) {
+            softwarePacer.reset();
             presentSolid(job);
             owner.noteRenderedFrame();
             reportIfDue(1, job.stepNanos());
             return;
         }
 
-        lastPlannedGenerated = job.generatedCount();
-        lastOutputStep = job.stepNanos();
-        lastPeriod = job.periodNanos();
-        lastInterpolate = job.interpolate();
-        lastPaced = activeRequestPacing && (swapchain.paced() || swapchain.displaySynced());
-        lastTimestep = job.timesteps().length > 0 ? job.timesteps()[0] : 1.0f;
         boolean submitted = false;
+        long value;
         try {
-            long value = submitCompute(job);
+            value = submitCompute(job);
             submitted = true;
-            owner.noteRenderedFrame();
-            presentOutputs(job, value);
-            if (job.reportProbe()) {
-                owner.reportProbe();
-            }
-            int reportMultiplier = activeRequestPacing && job.interpolate()
-                    && (swapchain.paced() || swapchain.displaySynced())
-                    ? effectiveMultiplier : 1;
-            long reportStep = Math.max(
-                    1L, job.stepNanos() * job.multiplier() / reportMultiplier);
-            reportIfDue(reportMultiplier, reportStep);
         } catch (Throwable throwable) {
             if (!submitted) {
                 drainInterop(job.captureSlot());
             }
             throw throwable;
         }
+        consumeSubmitted(job, value);
+    }
+
+    private void consumeSubmitted(PresentJob job, long value) {
+        lastPlannedGenerated = job.generatedCount();
+        lastOutputStep = job.stepNanos();
+        lastPeriod = job.periodNanos();
+        lastInterpolate = job.interpolate();
+        lastPaced = activeRequestPacing && (swapchain.paced() || swapchain.displaySynced());
+        lastTimestep = job.timesteps().length > 0 ? job.timesteps()[0] : 1.0f;
+
+        owner.noteRenderedFrame();
+        presentOutputs(job, value);
+        if (job.reportProbe()) {
+            owner.reportProbe();
+        }
+        int reportMultiplier = activeRequestPacing && job.interpolate()
+                && (swapchain.paced() || swapchain.displaySynced())
+                ? effectiveMultiplier : 1;
+        long reportStep = Math.max(
+                1L, job.stepNanos() * job.multiplier() / reportMultiplier);
+        reportIfDue(reportMultiplier, reportStep);
     }
 
     private long submitCompute(PresentJob job) {
@@ -710,31 +753,51 @@ final class PresentThread implements AutoCloseable {
             }
             VkUtil.check(vkEndCommandBuffer(computeCommandBuffer), "vkEndCommandBuffer");
 
-            // Keep capture copy + interpolation in a single vkQueueSubmit and signal
-            // vulkanFinished after compute completes: returning the PBO early before
-            // compute lets OpenGL pile extra frames onto the same GPU under display_sync
-            // FIFO, increasing input lag and GPU contention while doubling WDDM submits.
+            // Keep capture copy + interpolation in a single vkQueueSubmit on the secondary
+            // compute queue (when available) so prefetched compute never stalls high-priority
+            // presents in WDDM FIFO. Signal vulkanFinished after compute completes, and wait on
+            // presentTimeline for this output slot so double-buffered real/composed slots are
+            // never overwritten while the present queue is still blitting them.
+            int slot = job.captureSlot() & 1;
+            long waitPresentValue = presentTimeline != null ? slotLastPresentValue[slot] : 0L;
             VkSubmitInfo submit = VkSubmitInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
-                    .waitSemaphoreCount(1)
-                    .pWaitSemaphores(stack.longs(owner.glFinishedHandle(job.captureSlot())))
-                    .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT))
                     .pCommandBuffers(stack.pointers(computeCommandBuffer));
             long value = 0L;
             if (timeline != null) {
                 value = ++timelineValue;
                 VkTimelineSemaphoreSubmitInfo timelineInfo = VkTimelineSemaphoreSubmitInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO)
-                        .pWaitSemaphoreValues(stack.longs(0L))
                         .pSignalSemaphoreValues(stack.longs(value, 0L));
+                if (waitPresentValue > 0L) {
+                    timelineInfo.pWaitSemaphoreValues(stack.longs(0L, waitPresentValue));
+                    submit.waitSemaphoreCount(2)
+                            .pWaitSemaphores(stack.longs(
+                                    owner.glFinishedHandle(job.captureSlot()),
+                                    presentTimeline.handle()))
+                            .pWaitDstStageMask(stack.ints(
+                                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT
+                                            | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT));
+                } else {
+                    timelineInfo.pWaitSemaphoreValues(stack.longs(0L));
+                    submit.waitSemaphoreCount(1)
+                            .pWaitSemaphores(stack.longs(owner.glFinishedHandle(job.captureSlot())))
+                            .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+                }
                 submit.pNext(timelineInfo.address())
                         .pSignalSemaphores(stack.longs(
                                 timeline.handle(), owner.vulkanFinishedHandle(job.captureSlot())));
             } else {
-                submit.pSignalSemaphores(
-                        stack.longs(owner.vulkanFinishedHandle(job.captureSlot())));
+                submit.waitSemaphoreCount(1)
+                        .pWaitSemaphores(stack.longs(owner.glFinishedHandle(job.captureSlot())))
+                        .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT))
+                        .pSignalSemaphores(
+                                stack.longs(owner.vulkanFinishedHandle(job.captureSlot())));
             }
-            VkUtil.check(vkQueueSubmit(context.queue(), submit, 0L), "vkQueueSubmit (frame compute)");
+            VkUtil.check(
+                    vkQueueSubmit(context.computeQueue(), submit, 0L),
+                    "vkQueueSubmit (frame compute)");
             owner.noteVulkanSubmission();
             return value;
         }
@@ -790,7 +853,7 @@ final class PresentThread implements AutoCloseable {
         // because this runs on one thread and a batch is only begun when a job is in hand;
         // the anchor is only here to stop the cadence resetting at every pair.
         long batchStartedAt = System.nanoTime();
-        long syncNanos = 0L;
+        boolean computeFinished = false;
         if (paced && outputs > 1 && timeline != null && value > 0L) {
             // Wait for the compute submission (including OpenGL's glFinished wait and LSFG
             // passes) before anchoring software-paced deadlines. Without this, step 0 waits
@@ -798,12 +861,16 @@ final class PresentThread implements AutoCloseable {
             // and flip immediately behind step 0, collapsing generated->real on-screen spacing
             // in IMMEDIATE/MAILBOX mode. Unused under display_sync (FIFO) where paced is false.
             long giveUpAt = batchStartedAt + PRESENT_GIVE_UP_NANOS;
-            while (!stopping && !timeline.await(value, POLL_NANOS)) {
+            while (!stopping) {
+                if (timeline.await(value, POLL_NANOS)) {
+                    computeFinished = true;
+                    break;
+                }
                 if (System.nanoTime() > giveUpAt) {
                     break;
                 }
             }
-            syncNanos = System.nanoTime() - batchStartedAt;
+            long syncNanos = System.nanoTime() - batchStartedAt;
             FrameMetrics.time("pace_gpu_sync", syncNanos);
             if (stopping) {
                 return;
@@ -814,23 +881,16 @@ final class PresentThread implements AutoCloseable {
         long base;
         long pacedStep = stepNanos;
         if (paced && outputs > 1) {
-            // Flip Gen_0 immediately once the GPU timeline completes (never hold it back to
-            // lastPresentNanos + stepNanos: holding before step 0 plus (outputs - 1) * step
-            // plus ~0.2 ms presentOne overhead makes every cycle strictly > periodNanos and
-            // spirals rendered FPS downward by ~1 ms/sec forever). Because OpenGL delivers
-            // frames every periodNanos, flipping Gen_0 at startedAt naturally spaces
-            // Real(N-1) -> Gen(N)_0 by stepNanos when the GPU finishes within a step, and
-            // capping the remaining (outputs - 1) intervals to (periodNanos - syncNanos - 0.5 ms)
-            // ensures PresentThread finishes before the next frame arrives with zero FPS drift.
-            base = startedAt;
-            long budgetForBatch = periodNanos - syncNanos - 500_000L;
-            long minStep = Math.min(stepNanos, 1_500_000L);
-            long fitted = budgetForBatch / (outputs - 1);
-            pacedStep = Math.max(minStep, Math.min(stepNanos, fitted));
+            SoftwarePacer.BatchTiming timing = softwarePacer.planBatch(
+                    startedAt, periodNanos, stepNanos, outputs, cell.get() != null);
+            base = timing.baseNanos();
+            pacedStep = timing.stepNanos();
         } else {
+            softwarePacer.reset();
             long lead = Math.max(1L, stepNanos / 4L);
             base = Math.max(startedAt, Math.min(previousRealTarget, startedAt + lead));
         }
+        boolean allowPrefetch = paced && outputs > 1 && computeFinished && canPrefetchFrom(job);
         int last = outputs - 1;
         for (int step = 0; step < outputs; step++) {
             long offset = paced && outputs > 1
@@ -839,13 +899,14 @@ final class PresentThread implements AutoCloseable {
                             ? job.offsets()[step]
                             : job.realOffset());
             long deadline = paced ? base + offset : System.nanoTime();
-            waitUntil(deadline, pacedStep);
+            waitUntil(deadline, pacedStep, job, allowPrefetch);
             long now = System.nanoTime();
             if (paced && step < last && now - deadline > pacedStep / 2L) {
                 lateShown++;
                 lastLatenessNanos = now - deadline;
                 if (now - deadline > pacedStep * 4L) {
                     base = now - (long) (step + 1) * pacedStep;
+                    softwarePacer.reset();
                 }
             }
             if (!presentOne(job, step, outputs, value)) {
@@ -856,6 +917,58 @@ final class PresentThread implements AutoCloseable {
         }
         if (paced) {
             previousRealTarget = base + periodNanos;
+        }
+    }
+
+    private boolean canPrefetchFrom(PresentJob current) {
+        return captures
+                && context.hasDedicatedComputeQueue()
+                && !stopping
+                && !quiesced
+                && !swapchainRebuildRequested
+                && current.rawDiagnostic() < 0
+                && current.probeDiagnostic() < 0
+                && !current.reportProbe();
+    }
+
+    /**
+     * Submits the next captured frame onto the dedicated compute queue while this batch's
+     * double-buffered output slot is being paced on the high-priority present queue.
+     * Safe because the current batch's compute timeline has already completed (so {@code history},
+     * {@code LsfgGraph} and {@code generatedOutputs} are free) and the next job uses the opposite
+     * output slot ({@code captureSlot & 1}).
+     */
+    private void tryPrefetchNext(PresentJob current) {
+        if (prefetchedJob != null || stopping || quiesced || swapchainRebuildRequested) {
+            return;
+        }
+        PresentJob next = cell.get();
+        if (next == null
+                || next.epoch() != epoch
+                || next.solidColour()
+                || !next.interpolate()
+                || (next.captureSlot() & 1) == (current.captureSlot() & 1)
+                || next.rawDiagnostic() >= 0
+                || next.probeDiagnostic() >= 0
+                || next.reportProbe()) {
+            return;
+        }
+        if (!cell.compareAndSet(next, null)) {
+            return;
+        }
+        wakeSlotWaiter();
+        boolean submitted = false;
+        try {
+            long nextValue = submitCompute(next);
+            submitted = true;
+            prefetchedJob = next;
+            prefetchedValue = nextValue;
+            FrameMetrics.count("prefetched_jobs");
+        } catch (Throwable throwable) {
+            if (!submitted) {
+                drainInterop(next.captureSlot());
+            }
+            throw throwable;
         }
     }
 
@@ -889,12 +1002,19 @@ final class PresentThread implements AutoCloseable {
      * which the cell is occupied nearly always. Measured then: jitter of 31 to 35 ms against
      * a 5.66 ms step.
      */
-    private void waitUntil(long deadline, long stepNanos) {
+    private void waitUntil(long deadline, long stepNanos, PresentJob current, boolean allowPrefetch) {
         long margin = Math.min(SPIN_MARGIN_NANOS, Math.max(1L, stepNanos / 3L));
         for (;;) {
             long remaining = deadline - System.nanoTime();
             if (remaining <= 0L || stopping) {
                 return;
+            }
+            if (allowPrefetch && prefetchedJob == null && remaining > PREFETCH_GUARD_NANOS) {
+                tryPrefetchNext(current);
+                remaining = deadline - System.nanoTime();
+                if (remaining <= 0L || stopping) {
+                    return;
+                }
             }
             if (remaining > margin) {
                 LockSupport.parkNanos(Math.min(remaining - margin, POLL_NANOS));
@@ -927,25 +1047,35 @@ final class PresentThread implements AutoCloseable {
 
             VkSubmitInfo submit = VkSubmitInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_SUBMIT_INFO)
-                    .pCommandBuffers(stack.pointers(frame.commandBuffer()))
-                    .pSignalSemaphores(stack.longs(frame.renderFinished()));
+                    .pCommandBuffers(stack.pointers(frame.commandBuffer()));
             if (timeline != null) {
+                long presentValue = ++presentTimelineValue;
                 VkTimelineSemaphoreSubmitInfo timelineInfo = VkTimelineSemaphoreSubmitInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO)
                         .pWaitSemaphoreValues(stack.longs(value, 0L))
-                        .pSignalSemaphoreValues(stack.longs(0L));
+                        .pSignalSemaphoreValues(stack.longs(0L, presentValue));
                 submit.pNext(timelineInfo.address())
                         .waitSemaphoreCount(2)
                         .pWaitSemaphores(stack.longs(timeline.handle(), frame.imageAvailable()))
                         .pWaitDstStageMask(stack.ints(
-                                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT));
+                                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT))
+                        .pSignalSemaphores(stack.longs(
+                                frame.renderFinished(), presentTimeline.handle()));
+                VkUtil.check(vkResetFences(context.device(), frame.fence()), "vkResetFences");
+                VkUtil.check(
+                        vkQueueSubmit(context.queue(), submit, frame.fence()),
+                        "vkQueueSubmit (present blit)");
+                slotLastPresentValue[job.captureSlot() & 1] = presentValue;
             } else {
                 submit.waitSemaphoreCount(1)
                         .pWaitSemaphores(stack.longs(frame.imageAvailable()))
-                        .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_TRANSFER_BIT));
+                        .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_TRANSFER_BIT))
+                        .pSignalSemaphores(stack.longs(frame.renderFinished()));
+                VkUtil.check(vkResetFences(context.device(), frame.fence()), "vkResetFences");
+                VkUtil.check(
+                        vkQueueSubmit(context.queue(), submit, frame.fence()),
+                        "vkQueueSubmit (present blit)");
             }
-            VkUtil.check(vkResetFences(context.device(), frame.fence()), "vkResetFences");
-            VkUtil.check(vkQueueSubmit(context.queue(), submit, frame.fence()), "vkQueueSubmit (present blit)");
         }
         // The real frame keeps the id the render thread gave it; each generated frame of
         // the batch takes one from the room reserved below it, since it is shown first and
@@ -1132,7 +1262,9 @@ final class PresentThread implements AutoCloseable {
                     .pWaitSemaphores(stack.longs(owner.glFinishedHandle(slot)))
                     .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT))
                     .pSignalSemaphores(stack.longs(owner.vulkanFinishedHandle(slot)));
-            VkUtil.check(vkQueueSubmit(context.queue(), submit, 0L), "vkQueueSubmit (interop drain)");
+            VkUtil.check(
+                    vkQueueSubmit(context.computeQueue(), submit, 0L),
+                    "vkQueueSubmit (interop drain)");
             owner.noteVulkanSubmission();
         }
     }
@@ -1241,7 +1373,13 @@ final class PresentThread implements AutoCloseable {
     }
 
     private void destroyVulkanState() {
+        prefetchedJob = null;
+        prefetchedValue = 0L;
+        slotLastPresentValue[0] = 0L;
+        slotLastPresentValue[1] = 0L;
+        softwarePacer.reset();
         if (swapchain == null && frameRing == null && timeline == null
+                && presentTimeline == null
                 && computeCommandBuffers[0] == null
                 && queryPool == 0L) {
             return;
@@ -1267,6 +1405,11 @@ final class PresentThread implements AutoCloseable {
         if (timeline != null) {
             timeline.close();
             timeline = null;
+        }
+        if (presentTimeline != null) {
+            presentTimeline.close();
+            presentTimeline = null;
+            presentTimelineValue = 0L;
         }
         if (frameRing != null) {
             frameRing.close();

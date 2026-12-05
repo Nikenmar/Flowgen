@@ -45,6 +45,8 @@ import static org.lwjgl.vulkan.VK10.vkCmdPipelineBarrier;
  * resolution, multiplier, and flow scale.
  */
 final class LsfgBackendSession implements BackendSession {
+    private static final int OUTPUT_SLOTS = 2;
+
     private final VkContext context;
     private final int width;
     private final int height;
@@ -52,7 +54,8 @@ final class LsfgBackendSession implements BackendSession {
     private final double flowScale;
     private final LsfgGraph graph;
     private final List<VkImage2D> generatedOutputs = new ArrayList<>();
-    private final List<VkImage2D> composedOutputs = new ArrayList<>();
+    /** Double-buffered composed outputs so slot B can compute while slot A is being presented. */
+    private final List<VkImage2D[]> composedSlots = new ArrayList<>();
     private final List<CompositePass> composites = new ArrayList<>();
     private final List<CompositePass> maskComposites = new ArrayList<>();
 
@@ -62,12 +65,15 @@ final class LsfgBackendSession implements BackendSession {
             LsfgPipeline compositePipeline,
             LsfgPipeline maskCompositePipeline,
             VkImage2D[] history,
-            VkImage2D realFrame,
+            VkImage2D[] realFrames,
             int width,
             int height,
             int multiplier,
             double flowScale
     ) {
+        if (realFrames == null || realFrames.length != OUTPUT_SLOTS) {
+            throw new IllegalArgumentException("Expected " + OUTPUT_SLOTS + " realFrame output slots");
+        }
         this.context = context;
         this.width = width;
         this.height = height;
@@ -78,26 +84,38 @@ final class LsfgBackendSession implements BackendSession {
         try {
             for (int i = 0; i < generatedFrames; i++) {
                 generatedOutputs.add(VkImage2D.create(context, width, height, FrameImage.FORMAT));
-                composedOutputs.add(VkImage2D.create(context, width, height, FrameImage.FORMAT));
+            }
+            for (int slot = 0; slot < OUTPUT_SLOTS; slot++) {
+                VkImage2D[] slotImages = new VkImage2D[generatedFrames];
+                for (int i = 0; i < generatedFrames; i++) {
+                    slotImages[i] = VkImage2D.create(context, width, height, FrameImage.FORMAT);
+                }
+                composedSlots.add(slotImages);
             }
             // Variant always comes from the compiled passes, never the live config.
             builtGraph = new LsfgGraph(
                     context, pipelines, history[0], history[1], generatedOutputs,
                     flowScale, pipelines.performance(), pipelines.hdr());
-            for (int parity = 0; parity < history.length; parity++) {
-                for (int i = 0; i < generatedFrames; i++) {
-                    composites.add(CompositePass.bind(
-                            context, builtGraph.pool(), compositePipeline,
-                            generatedOutputs.get(i), realFrame,
-                            history[parity], composedOutputs.get(i)));
+            for (int slot = 0; slot < OUTPUT_SLOTS; slot++) {
+                VkImage2D[] slotImages = composedSlots.get(slot);
+                for (int parity = 0; parity < history.length; parity++) {
+                    for (int i = 0; i < generatedFrames; i++) {
+                        composites.add(CompositePass.bind(
+                                context, builtGraph.pool(), compositePipeline,
+                                generatedOutputs.get(i), realFrames[slot],
+                                history[parity], slotImages[i]));
+                    }
                 }
             }
             if (maskCompositePipeline != null) {
-                for (int parity = 0; parity < history.length; parity++) {
-                    maskComposites.add(CompositePass.bind(
-                            context, builtGraph.pool(), maskCompositePipeline,
-                            generatedOutputs.get(0), realFrame,
-                            history[parity], composedOutputs.get(0)));
+                for (int slot = 0; slot < OUTPUT_SLOTS; slot++) {
+                    VkImage2D maskOut = composedSlots.get(slot)[0];
+                    for (int parity = 0; parity < history.length; parity++) {
+                        maskComposites.add(CompositePass.bind(
+                                context, builtGraph.pool(), maskCompositePipeline,
+                                generatedOutputs.get(0), realFrames[slot],
+                                history[parity], maskOut));
+                    }
                 }
             }
             this.graph = builtGraph;
@@ -152,13 +170,19 @@ final class LsfgBackendSession implements BackendSession {
     @Override
     public long[] imageHandles() {
         long[] graphHandles = graph.imageHandles();
-        long[] all = new long[generatedOutputs.size() + composedOutputs.size() + graphHandles.length];
+        int composedCount = 0;
+        for (VkImage2D[] slotImages : composedSlots) {
+            composedCount += slotImages.length;
+        }
+        long[] all = new long[generatedOutputs.size() + composedCount + graphHandles.length];
         int offset = 0;
         for (VkImage2D image : generatedOutputs) {
             all[offset++] = image.image();
         }
-        for (VkImage2D image : composedOutputs) {
-            all[offset++] = image.image();
+        for (VkImage2D[] slotImages : composedSlots) {
+            for (VkImage2D image : slotImages) {
+                all[offset++] = image.image();
+            }
         }
         System.arraycopy(graphHandles, 0, all, offset, graphHandles.length);
         return all;
@@ -166,12 +190,14 @@ final class LsfgBackendSession implements BackendSession {
 
     @Override
     public void recordFrame(MemoryStack stack, VkCommandBuffer commandBuffer, FrameInputs inputs) {
-        if (!composedOutputs.isEmpty()) {
+        int slot = inputs.outputSlot() & 1;
+        VkImage2D[] slotComposed = composedSlots.get(slot);
+        if (slotComposed.length > 0) {
             VkImageMemoryBarrier.Buffer composedBarriers =
-                    VkImageMemoryBarrier.calloc(composedOutputs.size(), stack);
-            for (int i = 0; i < composedOutputs.size(); i++) {
+                    VkImageMemoryBarrier.calloc(slotComposed.length, stack);
+            for (int i = 0; i < slotComposed.length; i++) {
                 fillGeneralBarrier(
-                        composedBarriers.get(i), composedOutputs.get(i).image(),
+                        composedBarriers.get(i), slotComposed[i].image(),
                         VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
             }
             vkCmdPipelineBarrier(
@@ -229,17 +255,18 @@ final class LsfgBackendSession implements BackendSession {
         if (inputs.maskOnly() && !maskComposites.isEmpty()) {
             FrameMetrics.count("generated_stages");
             graph.recordGenerated(commandBuffer, inputs.frameSequence(), 0);
-            maskComposites.get(parity).record(commandBuffer, inputs.compositeStrength());
+            maskComposites.get(slot * 2 + parity).record(commandBuffer, inputs.compositeStrength());
             generalBarrier(
-                    stack, commandBuffer, composedOutputs.get(0).image(),
+                    stack, commandBuffer, slotComposed[0].image(),
                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             return;
         }
+        int compositeBase = (slot * 2 + parity) * generatedOutputs.size();
         for (int i = 0; i < wanted; i++) {
             FrameMetrics.count("generated_stages");
             graph.recordGenerated(commandBuffer, inputs.frameSequence(), i);
-            composites.get(parity * generatedOutputs.size() + i)
+            composites.get(compositeBase + i)
                     .record(commandBuffer, inputs.compositeStrength());
         }
         if (wanted > 0) {
@@ -247,7 +274,7 @@ final class LsfgBackendSession implements BackendSession {
                     VkImageMemoryBarrier.calloc(wanted, stack);
             for (int i = 0; i < wanted; i++) {
                 fillGeneralBarrier(
-                        outputBarriers.get(i), composedOutputs.get(i).image(),
+                        outputBarriers.get(i), slotComposed[i].image(),
                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
             }
             vkCmdPipelineBarrier(
@@ -268,9 +295,10 @@ final class LsfgBackendSession implements BackendSession {
         if (selection.realOnly()) {
             return realFrame;
         }
+        VkImage2D[] slotComposed = composedSlots.get(selection.outputSlot() & 1);
         if (selection.maskOnly()) {
-            return selection.interpolate() && !composedOutputs.isEmpty()
-                    ? composedOutputs.get(0) : realFrame;
+            return selection.interpolate() && slotComposed.length > 0
+                    ? slotComposed[0] : realFrame;
         }
         if (selection.interpolate()) {
             if (selection.rawDiagnostic() >= 0 && selection.rawDiagnostic() < generatedOutputs.size()) {
@@ -285,8 +313,8 @@ final class LsfgBackendSession implements BackendSession {
                 return realFrame;
             }
             if (selection.generatedDiagnostic() >= 0
-                    && selection.generatedDiagnostic() < composedOutputs.size()) {
-                return composedOutputs.get(selection.generatedDiagnostic());
+                    && selection.generatedDiagnostic() < slotComposed.length) {
+                return slotComposed[selection.generatedDiagnostic()];
             }
             if (selection.generatedDiagnostic() != -2) {
                 return realFrame;
@@ -306,8 +334,8 @@ final class LsfgBackendSession implements BackendSession {
             }
         }
         if (selection.interpolate() && selection.step() < selection.totalSteps() - 1
-                && selection.step() < composedOutputs.size()) {
-            return composedOutputs.get(selection.step());
+                && selection.step() < slotComposed.length) {
+            return slotComposed[selection.step()];
         }
         return realFrame;
     }
@@ -321,11 +349,19 @@ final class LsfgBackendSession implements BackendSession {
 
     @Override
     public String memoryReportFragment() {
+        long composedBytes = 0L;
+        for (VkImage2D[] slotImages : composedSlots.toArray(new VkImage2D[0][])) {
+            if (slotImages != null) {
+                for (VkImage2D image : slotImages) {
+                    composedBytes += image == null ? 0L : image.memoryBytes();
+                }
+            }
+        }
         return String.format(
                 ", graph %d, generated %d, composed %d",
                 graph.memoryBytes() >> 20,
                 sumMemory(generatedOutputs) >> 20,
-                sumMemory(composedOutputs) >> 20);
+                composedBytes >> 20);
     }
 
     private static long sumMemory(List<VkImage2D> images) {
@@ -372,10 +408,16 @@ final class LsfgBackendSession implements BackendSession {
             image.close();
         }
         generatedOutputs.clear();
-        for (VkImage2D image : composedOutputs) {
-            image.close();
+        for (VkImage2D[] slotImages : composedSlots) {
+            if (slotImages != null) {
+                for (VkImage2D image : slotImages) {
+                    if (image != null) {
+                        image.close();
+                    }
+                }
+            }
         }
-        composedOutputs.clear();
+        composedSlots.clear();
     }
 
     @Override

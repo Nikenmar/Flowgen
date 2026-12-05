@@ -105,7 +105,7 @@ public final class LsfgBackendPipelines implements BackendPipelines {
     public BackendSession createSession(
             VkContext ctx,
             VkImage2D[] history,
-            VkImage2D realFrame,
+            VkImage2D[] realFrames,
             int width,
             int height,
             int multiplier
@@ -125,7 +125,7 @@ public final class LsfgBackendPipelines implements BackendPipelines {
                 compositePipeline,
                 wantMask ? maskCompositePipeline : null,
                 history,
-                realFrame,
+                realFrames,
                 width,
                 height,
                 multiplier,

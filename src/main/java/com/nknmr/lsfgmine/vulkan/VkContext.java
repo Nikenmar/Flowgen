@@ -51,6 +51,7 @@ import java.util.Set;
 
 import static org.lwjgl.vulkan.EXTFullScreenExclusive.VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME;
 import static org.lwjgl.vulkan.KHRGetSurfaceCapabilities2.VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
+import static org.lwjgl.vulkan.KHRPresentId.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR;
 import static org.lwjgl.vulkan.KHRSurface.VK_KHR_SURFACE_EXTENSION_NAME;
 import static org.lwjgl.vulkan.KHRWin32Surface.VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
 import static org.lwjgl.vulkan.KHRExternalMemoryWin32.VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME;
@@ -166,6 +167,7 @@ public final class VkContext implements AutoCloseable {
     private final VkPhysicalDevice physicalDevice;
     private final VkDevice device;
     private final VkQueue queue;
+    private final VkQueue computeQueue;
     private final int queueFamilyIndex;
     private final long commandPool;
     private final long pipelineCache;
@@ -184,6 +186,7 @@ public final class VkContext implements AutoCloseable {
             VkPhysicalDevice physicalDevice,
             VkDevice device,
             VkQueue queue,
+            VkQueue computeQueue,
             int queueFamilyIndex,
             long commandPool,
             long pipelineCache,
@@ -199,6 +202,7 @@ public final class VkContext implements AutoCloseable {
         this.physicalDevice = physicalDevice;
         this.device = device;
         this.queue = queue;
+        this.computeQueue = computeQueue;
         this.queueFamilyIndex = queueFamilyIndex;
         this.commandPool = commandPool;
         this.pipelineCache = pipelineCache;
@@ -508,6 +512,19 @@ public final class VkContext implements AutoCloseable {
         }
     }
 
+    private static int queueFamilyQueueCount(VkPhysicalDevice physicalDevice, int familyIndex) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            IntBuffer count = stack.mallocInt(1);
+            vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, count, null);
+            VkQueueFamilyProperties.Buffer families =
+                    VkQueueFamilyProperties.malloc(count.get(0), stack);
+            vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, count, families);
+            return familyIndex >= 0 && familyIndex < families.capacity()
+                    ? families.get(familyIndex).queueCount()
+                    : 1;
+        }
+    }
+
     private static VkContext createDevice(
             VkInstance instance,
             VkPhysicalDevice physicalDevice,
@@ -517,13 +534,19 @@ public final class VkContext implements AutoCloseable {
         if (queueFamilyIndex < 0) {
             throw new VkUtil.VulkanException("Selected Vulkan device cannot present to the window surface");
         }
+        // Request a second queue in the same family when available so compute (LSFG graph +
+        // OpenGL semaphore waits) runs on its own submission stream without blocking present
+        // blits on queue 0.
+        boolean dedicatedComputeQueue = queueFamilyQueueCount(physicalDevice, queueFamilyIndex) >= 2;
 
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkDeviceQueueCreateInfo.Buffer queueCreateInfo = VkDeviceQueueCreateInfo.calloc(1, stack);
             queueCreateInfo.get(0)
                     .sType(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO)
                     .queueFamilyIndex(queueFamilyIndex)
-                    .pQueuePriorities(stack.floats(1.0f));
+                    .pQueuePriorities(dedicatedComputeQueue
+                            ? stack.floats(1.0f, 0.5f)
+                            : stack.floats(1.0f));
 
             List<String> required = new ArrayList<>(requiredDeviceExtensions());
             // Reflex, and the present ids it needs to tell one frame from another. Both are
@@ -581,7 +604,7 @@ public final class VkContext implements AutoCloseable {
             long presentIdFeatures = 0L;
             if (lowLatency) {
                 presentIdFeatures = stack.ncalloc(8, 1, 24);
-                MemoryUtil.memPutInt(presentIdFeatures, 1000294000);
+                MemoryUtil.memPutInt(presentIdFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR);
                 MemoryUtil.memPutAddress(presentIdFeatures + 8, features11.address());
                 MemoryUtil.memPutInt(presentIdFeatures + 16, 1);
             }
@@ -625,6 +648,11 @@ public final class VkContext implements AutoCloseable {
             PointerBuffer pQueue = stack.mallocPointer(1);
             vkGetDeviceQueue(device, queueFamilyIndex, 0, pQueue);
             VkQueue queue = new VkQueue(pQueue.get(0), device);
+            VkQueue computeQueue = queue;
+            if (dedicatedComputeQueue) {
+                vkGetDeviceQueue(device, queueFamilyIndex, 1, pQueue);
+                computeQueue = new VkQueue(pQueue.get(0), device);
+            }
 
             VkCommandPoolCreateInfo poolCreateInfo = VkCommandPoolCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO)
@@ -646,6 +674,7 @@ public final class VkContext implements AutoCloseable {
                     physicalDevice,
                     device,
                     queue,
+                    computeQueue,
                     queueFamilyIndex,
                     pPool.get(0),
                     pipelineCache,
@@ -769,6 +798,19 @@ public final class VkContext implements AutoCloseable {
 
     public VkQueue queue() {
         return queue;
+    }
+
+    /**
+     * Secondary queue in the same family for compute/interop work, or {@link #queue()} when the
+     * family only exposes one queue. Lets compute overlap with present blits on {@link #queue()}.
+     */
+    public VkQueue computeQueue() {
+        return computeQueue;
+    }
+
+    /** Whether {@link #computeQueue()} is an independent queue from {@link #queue()}. */
+    public boolean hasDedicatedComputeQueue() {
+        return computeQueue != queue;
     }
 
     public int queueFamilyIndex() {

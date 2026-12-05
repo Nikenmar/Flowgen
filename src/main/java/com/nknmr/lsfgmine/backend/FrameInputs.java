@@ -15,6 +15,7 @@ package com.nknmr.lsfgmine.backend;
 public record FrameInputs(
         int frameSequence,
         int historyIndex,
+        int outputSlot,
         float[] timesteps,
         int generatedCount,
         float compositeStrength,

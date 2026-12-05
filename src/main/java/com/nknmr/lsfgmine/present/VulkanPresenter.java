@@ -126,7 +126,7 @@ public final class VulkanPresenter implements AutoCloseable {
     private final AtomicLong submittedInteropJobs = new AtomicLong();
 
     private VkImage2D[] history;
-    private VkImage2D realFrame;
+    private VkImage2D[] realFrameSlots;
     private BackendPipelines backendPipelines;
     private BackendSession backendSession;
     private volatile FrameDump frameDump;
@@ -872,7 +872,10 @@ public final class VulkanPresenter implements AutoCloseable {
 
             try {
                 transport.allocate(width, height);
-                realFrame = VkImage2D.create(context, width, height, FrameImage.FORMAT);
+                realFrameSlots = new VkImage2D[]{
+                        VkImage2D.create(context, width, height, FrameImage.FORMAT),
+                        VkImage2D.create(context, width, height, FrameImage.FORMAT)
+                };
                 history = new VkImage2D[]{
                         VkImage2D.create(context, width, height, FrameImage.FORMAT),
                         VkImage2D.create(context, width, height, FrameImage.FORMAT)
@@ -983,7 +986,7 @@ public final class VulkanPresenter implements AutoCloseable {
         }
         try {
             backendSession = backendPipelines.createSession(
-                    context, history, realFrame, width, height, multiplier);
+                    context, history, realFrameSlots, width, height, multiplier);
         } catch (Throwable throwable) {
             LSFGMine.LOGGER.error("Could not build the frame generation session", throwable);
             destroyFrameGeneration();
@@ -1002,15 +1005,17 @@ public final class VulkanPresenter implements AutoCloseable {
         if (job.epoch() != epoch) {
             throw new IllegalStateException("A stale present job reached the current capture resources");
         }
-        // Close the cross-batch transfer-read -> transfer-write edge on realFrame using a
-        // scoped per-image barrier (avoiding global VkMemoryBarrier L2 flushes on NVIDIA).
+        int outputSlot = job.captureSlot() & 1;
+        VkImage2D realTarget = realFrameSlots[outputSlot];
+        // Close the cross-batch transfer-read -> transfer-write edge on this output slot's real
+        // image using a scoped per-image barrier (avoiding global VkMemoryBarrier L2 flushes).
         generalBarrier(
-                stack, commandBuffer, realFrame.image(),
+                stack, commandBuffer, realTarget.image(),
                 VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkImage2D[] slots = history;
         transport.recordCopyToVulkan(
-                stack, commandBuffer, realFrame,
+                stack, commandBuffer, realTarget,
                 slots == null ? null : slots[job.historyIndex()],
                 job.worldCaptured() && slots != null, job.captureSlot());
         afterCaptureCopies.accept(commandBuffer);
@@ -1021,6 +1026,7 @@ public final class VulkanPresenter implements AutoCloseable {
         activeSession.recordFrame(stack, commandBuffer, new FrameInputs(
                 job.frameSequence(),
                 job.historyIndex(),
+                outputSlot,
                 job.timesteps(),
                 job.generatedCount(),
                 job.compositeStrength(),
@@ -1106,13 +1112,16 @@ public final class VulkanPresenter implements AutoCloseable {
     private VkImage2D choosePresentedImage(
             MemoryStack stack, VkCommandBuffer commandBuffer, PresentJob job,
             int step, int totalSteps) {
+        int outputSlot = job.captureSlot() & 1;
+        VkImage2D realTarget = realFrameSlots[outputSlot];
         BackendSession activeSession = backendSession;
         if (activeSession == null) {
-            return realFrame;
+            return realTarget;
         }
-        return activeSession.selectOutput(stack, commandBuffer, realFrame, new OutputSelection(
+        return activeSession.selectOutput(stack, commandBuffer, realTarget, new OutputSelection(
                 step,
                 totalSteps,
+                outputSlot,
                 job.interpolate(),
                 job.realOnly(),
                 job.maskOnly(),
@@ -1158,7 +1167,11 @@ public final class VulkanPresenter implements AutoCloseable {
                 images.add(image.image());
             }
         }
-        images.add(realFrame.image());
+        if (realFrameSlots != null) {
+            for (VkImage2D image : realFrameSlots) {
+                images.add(image.image());
+            }
+        }
         if (backendSession != null) {
             for (long image : backendSession.imageHandles()) {
                 images.add(image);
@@ -1709,14 +1722,20 @@ public final class VulkanPresenter implements AutoCloseable {
                 histories += image.memoryBytes();
             }
         }
-        VkImage2D real = realFrame;
+        VkImage2D[] reals = realFrameSlots;
+        long realBytes = 0L;
+        if (reals != null) {
+            for (VkImage2D image : reals) {
+                realBytes += image == null ? 0L : image.memoryBytes();
+            }
+        }
         BackendSession activeSession = backendSession;
         String backendFragment = activeSession == null
                 ? ", graph 0, generated 0, composed 0"
                 : activeSession.memoryReportFragment();
         return String.format(
                 ", memory MB: world transport %d, final transport %d, real %d, history %d%s%s",
-                world >> 20, finished >> 20, real == null ? 0L : real.memoryBytes() >> 20,
+                world >> 20, finished >> 20, realBytes >> 20,
                 histories >> 20, backendFragment,
                 session.isCold() ? " (cold)" : "");
     }
@@ -1870,9 +1889,13 @@ public final class VulkanPresenter implements AutoCloseable {
             frameDump = null;
         }
         transport.destroyBuffers();
-        if (realFrame != null) {
-            realFrame.close();
-            realFrame = null;
+        if (realFrameSlots != null) {
+            for (VkImage2D image : realFrameSlots) {
+                if (image != null) {
+                    image.close();
+                }
+            }
+            realFrameSlots = null;
         }
         if (history != null) {
             for (VkImage2D image : history) {
