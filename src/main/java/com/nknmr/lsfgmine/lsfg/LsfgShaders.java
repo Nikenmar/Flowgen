@@ -36,14 +36,12 @@ public final class LsfgShaders {
     private static final int GENERATE = 256;
 
     private static final int[] ALPHA = {267, 268, 269, 270};
-    private static final int[] BETA = {275, 276, 277, 278, 279};
     private static final int[] GAMMA = {257, 259, 260, 261, 262};
     private static final int[] DELTA = {257, 263, 264, 265, 266, 258, 271, 272, 273, 274};
 
     private final byte[] mipmaps;
     private final byte[] generate;
     private final byte[][] alpha;
-    private final byte[][] beta;
     private final byte[][] gamma;
     private final byte[][] delta;
     private final boolean fp16;
@@ -52,7 +50,6 @@ public final class LsfgShaders {
             byte[] mipmaps,
             byte[] generate,
             byte[][] alpha,
-            byte[][] beta,
             byte[][] gamma,
             byte[][] delta,
             boolean fp16
@@ -60,7 +57,6 @@ public final class LsfgShaders {
         this.mipmaps = mipmaps;
         this.generate = generate;
         this.alpha = alpha;
-        this.beta = beta;
         this.gamma = gamma;
         this.delta = delta;
         this.fp16 = fp16;
@@ -87,7 +83,6 @@ public final class LsfgShaders {
                 mipmaps,
                 generate,
                 chain(resources, ALPHA, performance, fp16),
-                chain(resources, BETA, performance, fp16),
                 chain(resources, GAMMA, performance, fp16),
                 chain(resources, DELTA, performance, fp16),
                 fp16
@@ -180,10 +175,6 @@ public final class LsfgShaders {
 
     public byte[][] alpha() {
         return alpha;
-    }
-
-    public byte[][] beta() {
-        return beta;
     }
 
     public byte[][] gamma() {

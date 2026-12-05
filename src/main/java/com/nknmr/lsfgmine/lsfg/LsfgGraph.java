@@ -57,8 +57,6 @@ public final class LsfgGraph implements AutoCloseable {
     private final Mipmaps mipmaps;
     private final Alpha0[] alpha0 = new Alpha0[LEVELS];
     private final Alpha1[] alpha1 = new Alpha1[LEVELS];
-    private final Beta0 beta0;
-    private final Beta1 beta1;
     private final GeneratedFrame[] generated;
 
     private final int generatedCount;
@@ -112,9 +110,11 @@ public final class LsfgGraph implements AutoCloseable {
                 perFrame[i] = constants(i, generatedCount, invScale);
             }
 
-            // Coarsest previous flow. FirstIter is 0, so the shaders sample this rather
-            // than substituting zeros; the presenter clears it with the rest of the graph.
+            // Coarsest previous flow (FirstIter=0) and zero UI-detection mask (Beta0/Beta1 are
+            // omitted completely because LSFGMine captures the world HUD-less and reconstructs UI
+            // in CompositePass; Beta1's only output when UiThreshold >= 2.0 is all zeros).
             VkImage2D black = image(4, 4, VK_FORMAT_R8G8B8A8_UNORM);
+            VkImage2D zeroUiMask = image(4, 4, VK_FORMAT_R8_UNORM);
 
             Extent source = new Extent(sourceA.width(), sourceA.height());
             Extent flow = new Extent(
@@ -129,17 +129,15 @@ public final class LsfgGraph implements AutoCloseable {
             mipmaps = new Mipmaps(build, sourceA, sourceB);
             for (int level = 0; level < LEVELS; level++) {
                 alpha0[level] = new Alpha0(build, mipmaps.levels.get(level));
-                // Level zero is the finest, and it alone keeps three frames of history
-                // rather than two: it is the level beta reads, and the one that has to
-                // resolve the search rather than merely seed it.
-                alpha1[level] = new Alpha1(build, level == 0 ? 3 : 2, alpha0[level].images);
+                // All levels need only 2 history slots (current and previous real frame) now
+                // that Beta0's 3-frame UI detector is omitted.
+                alpha1[level] = new Alpha1(build, 2, alpha0[level].images);
             }
-            beta0 = new Beta0(build, alpha1[0].images);
-            beta1 = new Beta1(build, beta0.images);
 
             generated = new GeneratedFrame[generatedCount];
             for (int i = 0; i < generatedCount; i++) {
-                generated[i] = new GeneratedFrame(build, i, alpha1, beta1, sourceA, sourceB, outputs.get(i));
+                generated[i] = new GeneratedFrame(
+                        build, i, alpha1, zeroUiMask, sourceA, sourceB, outputs.get(i));
             }
         } catch (RuntimeException exception) {
             closeResources();
@@ -176,16 +174,11 @@ public final class LsfgGraph implements AutoCloseable {
             bound = alpha0[level].third.dispatchBatched(
                     commandBuffer, alpha0[level].quarterGroups.width(), alpha0[level].quarterGroups.height(), bound);
         }
-        // Wave 4: Alpha1 across all 7 independent levels
+        // Wave 4: Alpha1 across all 7 independent levels (Beta0/Beta1 UI detector omitted)
         LsfgPass.computeBarrier(commandBuffer);
         for (int level = LEVELS - 1; level >= 0; level--) {
             bound = alpha1[level].dispatchBatched(commandBuffer, frameIndex, bound);
         }
-
-        // Beta0 -> Beta1 confidence pyramid (sequential chain on level 0)
-        LsfgPass.computeBarrier(commandBuffer);
-        bound = beta0.dispatchBatched(commandBuffer, frameIndex, bound);
-        beta1.recordBatched(commandBuffer, bound);
     }
 
     /** Records the work for one generated frame, writing into its output image. */
@@ -312,11 +305,9 @@ public final class LsfgGraph implements AutoCloseable {
             case 1 -> mipmaps.levels.get(3);
             case 2 -> alpha0[0].images.get(0);
             case 3 -> alpha1[0].images.get(0).get(0);
-            case 4 -> beta0.images.get(0);
-            case 5 -> beta1.images.get(0);
-            case 6 -> generated[0].gamma0[0].images.get(0);
-            case 7 -> generated[0].gamma1[LEVELS - 1].image;
-            case 8 -> generated[0].delta1[generated[0].delta1.length - 1].image0;
+            case 4 -> generated[0].gamma0[0].images.get(0);
+            case 5 -> generated[0].gamma1[LEVELS - 1].image;
+            case 6 -> generated[0].delta1[generated[0].delta1.length - 1].image0;
             default -> null;
         };
     }
@@ -455,10 +446,6 @@ public final class LsfgGraph implements AutoCloseable {
             return pipelines.alpha();
         }
 
-        private LsfgPipeline[] beta() {
-            return pipelines.beta();
-        }
-
         private LsfgPipeline[] gamma() {
             return pipelines.gamma();
         }
@@ -570,86 +557,6 @@ public final class LsfgGraph implements AutoCloseable {
         private long dispatchBatched(VkCommandBuffer commandBuffer, int frameIndex, long bound) {
             return slots[Math.floorMod(frameIndex, slots.length)]
                     .dispatchBatched(commandBuffer, groups.width(), groups.height(), bound);
-        }
-    }
-
-    /** Compares the three most recent history slots of the coarsest level. */
-    private static final class Beta0 {
-        private final List<VkImage2D> images;
-        private final LsfgPass[] slots;
-        private final Extent groups;
-
-        private Beta0(Build build, List<List<VkImage2D>> history) {
-            Extent extent = new Extent(history.get(0).get(0).width(), history.get(0).get(0).height());
-            images = build.images(2, extent, VK_FORMAT_R8G8B8A8_UNORM);
-
-            int count = history.size();
-            slots = new LsfgPass[count];
-            for (int i = 0; i < count; i++) {
-                slots[i] = build.pass(new LsfgPass.Builder()
-                        .sampled(history.get(Math.floorMod(i + count - 2, count)))
-                        .sampled(history.get(Math.floorMod(i + count - 1, count)))
-                        .sampled(history.get(Math.floorMod(i, count)))
-                        .storage(images)
-                        .sampler(build.borderWhite), build.beta()[0]);
-            }
-            groups = extent.addShift(7, 3);
-        }
-
-        private long dispatchBatched(VkCommandBuffer commandBuffer, int frameIndex, long bound) {
-            return slots[Math.floorMod(frameIndex, slots.length)]
-                    .dispatchBatched(commandBuffer, groups.width(), groups.height(), bound);
-        }
-    }
-
-    /** Refines that comparison and reduces it to a six-level confidence pyramid. */
-    private static final class Beta1 {
-        private final LsfgPass[] passes = new LsfgPass[4];
-        private final List<VkImage2D> images;
-        private final Extent groups;
-        private final Extent reduceGroups;
-
-        private Beta1(Build build, List<VkImage2D> source) {
-            Extent extent = new Extent(source.get(0).width(), source.get(0).height());
-            List<VkImage2D> temporary0 = build.images(2, extent, VK_FORMAT_R8G8B8A8_UNORM);
-            List<VkImage2D> temporary1 = build.images(2, extent, VK_FORMAT_R8G8B8A8_UNORM);
-
-            images = new ArrayList<>(6);
-            for (int level = 0; level < 6; level++) {
-                images.add(build.image(extent.shift(level), VK_FORMAT_R8_UNORM));
-            }
-
-            passes[0] = build.pass(new LsfgPass.Builder()
-                    .sampled(source)
-                    .storage(temporary0)
-                    .sampler(build.borderBlack), build.beta()[1]);
-            passes[1] = build.pass(new LsfgPass.Builder()
-                    .sampled(temporary0)
-                    .storage(temporary1)
-                    .sampler(build.borderBlack), build.beta()[2]);
-            passes[2] = build.pass(new LsfgPass.Builder()
-                    .sampled(temporary1)
-                    .storage(temporary0)
-                    .sampler(build.borderBlack), build.beta()[3]);
-            passes[3] = build.pass(new LsfgPass.Builder()
-                    .sampled(temporary0)
-                    .storage(images)
-                    .sampler(build.borderBlack)
-                    .buffer(build.shared), build.beta()[4]);
-
-            groups = extent.addShift(7, 3);
-            reduceGroups = extent.addShift(31, 5);
-        }
-
-        private void recordBatched(VkCommandBuffer commandBuffer, long bound) {
-            LsfgPass.computeBarrier(commandBuffer);
-            bound = passes[0].dispatchBatched(commandBuffer, groups.width(), groups.height(), bound);
-            LsfgPass.computeBarrier(commandBuffer);
-            bound = passes[1].dispatchBatched(commandBuffer, groups.width(), groups.height(), bound);
-            LsfgPass.computeBarrier(commandBuffer);
-            bound = passes[2].dispatchBatched(commandBuffer, groups.width(), groups.height(), bound);
-            LsfgPass.computeBarrier(commandBuffer);
-            passes[3].dispatchBatched(commandBuffer, reduceGroups.width(), reduceGroups.height(), bound);
         }
     }
 
@@ -887,7 +794,7 @@ public final class LsfgGraph implements AutoCloseable {
         private final Delta1[] delta1 = new Delta1[LEVELS - DELTA_FIRST_LEVEL];
         private final Generate generate;
 
-        private GeneratedFrame(Build build, int frame, Alpha1[] history, Beta1 confidence,
+        private GeneratedFrame(Build build, int frame, Alpha1[] history, VkImage2D zeroUiMask,
                                VkImage2D sourceA, VkImage2D sourceB, VkImage2D output) {
             for (int level = 0; level < LEVELS; level++) {
                 // Levels are walked coarse to fine, and the history is indexed the other
@@ -901,7 +808,7 @@ public final class LsfgGraph implements AutoCloseable {
                         frame,
                         gamma0[level].images,
                         previousFlow,
-                        confidence.images.get(level == 0 ? 5 : LEVELS - 1 - level)
+                        zeroUiMask
                 );
 
                 if (level < DELTA_FIRST_LEVEL) {
@@ -919,7 +826,7 @@ public final class LsfgGraph implements AutoCloseable {
                         delta0[deltaIndex].images0,
                         delta0[deltaIndex].images1,
                         previousDelta0,
-                        confidence.images.get(LEVELS - 1 - level),
+                        zeroUiMask,
                         previousDelta1
                 );
             }

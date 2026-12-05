@@ -35,10 +35,6 @@ public final class LsfgPipelines implements AutoCloseable {
     private static final LsfgPipeline.Layout[] QUALITY_ALPHA = {
             layout(1, 2, 0, 1), layout(2, 2, 0, 1), layout(2, 4, 0, 1), layout(4, 4, 0, 1)
     };
-    private static final LsfgPipeline.Layout[] QUALITY_BETA = {
-            layout(12, 2, 0, 1), layout(2, 2, 0, 1), layout(2, 2, 0, 1), layout(2, 2, 0, 1),
-            layout(2, 6, 1, 1)
-    };
     private static final LsfgPipeline.Layout[] QUALITY_GAMMA = {
             layout(9, 3, 1, 2), layout(3, 4, 0, 1), layout(4, 4, 0, 1), layout(4, 4, 0, 1),
             layout(6, 1, 1, 2)
@@ -51,10 +47,6 @@ public final class LsfgPipelines implements AutoCloseable {
 
     private static final LsfgPipeline.Layout[] PERFORMANCE_ALPHA = {
             layout(1, 1, 0, 1), layout(1, 1, 0, 1), layout(1, 2, 0, 1), layout(2, 2, 0, 1)
-    };
-    private static final LsfgPipeline.Layout[] PERFORMANCE_BETA = {
-            layout(6, 2, 0, 1), layout(2, 2, 0, 1), layout(2, 2, 0, 1), layout(2, 2, 0, 1),
-            layout(2, 6, 1, 1)
     };
     private static final LsfgPipeline.Layout[] PERFORMANCE_GAMMA = {
             layout(5, 3, 1, 2), layout(3, 2, 0, 1), layout(2, 2, 0, 1), layout(2, 2, 0, 1),
@@ -70,7 +62,6 @@ public final class LsfgPipelines implements AutoCloseable {
     private final LsfgPipeline mipmaps;
     private final LsfgPipeline generate;
     private final LsfgPipeline[] alpha;
-    private final LsfgPipeline[] beta;
     private final LsfgPipeline[] gamma;
     private final LsfgPipeline[] delta;
 
@@ -84,7 +75,6 @@ public final class LsfgPipelines implements AutoCloseable {
             mipmaps = add(context, shaders.mipmaps(), MIPMAPS);
             generate = add(context, shaders.generate(), GENERATE);
             alpha = chain(context, shaders.alpha(), performance ? PERFORMANCE_ALPHA : QUALITY_ALPHA);
-            beta = chain(context, shaders.beta(), performance ? PERFORMANCE_BETA : QUALITY_BETA);
             gamma = chain(context, shaders.gamma(), performance ? PERFORMANCE_GAMMA : QUALITY_GAMMA);
             delta = chain(context, shaders.delta(), performance ? PERFORMANCE_DELTA : QUALITY_DELTA);
         } catch (RuntimeException exception) {
@@ -161,10 +151,6 @@ public final class LsfgPipelines implements AutoCloseable {
 
     public LsfgPipeline[] alpha() {
         return alpha;
-    }
-
-    public LsfgPipeline[] beta() {
-        return beta;
     }
 
     public LsfgPipeline[] gamma() {
