@@ -37,6 +37,16 @@ public interface BackendSession extends AutoCloseable {
     /** Records compute and UI composite work for one interpolated frame into {@code commandBuffer}. */
     void recordFrame(MemoryStack stack, VkCommandBuffer commandBuffer, FrameInputs inputs);
 
+    /** Records compute and UI composite work with optional per-stage GPU timestamp callbacks. */
+    default void recordFrame(
+            MemoryStack stack,
+            VkCommandBuffer commandBuffer,
+            FrameInputs inputs,
+            StageTimers timers
+    ) {
+        recordFrame(stack, commandBuffer, inputs);
+    }
+
     /** Selects the source image to blit into the swapchain for one step in the present batch. */
     VkImage2D selectOutput(
             MemoryStack stack,

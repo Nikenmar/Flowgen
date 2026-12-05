@@ -10,7 +10,9 @@
 package com.nknmr.lsfgmine.present;
 
 import com.nknmr.lsfgmine.LSFGMine;
+import com.nknmr.lsfgmine.backend.StageTimers;
 import com.nknmr.lsfgmine.config.LsfgConfig;
+import com.nknmr.lsfgmine.core.PacingStats;
 import com.nknmr.lsfgmine.core.SoftwarePacer;
 import com.nknmr.lsfgmine.vulkan.NvLowLatency;
 import com.nknmr.lsfgmine.vulkan.TimelineSemaphore;
@@ -128,6 +130,7 @@ final class PresentThread implements AutoCloseable {
     private volatile PresentJob prefetchedJob;
     private long prefetchedValue;
     private final SoftwarePacer softwarePacer = new SoftwarePacer();
+    private final PacingStats pacingStats = new PacingStats();
     private int consecutiveSuboptimal;
     /** Frames shown and rendered strictly inside interpolated batches in the current report second. */
     private long windowGenShown;
@@ -148,11 +151,13 @@ final class PresentThread implements AutoCloseable {
      * and that one finished long ago.
      */
     private static final int COMPUTE_BUFFERS = 2;
+    private static final int TIMESTAMPS_PER_BUFFER = 5;
     private final VkCommandBuffer[] computeCommandBuffers = new VkCommandBuffer[COMPUTE_BUFFERS];
-    /** Two device timestamps around the interpolation, or zero when it has no counter. */
+    /** Five device timestamps across copies, shared, generated, and composite stages. */
     private long queryPool;
     private double timestampPeriod;
     private final boolean[] queryPending = new boolean[COMPUTE_BUFFERS];
+    private final boolean[] queryInterpolated = new boolean[COMPUTE_BUFFERS];
     private long graphNanosTotal;
     private int graphSamples;
     private long graphNanosWorst;
@@ -359,9 +364,11 @@ final class PresentThread implements AutoCloseable {
     /** Clears pending GPU timestamp queries and pacing anchor after an in-place graph rebuild. */
     void resetTimersForGraphChange() {
         java.util.Arrays.fill(queryPending, false);
+        java.util.Arrays.fill(queryInterpolated, false);
         windowGenShown = 0L;
         windowGenRendered = 0L;
         softwarePacer.reset();
+        pacingStats.reset();
     }
 
     private void markSwapchainOutOfDate(String reason) {
@@ -373,23 +380,25 @@ final class PresentThread implements AutoCloseable {
     }
 
     private void run() {
-        try {
+        try (ThreadBoost ignored = ThreadBoost.enterCurrentThread()) {
             try {
-                initialise();
+                try {
+                    initialise();
+                } finally {
+                    initialised = true;
+                }
+                loop();
+            } catch (Throwable throwable) {
+                fail(throwable);
+                drainCommittedJob();
             } finally {
-                initialised = true;
+                accepting = false;
+                ready = false;
+                wakeSlotWaiter();
+                waitForClaimResolution();
+                drainCommittedJob();
+                destroyVulkanState();
             }
-            loop();
-        } catch (Throwable throwable) {
-            fail(throwable);
-            drainCommittedJob();
-        } finally {
-            accepting = false;
-            ready = false;
-            wakeSlotWaiter();
-            waitForClaimResolution();
-            drainCommittedJob();
-            destroyVulkanState();
         }
     }
 
@@ -587,6 +596,7 @@ final class PresentThread implements AutoCloseable {
         slotLastPresentValue[0] = 0L;
         slotLastPresentValue[1] = 0L;
         softwarePacer.reset();
+        pacingStats.reset();
         owner.noteSwapchainRebuild();
 
         boolean superseded = targetVsync != wantedVsync
@@ -642,6 +652,7 @@ final class PresentThread implements AutoCloseable {
         slotLastPresentValue[0] = 0L;
         slotLastPresentValue[1] = 0L;
         softwarePacer.reset();
+        pacingStats.reset();
         return true;
     }
 
@@ -733,23 +744,48 @@ final class PresentThread implements AutoCloseable {
                     .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
                     .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
             VkUtil.check(vkBeginCommandBuffer(computeCommandBuffer, begin), "vkBeginCommandBuffer");
-            final int base = index * 3;
+            final int base = index * TIMESTAMPS_PER_BUFFER;
+            final boolean[] stageWritten = new boolean[2];
             if (queryPool != 0L) {
                 readGraphTime(stack, index);
-                vkCmdResetQueryPool(computeCommandBuffer, queryPool, base, 3);
+                vkCmdResetQueryPool(computeCommandBuffer, queryPool, base, TIMESTAMPS_PER_BUFFER);
                 vkCmdWriteTimestamp(computeCommandBuffer,
                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool, base);
             }
+            StageTimers stageTimers = queryPool == 0L ? StageTimers.NONE : new StageTimers() {
+                @Override
+                public void afterShared(VkCommandBuffer buffer) {
+                    vkCmdWriteTimestamp(
+                            buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, base + 2);
+                    stageWritten[0] = true;
+                }
+
+                @Override
+                public void afterGenerated(VkCommandBuffer buffer) {
+                    vkCmdWriteTimestamp(
+                            buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, base + 3);
+                    stageWritten[1] = true;
+                }
+            };
             owner.recordCompute(stack, computeCommandBuffer, job, buffer -> {
                 if (queryPool != 0L) {
                     vkCmdWriteTimestamp(
                             buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, base + 1);
                 }
-            });
+            }, stageTimers);
             if (queryPool != 0L) {
+                if (!stageWritten[0]) {
+                    vkCmdWriteTimestamp(computeCommandBuffer,
+                            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, base + 2);
+                }
+                if (!stageWritten[1]) {
+                    vkCmdWriteTimestamp(computeCommandBuffer,
+                            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, base + 3);
+                }
                 vkCmdWriteTimestamp(computeCommandBuffer,
-                        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, base + 2);
+                        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, base + 4);
                 queryPending[index] = true;
+                queryInterpolated[index] = stageWritten[0] && stageWritten[1];
             }
             VkUtil.check(vkEndCommandBuffer(computeCommandBuffer), "vkEndCommandBuffer");
 
@@ -872,6 +908,9 @@ final class PresentThread implements AutoCloseable {
             }
             long syncNanos = System.nanoTime() - batchStartedAt;
             FrameMetrics.time("pace_gpu_sync", syncNanos);
+            if (LsfgConfig.debugMetrics()) {
+                pacingStats.recordGpuSync(syncNanos);
+            }
             if (stopping) {
                 return;
             }
@@ -885,6 +924,9 @@ final class PresentThread implements AutoCloseable {
                     startedAt, periodNanos, stepNanos, outputs, cell.get() != null);
             base = timing.baseNanos();
             pacedStep = timing.stepNanos();
+            if (LsfgConfig.debugMetrics()) {
+                pacingStats.recordGridPhase(timing.phaseNanos());
+            }
         } else {
             softwarePacer.reset();
             long lead = Math.max(1L, stepNanos / 4L);
@@ -1003,16 +1045,28 @@ final class PresentThread implements AutoCloseable {
      * a 5.66 ms step.
      */
     private void waitUntil(long deadline, long stepNanos, PresentJob current, boolean allowPrefetch) {
-        long margin = Math.min(SPIN_MARGIN_NANOS, Math.max(1L, stepNanos / 3L));
+        long enteredAt = System.nanoTime();
+        boolean waitedForFuture = deadline > enteredAt;
+        // Cover Windows' 1 ms timer overshoot (~1.2-2.0 ms) even at 4x (~3.6 ms steps), where
+        // stepNanos / 3 (1.2 ms) let parkNanos overshoot p95 by ~0.5 ms and spike >1 ms.
+        long margin = Math.min(SPIN_MARGIN_NANOS, Math.max(1L, (stepNanos * 55L) / 100L));
         for (;;) {
-            long remaining = deadline - System.nanoTime();
+            long now = System.nanoTime();
+            long remaining = deadline - now;
             if (remaining <= 0L || stopping) {
+                if (waitedForFuture && !stopping && currentBatchGenerating && LsfgConfig.debugMetrics()) {
+                    pacingStats.recordWakeOvershoot(now - deadline);
+                }
                 return;
             }
             if (allowPrefetch && prefetchedJob == null && remaining > PREFETCH_GUARD_NANOS) {
                 tryPrefetchNext(current);
-                remaining = deadline - System.nanoTime();
+                now = System.nanoTime();
+                remaining = deadline - now;
                 if (remaining <= 0L || stopping) {
+                    if (waitedForFuture && !stopping && currentBatchGenerating && LsfgConfig.debugMetrics()) {
+                        pacingStats.recordWakeOvershoot(now - deadline);
+                    }
                     return;
                 }
             }
@@ -1030,10 +1084,12 @@ final class PresentThread implements AutoCloseable {
         if (!waitForFrame(frame)) {
             return false;
         }
-        FrameMetrics.time("present_fence_cpu", System.nanoTime() - fenceStarted);
+        long fenceTook = System.nanoTime() - fenceStarted;
+        FrameMetrics.time("present_fence_cpu", fenceTook);
         long acquireStarted = System.nanoTime();
         int imageIndex = acquire(frame);
-        FrameMetrics.time("acquire_cpu", System.nanoTime() - acquireStarted);
+        long acquireTook = System.nanoTime() - acquireStarted;
+        FrameMetrics.time("acquire_cpu", acquireTook);
         if (imageIndex < 0) {
             return false;
         }
@@ -1083,7 +1139,9 @@ final class PresentThread implements AutoCloseable {
         boolean isReal = step == totalSteps - 1;
         long presentId = job.presentId() == 0L ? 0L
                 : (isReal ? job.presentId() : Reflex.generatedId(job.presentId(), step));
-        boolean shown = present(imageIndex, frame.renderFinished(), presentId, !isReal);
+        boolean shown = present(
+                imageIndex, frame.renderFinished(), presentId, !isReal,
+                step == 0, job.capturedAtNanos(), isReal, acquireTook, fenceTook);
         owner.finishFrameDumpIfReady();
         return shown;
     }
@@ -1184,7 +1242,7 @@ final class PresentThread implements AutoCloseable {
     }
 
     private boolean present(int imageIndex, long semaphore) {
-        return present(imageIndex, semaphore, 0L, false);
+        return present(imageIndex, semaphore, 0L, false, false, 0L, true, 0L, 0L);
     }
 
     /**
@@ -1195,7 +1253,10 @@ final class PresentThread implements AutoCloseable {
      * not a frame the game rendered, and letting Reflex take it for one would have the
      * driver pacing the game against a cadence the game is not producing.
      */
-    private boolean present(int imageIndex, long semaphore, long presentId, boolean generated) {
+    private boolean present(
+            int imageIndex, long semaphore, long presentId, boolean generated,
+            boolean firstInBatch, long capturedAtNanos, boolean isReal,
+            long acquireTook, long fenceTook) {
         Reflex reflex = owner.reflex();
         if (reflex != null && presentId != 0L) {
             reflex.mark(presentId, generated
@@ -1236,6 +1297,15 @@ final class PresentThread implements AutoCloseable {
             long interval = now - lastPresentNanos;
             jitterMin = Math.min(jitterMin, interval);
             jitterMax = Math.max(jitterMax, interval);
+            if (currentBatchGenerating && LsfgConfig.debugMetrics()) {
+                pacingStats.recordPresentInterval(interval, firstInBatch);
+            }
+        }
+        if (currentBatchGenerating && LsfgConfig.debugMetrics()) {
+            pacingStats.recordDriverCpu(presentTook, acquireTook, fenceTook);
+            if (capturedAtNanos > 0L && (firstInBatch || isReal)) {
+                pacingStats.recordLatency(now - capturedAtNanos, isReal);
+            }
         }
         lastPresentNanos = now;
         FrameMetrics.count(generated ? "generated_presents" : "real_presents");
@@ -1348,6 +1418,7 @@ final class PresentThread implements AutoCloseable {
         // diagnostics on reports the second that follows rather than everything since start.
         String graphTime = graphTimeReport();
         String drops = dropReport();
+        String telemetry = pacingStats.formatAndReset();
         if (LsfgConfig.debugMetrics()) {
             LSFGMine.LOGGER.info(
                     "Present pacing: shown={}, rendered={}, multiplier={}, step={} ms, jitter={} ms, "
@@ -1362,6 +1433,9 @@ final class PresentThread implements AutoCloseable {
                     swapchain.width(), swapchain.height(), lastTimestep,
                     graphTime + drops + context.memoryReport() + owner.memoryGroups()
             );
+            if (!telemetry.isEmpty()) {
+                LSFGMine.LOGGER.info("Telemetry: {}", telemetry);
+            }
         }
         shownAtReport = shown;
         renderedAtReport = rendered;
@@ -1497,7 +1571,7 @@ final class PresentThread implements AutoCloseable {
                     org.lwjgl.vulkan.VkQueryPoolCreateInfo.calloc(stack)
                             .sType(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO)
                             .queryType(VK_QUERY_TYPE_TIMESTAMP)
-                            .queryCount(3 * COMPUTE_BUFFERS);
+                            .queryCount(TIMESTAMPS_PER_BUFFER * COMPUTE_BUFFERS);
             long[] pool = new long[1];
             if (vkCreateQueryPool(context.device(), info, null, pool) == 0) {
                 queryPool = pool[0];
@@ -1511,25 +1585,26 @@ final class PresentThread implements AutoCloseable {
             return;
         }
         queryPending[index] = false;
-        java.nio.LongBuffer results = stack.mallocLong(3);
+        boolean interpolated = queryInterpolated[index];
+        queryInterpolated[index] = false;
+        java.nio.LongBuffer results = stack.mallocLong(TIMESTAMPS_PER_BUFFER);
         int status = vkGetQueryPoolResults(
-                context.device(), queryPool, index * 3, 3, results, Long.BYTES,
-                VK_QUERY_RESULT_64_BIT);
+                context.device(), queryPool, index * TIMESTAMPS_PER_BUFFER, TIMESTAMPS_PER_BUFFER,
+                results, Long.BYTES, VK_QUERY_RESULT_64_BIT);
         if (status != 0) {
             return;
         }
-        long ticks = results.get(2) - results.get(0);
+        long ticks = results.get(4) - results.get(0);
         if (ticks <= 0L) {
             return;
         }
-        // The middle tick separates moving the two captured screens into images from the
-        // interpolation itself. They share a command buffer, so one bracket around both was
-        // read all evening as the cost of the graph. Also, results[2] - results[1] is
-        // BOTTOM_OF_PIPE -> BOTTOM_OF_PIPE, free of pre-submit queue inflation before tick 0.
-        long copyTicks = Math.max(0L, results.get(1) - results.get(0));
-        long graphOnlyTicks = Math.max(0L, results.get(2) - results.get(1));
-        long copyNanos = (long) (copyTicks * timestampPeriod);
-        long graphOnlyNanos = (long) (graphOnlyTicks * timestampPeriod);
+        // Timestamps: [0]=start, [1]=afterCopies, [2]=afterShared, [3]=afterGenerated, [4]=afterComposite.
+        // results[4] - results[1] is BOTTOM_OF_PIPE -> BOTTOM_OF_PIPE, free of pre-submit inflation.
+        long copyNanos = (long) (Math.max(0L, results.get(1) - results.get(0)) * timestampPeriod);
+        long sharedNanos = (long) (Math.max(0L, results.get(2) - results.get(1)) * timestampPeriod);
+        long generatedNanos = (long) (Math.max(0L, results.get(3) - results.get(2)) * timestampPeriod);
+        long compositeNanos = (long) (Math.max(0L, results.get(4) - results.get(3)) * timestampPeriod);
+        long graphOnlyNanos = (long) (Math.max(0L, results.get(4) - results.get(1)) * timestampPeriod);
         copyNanosTotal += copyNanos;
         long nanos = (long) (ticks * timestampPeriod);
         // The engagement policy needs this, not the wall time this thread spends waiting.
@@ -1537,6 +1612,14 @@ final class PresentThread implements AutoCloseable {
         // the interpolation.
         owner.noteGraphCost(graphOnlyNanos > 0L ? graphOnlyNanos : nanos);
         FrameMetrics.time("copies_gpu", copyNanos);
+        if (interpolated) {
+            FrameMetrics.time("shared_gpu", sharedNanos);
+            FrameMetrics.time("generated_gpu", generatedNanos);
+            FrameMetrics.time("composite_gpu", compositeNanos);
+            if (LsfgConfig.debugMetrics()) {
+                pacingStats.recordGpuStages(copyNanos, sharedNanos, generatedNanos, compositeNanos);
+            }
+        }
         FrameMetrics.time("graph_only_gpu", graphOnlyNanos);
         FrameMetrics.time("compute_total_gpu", nanos);
         graphNanosTotal += nanos;

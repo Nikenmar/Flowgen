@@ -18,6 +18,7 @@ import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDescriptorBufferInfo;
 import org.lwjgl.vulkan.VkDescriptorImageInfo;
 import org.lwjgl.vulkan.VkImageMemoryBarrier;
+import org.lwjgl.vulkan.VkMemoryBarrier;
 import org.lwjgl.vulkan.VkWriteDescriptorSet;
 
 import java.util.ArrayList;
@@ -35,6 +36,7 @@ import static org.lwjgl.vulkan.VK10.VK_PIPELINE_BIND_POINT_COMPUTE;
 import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 import static org.lwjgl.vulkan.VK10.VK_QUEUE_FAMILY_IGNORED;
 import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 import static org.lwjgl.vulkan.VK10.VK_WHOLE_SIZE;
 import static org.lwjgl.vulkan.VK10.vkCmdBindDescriptorSets;
@@ -64,6 +66,55 @@ public final class LsfgPass {
         this.descriptorSet = descriptorSet;
         this.readImages = readImages;
         this.writtenImages = writtenImages;
+    }
+
+    /**
+     * Emits a single compute-to-compute memory barrier covering every image in
+     * {@code VK_IMAGE_LAYOUT_GENERAL}. Safe because all graph intermediates stay in
+     * {@code GENERAL} without layout transitions between compute passes.
+     */
+    public static void computeBarrier(VkCommandBuffer commandBuffer) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkMemoryBarrier.Buffer barrier = VkMemoryBarrier.calloc(1, stack);
+            barrier.get(0)
+                    .sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER)
+                    .srcAccessMask(VK_ACCESS_SHADER_WRITE_BIT)
+                    .dstAccessMask(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+            vkCmdPipelineBarrier(
+                    commandBuffer,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0,
+                    barrier,
+                    null,
+                    null
+            );
+        }
+    }
+
+    /**
+     * Binds the pipeline (only when it differs from {@code boundPipeline}) and descriptor set,
+     * then dispatches without issuing a barrier. Callers place {@link #computeBarrier} once
+     * before each wave of mutually independent passes.
+     */
+    public long dispatchBatched(
+            VkCommandBuffer commandBuffer, int groupsX, int groupsY, long boundPipeline) {
+        long handle = pipeline.pipeline();
+        if (handle != boundPipeline) {
+            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, handle);
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            vkCmdBindDescriptorSets(
+                    commandBuffer,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    pipeline.pipelineLayout(),
+                    0,
+                    stack.longs(descriptorSet),
+                    null
+            );
+        }
+        vkCmdDispatch(commandBuffer, Math.max(1, groupsX), Math.max(1, groupsY), 1);
+        return handle;
     }
 
     /** Records the barriers, binds everything and dispatches {@code groupsX} x {@code groupsY}. */

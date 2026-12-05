@@ -13,6 +13,7 @@ import com.nknmr.lsfgmine.LSFGMine;
 import com.nknmr.lsfgmine.backend.BackendSession;
 import com.nknmr.lsfgmine.backend.FrameInputs;
 import com.nknmr.lsfgmine.backend.OutputSelection;
+import com.nknmr.lsfgmine.backend.StageTimers;
 import com.nknmr.lsfgmine.core.SessionController;
 import com.nknmr.lsfgmine.lsfg.CompositePass;
 import com.nknmr.lsfgmine.lsfg.LsfgGraph;
@@ -99,19 +100,17 @@ final class LsfgBackendSession implements BackendSession {
             for (int slot = 0; slot < OUTPUT_SLOTS; slot++) {
                 VkImage2D[] slotImages = composedSlots.get(slot);
                 for (int parity = 0; parity < history.length; parity++) {
-                    for (int i = 0; i < generatedFrames; i++) {
-                        composites.add(CompositePass.bind(
-                                context, builtGraph.pool(), compositePipeline,
-                                generatedOutputs.get(i), realFrames[slot],
-                                history[parity], slotImages[i]));
-                    }
+                    composites.add(CompositePass.bindMulti(
+                            context, builtGraph.pool(), compositePipeline,
+                            generatedOutputs, realFrames[slot],
+                            history[parity], slotImages));
                 }
             }
             if (maskCompositePipeline != null) {
                 for (int slot = 0; slot < OUTPUT_SLOTS; slot++) {
                     VkImage2D maskOut = composedSlots.get(slot)[0];
                     for (int parity = 0; parity < history.length; parity++) {
-                        maskComposites.add(CompositePass.bind(
+                        maskComposites.add(CompositePass.bindMask(
                                 context, builtGraph.pool(), maskCompositePipeline,
                                 generatedOutputs.get(0), realFrames[slot],
                                 history[parity], maskOut));
@@ -190,6 +189,16 @@ final class LsfgBackendSession implements BackendSession {
 
     @Override
     public void recordFrame(MemoryStack stack, VkCommandBuffer commandBuffer, FrameInputs inputs) {
+        recordFrame(stack, commandBuffer, inputs, StageTimers.NONE);
+    }
+
+    @Override
+    public void recordFrame(
+            MemoryStack stack,
+            VkCommandBuffer commandBuffer,
+            FrameInputs inputs,
+            StageTimers timers
+    ) {
         int slot = inputs.outputSlot() & 1;
         VkImage2D[] slotComposed = composedSlots.get(slot);
         if (slotComposed.length > 0) {
@@ -248,13 +257,16 @@ final class LsfgBackendSession implements BackendSession {
         for (int i = 0; i < wanted && i < timesteps.length; i++) {
             graph.setTimestep(i, timesteps[i]);
         }
+        StageTimers stageTimers = timers == null ? StageTimers.NONE : timers;
         FrameMetrics.count("shared_stages");
         graph.recordShared(commandBuffer, inputs.frameSequence());
+        stageTimers.afterShared(commandBuffer);
 
         int parity = inputs.historyIndex();
         if (inputs.maskOnly() && !maskComposites.isEmpty()) {
             FrameMetrics.count("generated_stages");
             graph.recordGenerated(commandBuffer, inputs.frameSequence(), 0);
+            stageTimers.afterGenerated(commandBuffer);
             maskComposites.get(slot * 2 + parity).record(commandBuffer, inputs.compositeStrength());
             generalBarrier(
                     stack, commandBuffer, slotComposed[0].image(),
@@ -262,12 +274,14 @@ final class LsfgBackendSession implements BackendSession {
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             return;
         }
-        int compositeBase = (slot * 2 + parity) * generatedOutputs.size();
-        for (int i = 0; i < wanted; i++) {
-            FrameMetrics.count("generated_stages");
-            graph.recordGenerated(commandBuffer, inputs.frameSequence(), i);
-            composites.get(compositeBase + i)
-                    .record(commandBuffer, inputs.compositeStrength());
+        if (wanted > 0) {
+            FrameMetrics.add("generated_stages", wanted);
+            graph.recordAllGenerated(commandBuffer, inputs.frameSequence(), wanted);
+        }
+        stageTimers.afterGenerated(commandBuffer);
+        if (wanted > 0) {
+            composites.get(slot * 2 + parity)
+                    .record(commandBuffer, inputs.compositeStrength(), wanted);
         }
         if (wanted > 0) {
             VkImageMemoryBarrier.Buffer outputBarriers =

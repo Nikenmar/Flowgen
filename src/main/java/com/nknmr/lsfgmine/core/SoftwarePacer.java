@@ -25,8 +25,12 @@ public final class SoftwarePacer {
     private static final long PULL_STEP_MAX_DIV = 12L;
     private static final long LATE_STEP_MAX_DIV = 10L;
 
-    /** Planned start timestamp (step 0) and per-step spacing (steps 1..outputs-1) for one batch. */
-    public record BatchTiming(long baseNanos, long stepNanos) {
+    /**
+     * Planned start timestamp (step 0), per-step spacing (steps 1..outputs-1), and raw grid phase
+     * ({@code readyAtNanos - prevGridBaseNanos}: negative = early lead, positive = late overshoot,
+     * zero = first batch after reset) for one batch.
+     */
+    public record BatchTiming(long baseNanos, long stepNanos, long phaseNanos) {
     }
 
     private long nextGridBaseNanos;
@@ -59,11 +63,13 @@ public final class SoftwarePacer {
 
         long base;
         long pacedStep;
+        long phaseNanos = 0L;
         if (nextGridBaseNanos == 0L || readyAtNanos - nextGridBaseNanos > safePeriod) {
             base = readyAtNanos;
             pacedStep = safeStep;
         } else if (readyAtNanos <= nextGridBaseNanos) {
             long lead = nextGridBaseNanos - readyAtNanos;
+            phaseNanos = -lead;
             long maxLead = safeStep + safeStep / 4L;
             long clampedLead = Math.min(lead, maxLead);
             // Only pull the schedule faster when another rendered frame is already waiting in
@@ -87,6 +93,7 @@ public final class SoftwarePacer {
             // only mildly when the queue is pressing, avoiding the 9 ms / 2 ms sawtooth collapse.
             base = readyAtNanos;
             long overshoot = readyAtNanos - nextGridBaseNanos;
+            phaseNanos = overshoot;
             if (queuePressing) {
                 long maxTrim = safeStep / LATE_STEP_MAX_DIV;
                 long trim = Math.min(overshoot / (2L * safeOutputs), maxTrim);
@@ -100,6 +107,6 @@ public final class SoftwarePacer {
         // clock after vkQueuePresentKHR, so present-call CPU overhead never accumulates into a
         // downward FPS drift spiral.
         nextGridBaseNanos = base + (long) safeOutputs * pacedStep;
-        return new BatchTiming(base, pacedStep);
+        return new BatchTiming(base, pacedStep, phaseNanos);
     }
 }

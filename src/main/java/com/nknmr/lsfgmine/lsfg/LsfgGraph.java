@@ -149,23 +149,129 @@ public final class LsfgGraph implements AutoCloseable {
 
     /**
      * Records the work shared by every frame generated from this pair of sources.
+     * <p>
+     * All seven pyramid levels of {@code Alpha0}/{@code Alpha1} read disjoint mip levels and
+     * write disjoint outputs, so they are dispatched in four lockstep waves (one barrier and
+     * one pipeline bind per stage across all 7 levels) instead of 28 sequential barriers.
      *
      * @param frameIndex the running count of real frames, which selects the history slot
      */
     public void recordShared(VkCommandBuffer commandBuffer, int frameIndex) {
-        mipmaps.record(commandBuffer, frameIndex);
-        // Coarsest level first: each level's search is seeded by the one above it.
+        LsfgPass.computeBarrier(commandBuffer);
+        long bound = mipmaps.dispatchBatched(commandBuffer, frameIndex, 0L);
+
+        // Wave 1..3: Alpha0 across all 7 independent mip levels in lockstep
+        LsfgPass.computeBarrier(commandBuffer);
         for (int level = LEVELS - 1; level >= 0; level--) {
-            alpha0[level].record(commandBuffer);
-            alpha1[level].record(commandBuffer, frameIndex);
+            bound = alpha0[level].first.dispatchBatched(
+                    commandBuffer, alpha0[level].halfGroups.width(), alpha0[level].halfGroups.height(), bound);
         }
-        beta0.record(commandBuffer, frameIndex);
-        beta1.record(commandBuffer);
+        LsfgPass.computeBarrier(commandBuffer);
+        for (int level = LEVELS - 1; level >= 0; level--) {
+            bound = alpha0[level].second.dispatchBatched(
+                    commandBuffer, alpha0[level].halfGroups.width(), alpha0[level].halfGroups.height(), bound);
+        }
+        LsfgPass.computeBarrier(commandBuffer);
+        for (int level = LEVELS - 1; level >= 0; level--) {
+            bound = alpha0[level].third.dispatchBatched(
+                    commandBuffer, alpha0[level].quarterGroups.width(), alpha0[level].quarterGroups.height(), bound);
+        }
+        // Wave 4: Alpha1 across all 7 independent levels
+        LsfgPass.computeBarrier(commandBuffer);
+        for (int level = LEVELS - 1; level >= 0; level--) {
+            bound = alpha1[level].dispatchBatched(commandBuffer, frameIndex, bound);
+        }
+
+        // Beta0 -> Beta1 confidence pyramid (sequential chain on level 0)
+        LsfgPass.computeBarrier(commandBuffer);
+        bound = beta0.dispatchBatched(commandBuffer, frameIndex, bound);
+        beta1.recordBatched(commandBuffer, bound);
     }
 
     /** Records the work for one generated frame, writing into its output image. */
     public void recordGenerated(VkCommandBuffer commandBuffer, int frameIndex, int generatedIndex) {
-        generated[generatedIndex].record(commandBuffer, frameIndex);
+        recordGeneratedRange(commandBuffer, frameIndex, generatedIndex, 1);
+    }
+
+    /**
+     * Records all {@code count} generated frames in lockstep across pyramid levels and
+     * independent Gamma/Delta branches.
+     * <p>
+     * Each generated frame owns completely disjoint intermediate images, and at every level
+     * {@code >= DELTA_FIRST_LEVEL} {@code Gamma0}, {@code Delta0.slots0}, and {@code Delta0.slots1}
+     * read only {@code level - 1}, while {@code Gamma1[0..3]} and {@code Delta1[0..3]} are
+     * mutually disjoint. Merging waves cuts barriers from {@code 66 * count} down to 48 total
+     * regardless of multiplier and keeps GPU SMs saturated on coarse pyramid levels.
+     */
+    public void recordAllGenerated(VkCommandBuffer commandBuffer, int frameIndex, int count) {
+        int clamped = Math.min(count, generated.length);
+        if (clamped <= 0) {
+            return;
+        }
+        recordGeneratedRange(commandBuffer, frameIndex, 0, clamped);
+    }
+
+    private void recordGeneratedRange(
+            VkCommandBuffer commandBuffer, int frameIndex, int from, int count) {
+        int end = from + count;
+        long bound = 0L;
+        for (int level = 0; level < LEVELS; level++) {
+            if (level < DELTA_FIRST_LEVEL) {
+                LsfgPass.computeBarrier(commandBuffer);
+                for (int f = from; f < end; f++) {
+                    bound = generated[f].gamma0[level].dispatchBatched(commandBuffer, frameIndex, bound);
+                }
+                for (int p = 0; p < 4; p++) {
+                    LsfgPass.computeBarrier(commandBuffer);
+                    for (int f = from; f < end; f++) {
+                        Gamma1 g1 = generated[f].gamma1[level];
+                        bound = g1.passes[p].dispatchBatched(
+                                commandBuffer, g1.groups.width(), g1.groups.height(), bound);
+                    }
+                }
+            } else {
+                int d = level - DELTA_FIRST_LEVEL;
+                // Gamma0, Delta0.slots0, and Delta0.slots1 all read only level - 1 -> 1 wave
+                LsfgPass.computeBarrier(commandBuffer);
+                for (int f = from; f < end; f++) {
+                    bound = generated[f].gamma0[level].dispatchBatched(commandBuffer, frameIndex, bound);
+                }
+                for (int f = from; f < end; f++) {
+                    bound = generated[f].delta0[d].dispatchSlot0Batched(commandBuffer, frameIndex, bound);
+                }
+                for (int f = from; f < end; f++) {
+                    bound = generated[f].delta0[d].dispatchSlot1Batched(commandBuffer, frameIndex, bound);
+                }
+                // Gamma1[0..3] and Delta1[0..3] operate on disjoint scratch images -> 4 waves
+                for (int p = 0; p < 4; p++) {
+                    LsfgPass.computeBarrier(commandBuffer);
+                    for (int f = from; f < end; f++) {
+                        Gamma1 g1 = generated[f].gamma1[level];
+                        bound = g1.passes[p].dispatchBatched(
+                                commandBuffer, g1.groups.width(), g1.groups.height(), bound);
+                    }
+                    for (int f = from; f < end; f++) {
+                        Delta1 d1 = generated[f].delta1[d];
+                        bound = d1.passes[p].dispatchBatched(
+                                commandBuffer, d1.groups.width(), d1.groups.height(), bound);
+                    }
+                }
+                // Delta1[4..7] reuses Delta1's scratch images -> 4 waves across all frames
+                for (int p = 4; p < 8; p++) {
+                    LsfgPass.computeBarrier(commandBuffer);
+                    for (int f = from; f < end; f++) {
+                        Delta1 d1 = generated[f].delta1[d];
+                        bound = d1.passes[p].dispatchBatched(
+                                commandBuffer, d1.groups.width(), d1.groups.height(), bound);
+                    }
+                }
+            }
+        }
+        // Final warp across all generated frames in one wave with a single pipeline bind
+        LsfgPass.computeBarrier(commandBuffer);
+        for (int f = from; f < end; f++) {
+            bound = generated[f].generate.dispatchBatched(commandBuffer, frameIndex, bound);
+        }
     }
 
     /** The pool the graph's descriptor sets come from, sized for the composite too. */
@@ -393,8 +499,9 @@ public final class LsfgGraph implements AutoCloseable {
             groups = build.flow.addShift(63, 6);
         }
 
-        private void record(VkCommandBuffer commandBuffer, int frameIndex) {
-            perSource[frameIndex % 2].dispatch(commandBuffer, groups.width(), groups.height());
+        private long dispatchBatched(VkCommandBuffer commandBuffer, int frameIndex, long bound) {
+            return perSource[frameIndex % 2].dispatchBatched(
+                    commandBuffer, groups.width(), groups.height(), bound);
         }
     }
 
@@ -431,12 +538,6 @@ public final class LsfgGraph implements AutoCloseable {
             halfGroups = half.addShift(7, 3);
             quarterGroups = quarter.addShift(7, 3);
         }
-
-        private void record(VkCommandBuffer commandBuffer) {
-            first.dispatch(commandBuffer, halfGroups.width(), halfGroups.height());
-            second.dispatch(commandBuffer, halfGroups.width(), halfGroups.height());
-            third.dispatch(commandBuffer, quarterGroups.width(), quarterGroups.height());
-        }
     }
 
     /**
@@ -466,9 +567,9 @@ public final class LsfgGraph implements AutoCloseable {
             groups = quarter.addShift(7, 3);
         }
 
-        private void record(VkCommandBuffer commandBuffer, int frameIndex) {
-            slots[Math.floorMod(frameIndex, slots.length)]
-                    .dispatch(commandBuffer, groups.width(), groups.height());
+        private long dispatchBatched(VkCommandBuffer commandBuffer, int frameIndex, long bound) {
+            return slots[Math.floorMod(frameIndex, slots.length)]
+                    .dispatchBatched(commandBuffer, groups.width(), groups.height(), bound);
         }
     }
 
@@ -495,9 +596,9 @@ public final class LsfgGraph implements AutoCloseable {
             groups = extent.addShift(7, 3);
         }
 
-        private void record(VkCommandBuffer commandBuffer, int frameIndex) {
-            slots[Math.floorMod(frameIndex, slots.length)]
-                    .dispatch(commandBuffer, groups.width(), groups.height());
+        private long dispatchBatched(VkCommandBuffer commandBuffer, int frameIndex, long bound) {
+            return slots[Math.floorMod(frameIndex, slots.length)]
+                    .dispatchBatched(commandBuffer, groups.width(), groups.height(), bound);
         }
     }
 
@@ -540,11 +641,15 @@ public final class LsfgGraph implements AutoCloseable {
             reduceGroups = extent.addShift(31, 5);
         }
 
-        private void record(VkCommandBuffer commandBuffer) {
-            passes[0].dispatch(commandBuffer, groups.width(), groups.height());
-            passes[1].dispatch(commandBuffer, groups.width(), groups.height());
-            passes[2].dispatch(commandBuffer, groups.width(), groups.height());
-            passes[3].dispatch(commandBuffer, reduceGroups.width(), reduceGroups.height());
+        private void recordBatched(VkCommandBuffer commandBuffer, long bound) {
+            LsfgPass.computeBarrier(commandBuffer);
+            bound = passes[0].dispatchBatched(commandBuffer, groups.width(), groups.height(), bound);
+            LsfgPass.computeBarrier(commandBuffer);
+            bound = passes[1].dispatchBatched(commandBuffer, groups.width(), groups.height(), bound);
+            LsfgPass.computeBarrier(commandBuffer);
+            bound = passes[2].dispatchBatched(commandBuffer, groups.width(), groups.height(), bound);
+            LsfgPass.computeBarrier(commandBuffer);
+            passes[3].dispatchBatched(commandBuffer, reduceGroups.width(), reduceGroups.height(), bound);
         }
     }
 
@@ -573,9 +678,9 @@ public final class LsfgGraph implements AutoCloseable {
             groups = extent.addShift(7, 3);
         }
 
-        private void record(VkCommandBuffer commandBuffer, int frameIndex) {
-            slots[Math.floorMod(frameIndex, slots.length)]
-                    .dispatch(commandBuffer, groups.width(), groups.height());
+        private long dispatchBatched(VkCommandBuffer commandBuffer, int frameIndex, long bound) {
+            return slots[Math.floorMod(frameIndex, slots.length)]
+                    .dispatchBatched(commandBuffer, groups.width(), groups.height(), bound);
         }
     }
 
@@ -616,12 +721,6 @@ public final class LsfgGraph implements AutoCloseable {
                     .buffer(build.perFrame[frame]), build.gamma()[4]);
 
             groups = extent.addShift(7, 3);
-        }
-
-        private void record(VkCommandBuffer commandBuffer) {
-            for (LsfgPass pass : passes) {
-                pass.dispatch(commandBuffer, groups.width(), groups.height());
-            }
         }
     }
 
@@ -664,10 +763,14 @@ public final class LsfgGraph implements AutoCloseable {
             groups = extent.addShift(7, 3);
         }
 
-        private void record(VkCommandBuffer commandBuffer, int frameIndex) {
+        private long dispatchSlot0Batched(VkCommandBuffer commandBuffer, int frameIndex, long bound) {
             int slot = Math.floorMod(frameIndex, slots0.length);
-            slots0[slot].dispatch(commandBuffer, groups.width(), groups.height());
-            slots1[slot].dispatch(commandBuffer, groups.width(), groups.height());
+            return slots0[slot].dispatchBatched(commandBuffer, groups.width(), groups.height(), bound);
+        }
+
+        private long dispatchSlot1Batched(VkCommandBuffer commandBuffer, int frameIndex, long bound) {
+            int slot = Math.floorMod(frameIndex, slots1.length);
+            return slots1[slot].dispatchBatched(commandBuffer, groups.width(), groups.height(), bound);
         }
     }
 
@@ -730,12 +833,6 @@ public final class LsfgGraph implements AutoCloseable {
 
             groups = extent.addShift(7, 3);
         }
-
-        private void record(VkCommandBuffer commandBuffer) {
-            for (LsfgPass pass : passes) {
-                pass.dispatch(commandBuffer, groups.width(), groups.height());
-            }
-        }
     }
 
     /** Warps the two source frames along the finished flow and writes the result. */
@@ -771,8 +868,9 @@ public final class LsfgGraph implements AutoCloseable {
             groups = build.source.addShift(15, 4);
         }
 
-        private void record(VkCommandBuffer commandBuffer, int frameIndex) {
-            perParity[frameIndex % 2].dispatch(commandBuffer, groups.width(), groups.height());
+        private long dispatchBatched(VkCommandBuffer commandBuffer, int frameIndex, long bound) {
+            return perParity[frameIndex % 2].dispatchBatched(
+                    commandBuffer, groups.width(), groups.height(), bound);
         }
     }
 
@@ -836,19 +934,6 @@ public final class LsfgGraph implements AutoCloseable {
                     delta1[delta1.length - 1].image1,
                     output
             );
-        }
-
-        private void record(VkCommandBuffer commandBuffer, int frameIndex) {
-            for (int level = 0; level < LEVELS; level++) {
-                gamma0[level].record(commandBuffer, frameIndex);
-                gamma1[level].record(commandBuffer);
-                if (level >= DELTA_FIRST_LEVEL) {
-                    int deltaIndex = level - DELTA_FIRST_LEVEL;
-                    delta0[deltaIndex].record(commandBuffer, frameIndex);
-                    delta1[deltaIndex].record(commandBuffer);
-                }
-            }
-            generate.record(commandBuffer, frameIndex);
         }
     }
 

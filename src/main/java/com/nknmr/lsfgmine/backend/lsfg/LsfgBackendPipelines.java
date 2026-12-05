@@ -18,6 +18,9 @@ import com.nknmr.lsfgmine.lsfg.LsfgPipelines;
 import com.nknmr.lsfgmine.vulkan.VkContext;
 import com.nknmr.lsfgmine.vulkan.VkImage2D;
 
+import java.util.HashMap;
+import java.util.Map;
+
 /**
  * Compiled LSFG 3.1 compute passes and shared UI composite pipelines cached per device.
  * <p>
@@ -35,7 +38,7 @@ public final class LsfgBackendPipelines implements BackendPipelines {
     private final boolean compiledPerformance;
     private final boolean compiledHdr;
 
-    private LsfgPipeline compositePipeline;
+    private final Map<Integer, LsfgPipeline> compositePipelines = new HashMap<>();
     private LsfgPipeline maskCompositePipeline;
 
     private long flowScaleSeenAt;
@@ -111,9 +114,9 @@ public final class LsfgBackendPipelines implements BackendPipelines {
             int multiplier
     ) {
         flowScaleSeenAt = 0L;
-        if (compositePipeline == null) {
-            compositePipeline = CompositePass.createPipeline(ctx);
-        }
+        int generatedFrames = Math.max(1, multiplier - 1);
+        LsfgPipeline compositePipeline = compositePipelines.computeIfAbsent(
+                generatedFrames, count -> CompositePass.createPipeline(ctx, count));
         boolean wantMask = "mask".equals(LsfgConfig.presentTest());
         if (wantMask && maskCompositePipeline == null) {
             maskCompositePipeline = CompositePass.createMaskPipeline(ctx);
@@ -135,10 +138,10 @@ public final class LsfgBackendPipelines implements BackendPipelines {
 
     @Override
     public void close() {
-        if (compositePipeline != null) {
-            compositePipeline.close();
-            compositePipeline = null;
+        for (LsfgPipeline pipeline : compositePipelines.values()) {
+            pipeline.close();
         }
+        compositePipelines.clear();
         if (maskCompositePipeline != null) {
             maskCompositePipeline.close();
             maskCompositePipeline = null;

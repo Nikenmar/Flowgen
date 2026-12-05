@@ -14,6 +14,7 @@ import com.nknmr.lsfgmine.backend.BackendPipelines;
 import com.nknmr.lsfgmine.backend.BackendSession;
 import com.nknmr.lsfgmine.backend.FrameInputs;
 import com.nknmr.lsfgmine.backend.OutputSelection;
+import com.nknmr.lsfgmine.backend.StageTimers;
 import com.nknmr.lsfgmine.config.LsfgConfig;
 import com.nknmr.lsfgmine.core.DisplayMonitor;
 import com.nknmr.lsfgmine.core.EngagementPolicy;
@@ -1001,7 +1002,8 @@ public final class VulkanPresenter implements AutoCloseable {
 
     void recordCompute(
             MemoryStack stack, VkCommandBuffer commandBuffer, PresentJob job,
-            java.util.function.Consumer<VkCommandBuffer> afterCaptureCopies) {
+            java.util.function.Consumer<VkCommandBuffer> afterCaptureCopies,
+            StageTimers stageTimers) {
         if (job.epoch() != epoch) {
             throw new IllegalStateException("A stale present job reached the current capture resources");
         }
@@ -1032,7 +1034,7 @@ public final class VulkanPresenter implements AutoCloseable {
                 job.compositeStrength(),
                 job.maskOnly(),
                 job.rawDiagnostic(),
-                job.probeDiagnostic()));
+                job.probeDiagnostic()), stageTimers);
     }
 
     void recordPresentBlit(
