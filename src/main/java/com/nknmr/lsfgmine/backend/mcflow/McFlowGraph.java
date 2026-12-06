@@ -95,6 +95,10 @@ import static org.lwjgl.vulkan.VK10.vkGetBufferMemoryRequirements;
  */
 final class McFlowGraph implements AutoCloseable {
     private static final int LEVELS = 5;
+    /** Push-constant bits for fused full-resolution synthesis + HUD composite. */
+    private static final int FLAG_HAS_GUI_ALPHA = 1;
+    private static final int FLAG_RAW_ONLY = 2;
+    private static final int FLAG_MASK_ONLY = 4;
     /** 7 vec4s: H01 rows 0..2, H10 rows 0..2, flags(hasPrevRes, 0, 0, 0). */
     private static final int FRAME_PARAMS_BYTES = 7 * 4 * Float.BYTES;
 
@@ -152,7 +156,7 @@ final class McFlowGraph implements AutoCloseable {
     private final long[][] refinerPrepSets;                        // [parity][g]
     private final long[][] refinerBlockSets;                       // [g][0: A->B, 1: B->A]
     private final long[] refinerHeadSets;                          // [g]
-    private final long[][] fullResSynthSets;                       // [parity][g]
+    private final long[][] fullResSynthSets = new long[2][2];      // [outputSlot][parity]
 
     // PresentThread-only temporal cache state
     private final int[] encodedFrameSeq = {-1, -1};
@@ -163,7 +167,8 @@ final class McFlowGraph implements AutoCloseable {
             McFlowPipelines pipelines,
             VkImage2D sourceA,
             VkImage2D sourceB,
-            List<VkImage2D> outputs,
+            VkImage2D[] realFrames,
+            List<VkImage2D[]> composedSlots,
             double effectiveFlowScale
     ) {
         this.context = context;
@@ -172,7 +177,7 @@ final class McFlowGraph implements AutoCloseable {
         this.wt = pipelines.weights();
         this.sourceWidth = sourceA.width();
         this.sourceHeight = sourceA.height();
-        this.generatedCount = outputs.size();
+        this.generatedCount = composedSlots.get(0).length;
 
         int[] flowHw = resolveFlowHw(sourceHeight, sourceWidth, effectiveFlowScale);
         this.flowHeight = flowHw[0];
@@ -387,7 +392,6 @@ final class McFlowGraph implements AutoCloseable {
             this.refinerPrepSets = new long[2][generatedCount];
             this.refinerBlockSets = new long[generatedCount][2];
             this.refinerHeadSets = new long[generatedCount];
-            this.fullResSynthSets = new long[2][generatedCount];
 
             for (int parity = 0; parity < 2; parity++) {
                 int curr = parity;
@@ -418,15 +422,25 @@ final class McFlowGraph implements AutoCloseable {
                             DescWrite.image(8, refPingA[g].view()),
                             DescWrite.image(9, flowInitT[g].view())
                     });
+                }
 
-                    fullResSynthSets[parity][g] = allocSet(pipelines.fullResSynth());
-                    updateSet(fullResSynthSets[parity][g], new DescWrite[]{
-                            DescWrite.sampler(0, sources[prev].view(), sampler),
-                            DescWrite.sampler(1, sources[curr].view(), sampler),
-                            DescWrite.sampler(2, flowT[g].view(), sampler),
-                            DescWrite.sampler(3, maskRes[g].view(), sampler),
-                            DescWrite.image(4, outputs.get(g).view())
-                    });
+                McFlowPipeline synthPipe = pipelines.fullResSynth(generatedCount);
+                for (int slot = 0; slot < 2; slot++) {
+                    VkImage2D[] slotOut = composedSlots.get(slot);
+                    DescWrite[] writes = new DescWrite[4 + 3 * generatedCount];
+                    writes[0] = DescWrite.sampler(0, sources[prev].view(), sampler);
+                    writes[1] = DescWrite.sampler(1, sources[curr].view(), sampler);
+                    writes[2] = DescWrite.image(2, realFrames[slot].view());
+                    writes[3] = DescWrite.image(3, sources[curr].view());
+                    for (int g = 0; g < generatedCount; g++) {
+                        writes[4 + g] = DescWrite.sampler(4 + g, flowT[g].view(), sampler);
+                        writes[4 + generatedCount + g] = DescWrite.sampler(
+                                4 + generatedCount + g, maskRes[g].view(), sampler);
+                        writes[4 + 2 * generatedCount + g] = DescWrite.image(
+                                4 + 2 * generatedCount + g, slotOut[g].view());
+                    }
+                    fullResSynthSets[slot][parity] = allocSet(synthPipe);
+                    updateSet(fullResSynthSets[slot][parity], writes);
                 }
             }
 
@@ -539,103 +553,113 @@ final class McFlowGraph implements AutoCloseable {
 
     /**
      * Records {@code wanted} intermediate frames in 6 lockstep waves across all generated frames
-     * (1 barrier + 1 pipeline bind per wave instead of repeating per frame).
+     * with HUD/vignette/crosshair compositing fused into the final full-resolution synthesis pass.
      */
     void recordAllGenerated(
             MemoryStack stack,
             VkCommandBuffer cmd,
-            int parity,
-            float[] timesteps,
+            FrameInputs inputs,
             int wanted
     ) {
         int count = Math.min(wanted, generatedCount);
         if (count <= 0) {
             return;
         }
-        int curr = parity & 1;
-        int w1 = levelW[0];
-        int h1 = levelH[0];
-        int gx1 = ceilDiv(w1, 16);
-        int gy1 = ceilDiv(h1, 8);
+        int slot = inputs.outputSlot() & 1;
+        int curr = inputs.historyIndex() & 1;
+        boolean maskOnly = inputs.maskOnly();
+        boolean rawOnly = inputs.rawDiagnostic() >= 0;
 
-        float[] clampedT = new float[count];
-        for (int g = 0; g < count; g++) {
-            float raw = g < timesteps.length
-                    ? timesteps[g]
-                    : (float) (g + 1) / (float) (count + 1);
-            clampedT[g] = Math.max(0.0f, Math.min(1.0f, raw));
-        }
+        if (!maskOnly) {
+            float[] timesteps = inputs.timesteps();
+            int w1 = levelW[0];
+            int h1 = levelH[0];
+            int gx1 = ceilDiv(w1, 16);
+            int gy1 = ceilDiv(h1, 8);
 
-        // Wave 1: Refiner prep + proj across all generated frames
-        LsfgPass.computeBarrier(cmd);
-        McFlowPipeline prepPipe = pipelines.refinerPrepProj();
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prepPipe.pipeline());
-        ByteBuffer prepPush = stack.malloc(5 * Integer.BYTES);
-        prepPush.putInt(0, w1)
-                .putInt(4, h1)
-                .putInt(8, wt.refProjW())
-                .putInt(12, wt.refProjB());
-        for (int g = 0; g < count; g++) {
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prepPipe.pipelineLayout(),
-                    0, stack.longs(refinerPrepSets[curr][g]), null);
-            prepPush.putFloat(16, clampedT[g]);
-            vkCmdPushConstants(cmd, prepPipe.pipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, prepPush);
-            vkCmdDispatch(cmd, gx1, gy1, 1);
-        }
-
-        // Waves 2..4: Refiner ResConvBlocks across all generated frames
-        McFlowPipeline blkPipe = pipelines.refinerBlock();
-        ByteBuffer blockPush = stack.malloc(6 * Integer.BYTES);
-        for (int b = 0; b < config.refinerBlocks(); b++) {
-            LsfgPass.computeBarrier(cmd);
-            if (b == 0) {
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blkPipe.pipeline());
-            }
-            blockPush.putInt(0, w1)
-                    .putInt(4, h1)
-                    .putInt(8, wt.refW()[b])
-                    .putInt(12, wt.refB()[b])
-                    .putInt(16, wt.refBeta()[b])
-                    .putInt(20, 0);
-            vkCmdPushConstants(cmd, blkPipe.pipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, blockPush);
-            int pingSlot = b & 1;
+            float[] clampedT = new float[count];
             for (int g = 0; g < count; g++) {
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blkPipe.pipelineLayout(),
-                        0, stack.longs(refinerBlockSets[g][pingSlot]), null);
+                float raw = g < timesteps.length
+                        ? timesteps[g]
+                        : (float) (g + 1) / (float) (count + 1);
+                clampedT[g] = Math.max(0.0f, Math.min(1.0f, raw));
+            }
+
+            // Wave 1: Refiner prep + proj across all generated frames
+            LsfgPass.computeBarrier(cmd);
+            McFlowPipeline prepPipe = pipelines.refinerPrepProj();
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prepPipe.pipeline());
+            ByteBuffer prepPush = stack.malloc(5 * Integer.BYTES);
+            prepPush.putInt(0, w1)
+                    .putInt(4, h1)
+                    .putInt(8, wt.refProjW())
+                    .putInt(12, wt.refProjB());
+            for (int g = 0; g < count; g++) {
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prepPipe.pipelineLayout(),
+                        0, stack.longs(refinerPrepSets[curr][g]), null);
+                prepPush.putFloat(16, clampedT[g]);
+                vkCmdPushConstants(cmd, prepPipe.pipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, prepPush);
+                vkCmdDispatch(cmd, gx1, gy1, 1);
+            }
+
+            // Waves 2..4: Refiner ResConvBlocks across all generated frames
+            McFlowPipeline blkPipe = pipelines.refinerBlock();
+            ByteBuffer blockPush = stack.malloc(6 * Integer.BYTES);
+            for (int b = 0; b < config.refinerBlocks(); b++) {
+                LsfgPass.computeBarrier(cmd);
+                if (b == 0) {
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blkPipe.pipeline());
+                }
+                blockPush.putInt(0, w1)
+                        .putInt(4, h1)
+                        .putInt(8, wt.refW()[b])
+                        .putInt(12, wt.refB()[b])
+                        .putInt(16, wt.refBeta()[b])
+                        .putInt(20, 0);
+                vkCmdPushConstants(cmd, blkPipe.pipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, blockPush);
+                int pingSlot = b & 1;
+                for (int g = 0; g < count; g++) {
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blkPipe.pipelineLayout(),
+                            0, stack.longs(refinerBlockSets[g][pingSlot]), null);
+                    vkCmdDispatch(cmd, gx1, gy1, 1);
+                }
+            }
+
+            // Wave 5: Refiner head across all generated frames
+            LsfgPass.computeBarrier(cmd);
+            McFlowPipeline headPipe = pipelines.refinerHead();
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, headPipe.pipeline());
+            ByteBuffer headPush = stack.malloc(7 * Integer.BYTES);
+            headPush.putInt(0, w1)
+                    .putInt(4, h1)
+                    .putInt(8, wt.refHeadW())
+                    .putInt(12, wt.refHeadB())
+                    .putFloat(20, config.maxLevelDeltaPx())
+                    .putFloat(24, config.residualRgbScale());
+            for (int g = 0; g < count; g++) {
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, headPipe.pipelineLayout(),
+                        0, stack.longs(refinerHeadSets[g]), null);
+                headPush.putFloat(16, clampedT[g]);
+                vkCmdPushConstants(cmd, headPipe.pipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, headPush);
                 vkCmdDispatch(cmd, gx1, gy1, 1);
             }
         }
 
-        // Wave 5: Refiner head across all generated frames
+        // Wave 6: Fused multi-output full-res synthesis + HUD compositing in a single pass
         LsfgPass.computeBarrier(cmd);
-        McFlowPipeline headPipe = pipelines.refinerHead();
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, headPipe.pipeline());
-        ByteBuffer headPush = stack.malloc(7 * Integer.BYTES);
-        headPush.putInt(0, w1)
-                .putInt(4, h1)
-                .putInt(8, wt.refHeadW())
-                .putInt(12, wt.refHeadB())
-                .putFloat(20, config.maxLevelDeltaPx())
-                .putFloat(24, config.residualRgbScale());
-        for (int g = 0; g < count; g++) {
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, headPipe.pipelineLayout(),
-                    0, stack.longs(refinerHeadSets[g]), null);
-            headPush.putFloat(16, clampedT[g]);
-            vkCmdPushConstants(cmd, headPipe.pipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, headPush);
-            vkCmdDispatch(cmd, gx1, gy1, 1);
-        }
-
-        // Wave 6: Full-res 0-conv synthesis across all generated frames
-        LsfgPass.computeBarrier(cmd);
-        McFlowPipeline synthPipe = pipelines.fullResSynth();
+        McFlowPipeline synthPipe = pipelines.fullResSynth(generatedCount);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, synthPipe.pipeline());
-        int fullGx = ceilDiv(sourceWidth, 16);
-        int fullGy = ceilDiv(sourceHeight, 8);
-        for (int g = 0; g < count; g++) {
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, synthPipe.pipelineLayout(),
-                    0, stack.longs(fullResSynthSets[curr][g]), null);
-            vkCmdDispatch(cmd, fullGx, fullGy, 1);
-        }
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, synthPipe.pipelineLayout(),
+                0, stack.longs(fullResSynthSets[slot][curr]), null);
+        int flags = (inputs.hasGuiAlpha() ? FLAG_HAS_GUI_ALPHA : 0)
+                | (rawOnly ? FLAG_RAW_ONLY : 0)
+                | (maskOnly ? FLAG_MASK_ONLY : 0);
+        ByteBuffer synthPush = stack.malloc(3 * Integer.BYTES);
+        synthPush.putFloat(0, inputs.compositeStrength())
+                .putInt(4, count)
+                .putInt(8, flags);
+        vkCmdPushConstants(cmd, synthPipe.pipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, synthPush);
+        vkCmdDispatch(cmd, ceilDiv(sourceWidth, 16), ceilDiv(sourceHeight, 8), 1);
     }
 
     private void recordEncodeSlot(MemoryStack stack, VkCommandBuffer cmd, int slot) {
@@ -939,8 +963,8 @@ final class McFlowGraph implements AutoCloseable {
             VkDescriptorPoolSize.Buffer sizes = VkDescriptorPoolSize.calloc(4, stack);
             sizes.get(0).type(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(maxSets);
             sizes.get(1).type(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(maxSets);
-            sizes.get(2).type(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(maxSets * 8);
-            sizes.get(3).type(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(maxSets * 5);
+            sizes.get(2).type(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).descriptorCount(maxSets * 10);
+            sizes.get(3).type(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(maxSets * 6);
 
             VkDescriptorPoolCreateInfo info = VkDescriptorPoolCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO)

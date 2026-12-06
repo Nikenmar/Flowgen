@@ -14,9 +14,6 @@ import com.nknmr.lsfgmine.backend.BackendSession;
 import com.nknmr.lsfgmine.backend.FrameInputs;
 import com.nknmr.lsfgmine.backend.OutputSelection;
 import com.nknmr.lsfgmine.backend.StageTimers;
-import com.nknmr.lsfgmine.lsfg.CompositePass;
-import com.nknmr.lsfgmine.lsfg.LsfgDescriptorPool;
-import com.nknmr.lsfgmine.lsfg.LsfgPipeline;
 import com.nknmr.lsfgmine.present.FrameMetrics;
 import com.nknmr.lsfgmine.vulkan.FrameImage;
 import com.nknmr.lsfgmine.vulkan.VkContext;
@@ -41,8 +38,8 @@ import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 import static org.lwjgl.vulkan.VK10.vkCmdPipelineBarrier;
 
 /**
- * Active {@code MCFlowNet} compute session, generated outputs, and shared HUD {@link CompositePass}
- * for one resolution, multiplier, flow scale, and performance setting.
+ * Active {@code MCFlowNet} compute session with HUD/vignette/crosshair compositing fused
+ * directly into {@code FullResSynthesizer} (zero intermediate full-res generated images).
  */
 final class McFlowBackendSession implements BackendSession {
     private static final int OUTPUT_SLOTS = 2;
@@ -50,20 +47,15 @@ final class McFlowBackendSession implements BackendSession {
     private final int width;
     private final int height;
     private final int multiplier;
+    private final int generatedCount;
     private final double configuredFlowScale;
     private final boolean performance;
-    private final LsfgDescriptorPool compositePool;
     private final McFlowGraph graph;
-    private final List<VkImage2D> generatedOutputs = new ArrayList<>();
     private final List<VkImage2D[]> composedSlots = new ArrayList<>();
-    private final List<CompositePass> composites = new ArrayList<>();
-    private final List<CompositePass> maskComposites = new ArrayList<>();
 
     McFlowBackendSession(
             VkContext context,
             McFlowPipelines pipelines,
-            LsfgPipeline compositePipeline,
-            LsfgPipeline maskCompositePipeline,
             VkImage2D[] history,
             VkImage2D[] realFrames,
             int width,
@@ -78,10 +70,10 @@ final class McFlowBackendSession implements BackendSession {
         this.width = width;
         this.height = height;
         this.multiplier = multiplier;
+        this.generatedCount = Math.max(1, multiplier - 1);
         this.configuredFlowScale = configuredFlowScale;
         this.performance = performance;
 
-        int generatedFrames = Math.max(1, multiplier - 1);
         // LSFG's finest flow pyramid runs at flow/4 (688x288 at 3440x1440 @ 80%), while MCFlow's L1
         // runs at flow/2 (trained around 1280px -> L1=640px). Calibrate 100% flow_scale to ~1728px
         // max flow dimension so 80% matches both LSFG's L1 (688x288) and MCFlow's trained receptive
@@ -89,54 +81,27 @@ final class McFlowBackendSession implements BackendSession {
         double baseScale = Math.min(1.0, 1728.0 / Math.max(1, Math.max(width, height)));
         double effectiveFlowScale = baseScale * configuredFlowScale * (performance ? 0.75 : 1.0);
 
-        LsfgDescriptorPool createdCompositePool = null;
         McFlowGraph builtGraph = null;
         try {
-            for (int i = 0; i < generatedFrames; i++) {
-                generatedOutputs.add(VkImage2D.create(context, width, height, FrameImage.FORMAT));
-            }
             for (int slot = 0; slot < OUTPUT_SLOTS; slot++) {
-                VkImage2D[] slotImages = new VkImage2D[generatedFrames];
-                for (int i = 0; i < generatedFrames; i++) {
+                VkImage2D[] slotImages = new VkImage2D[generatedCount];
+                for (int i = 0; i < generatedCount; i++) {
                     slotImages[i] = VkImage2D.create(context, width, height, FrameImage.FORMAT);
                 }
                 composedSlots.add(slotImages);
             }
 
             builtGraph = new McFlowGraph(
-                    context, pipelines, history[0], history[1], generatedOutputs, effectiveFlowScale);
-            createdCompositePool = LsfgDescriptorPool.createForComposite(context, generatedFrames);
-
-            for (int slot = 0; slot < OUTPUT_SLOTS; slot++) {
-                VkImage2D[] slotImages = composedSlots.get(slot);
-                for (int parity = 0; parity < history.length; parity++) {
-                    composites.add(CompositePass.bindMulti(
-                            context, createdCompositePool, compositePipeline,
-                            generatedOutputs, realFrames[slot],
-                            history[parity], slotImages));
-                }
-            }
-            if (maskCompositePipeline != null) {
-                for (int slot = 0; slot < OUTPUT_SLOTS; slot++) {
-                    VkImage2D maskOut = composedSlots.get(slot)[0];
-                    for (int parity = 0; parity < history.length; parity++) {
-                        maskComposites.add(CompositePass.bindMask(
-                                context, createdCompositePool, maskCompositePipeline,
-                                generatedOutputs.get(0), realFrames[slot],
-                                history[parity], maskOut));
-                    }
-                }
-            }
+                    context, pipelines, history[0], history[1], realFrames, composedSlots, effectiveFlowScale);
             this.graph = builtGraph;
-            this.compositePool = createdCompositePool;
 
             LSFGMine.LOGGER.info(
-                    "MCFlow session ready at {}x{} (flow {}x{}, scale={}%, perf={}): {} generated frame(s) per rendered frame, resident VRAM {} MB",
+                    "MCFlow session ready at {}x{} (flow {}x{}, scale={}%, perf={}): {} generated frame(s) per rendered frame (fused HUD composite), resident VRAM {} MB",
                     width, height,
                     builtGraph.flowWidth(), builtGraph.flowHeight(),
                     Math.round(effectiveFlowScale * 100.0),
                     performance,
-                    generatedFrames,
+                    generatedCount,
                     VkImage2D.residentBytes() / (1024 * 1024)
             );
         } catch (Throwable throwable) {
@@ -144,9 +109,6 @@ final class McFlowBackendSession implements BackendSession {
                 builtGraph.close();
             }
             closeLists();
-            if (createdCompositePool != null) {
-                createdCompositePool.close();
-            }
             throw throwable;
         }
     }
@@ -176,7 +138,7 @@ final class McFlowBackendSession implements BackendSession {
 
     @Override
     public int generatedCount() {
-        return generatedOutputs.size();
+        return generatedCount;
     }
 
     @Override
@@ -193,11 +155,8 @@ final class McFlowBackendSession implements BackendSession {
         for (VkImage2D[] slotImages : composedSlots) {
             composedCount += slotImages.length;
         }
-        long[] all = new long[generatedOutputs.size() + composedCount + graphHandles.length];
+        long[] all = new long[composedCount + graphHandles.length];
         int offset = 0;
-        for (VkImage2D image : generatedOutputs) {
-            all[offset++] = image.image();
-        }
         for (VkImage2D[] slotImages : composedSlots) {
             for (VkImage2D image : slotImages) {
                 all[offset++] = image.image();
@@ -235,20 +194,6 @@ final class McFlowBackendSession implements BackendSession {
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     0, null, null, composedBarriers);
         }
-        if (inputs.rawDiagnostic() >= 0 && !generatedOutputs.isEmpty()) {
-            VkImageMemoryBarrier.Buffer rawBarriers =
-                    VkImageMemoryBarrier.calloc(generatedOutputs.size(), stack);
-            for (int i = 0; i < generatedOutputs.size(); i++) {
-                fillGeneralBarrier(
-                        rawBarriers.get(i), generatedOutputs.get(i).image(),
-                        VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-            }
-            vkCmdPipelineBarrier(
-                    commandBuffer,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    0, null, null, rawBarriers);
-        }
         if (inputs.probeDiagnostic() >= 0) {
             long[] graphHandles = graph.imageHandles();
             if (graphHandles.length > 0) {
@@ -277,14 +222,10 @@ final class McFlowBackendSession implements BackendSession {
         graph.recordShared(stack, commandBuffer, inputs);
         stageTimers.afterShared(commandBuffer);
 
-        int parity = inputs.historyIndex() & 1;
-        float[] timesteps = inputs.timesteps();
-        if (inputs.maskOnly() && !maskComposites.isEmpty()) {
+        if (inputs.maskOnly()) {
             FrameMetrics.count("generated_stages");
-            graph.recordAllGenerated(stack, commandBuffer, parity, timesteps, 1);
+            graph.recordAllGenerated(stack, commandBuffer, inputs, 1);
             stageTimers.afterGenerated(commandBuffer);
-            maskComposites.get(slot * 2 + parity).record(
-                    commandBuffer, inputs.compositeStrength(), 1, inputs.hasGuiAlpha());
             generalBarrier(
                     stack, commandBuffer, slotComposed[0].image(),
                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
@@ -292,16 +233,14 @@ final class McFlowBackendSession implements BackendSession {
             return;
         }
 
-        int wanted = Math.min(inputs.generatedCount(), generatedOutputs.size());
+        int wanted = Math.min(inputs.generatedCount(), generatedCount);
         if (wanted > 0) {
             FrameMetrics.add("generated_stages", wanted);
-            graph.recordAllGenerated(stack, commandBuffer, parity, timesteps, wanted);
+            graph.recordAllGenerated(stack, commandBuffer, inputs, wanted);
         }
         stageTimers.afterGenerated(commandBuffer);
 
         if (wanted > 0) {
-            composites.get(slot * 2 + parity)
-                    .record(commandBuffer, inputs.compositeStrength(), wanted, inputs.hasGuiAlpha());
             VkImageMemoryBarrier.Buffer outputBarriers =
                     VkImageMemoryBarrier.calloc(wanted, stack);
             for (int i = 0; i < wanted; i++) {
@@ -333,13 +272,8 @@ final class McFlowBackendSession implements BackendSession {
                     ? slotComposed[0] : realFrame;
         }
         if (selection.interpolate()) {
-            if (selection.rawDiagnostic() >= 0 && selection.rawDiagnostic() < generatedOutputs.size()) {
-                VkImage2D raw = generatedOutputs.get(selection.rawDiagnostic());
-                generalBarrier(
-                        stack, commandBuffer, raw.image(),
-                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-                return raw;
+            if (selection.rawDiagnostic() >= 0 && selection.rawDiagnostic() < slotComposed.length) {
+                return slotComposed[selection.rawDiagnostic()];
             }
             if (selection.rawDiagnostic() != -2) {
                 return realFrame;
@@ -388,18 +322,9 @@ final class McFlowBackendSession implements BackendSession {
             }
         }
         return String.format(
-                ", graph %d, generated %d, composed %d",
+                ", graph %d, composed %d",
                 graph.memoryBytes() >> 20,
-                sumMemory(generatedOutputs) >> 20,
                 composedBytes >> 20);
-    }
-
-    private static long sumMemory(List<VkImage2D> images) {
-        long total = 0L;
-        for (VkImage2D image : images.toArray(new VkImage2D[0])) {
-            total += image == null ? 0L : image.memoryBytes();
-        }
-        return total;
     }
 
     private static void fillGeneralBarrier(
@@ -426,18 +351,6 @@ final class McFlowBackendSession implements BackendSession {
     }
 
     private void closeLists() {
-        for (CompositePass composite : maskComposites) {
-            composite.close();
-        }
-        maskComposites.clear();
-        for (CompositePass composite : composites) {
-            composite.close();
-        }
-        composites.clear();
-        for (VkImage2D image : generatedOutputs) {
-            image.close();
-        }
-        generatedOutputs.clear();
         for (VkImage2D[] slotImages : composedSlots) {
             if (slotImages != null) {
                 for (VkImage2D image : slotImages) {
@@ -454,6 +367,5 @@ final class McFlowBackendSession implements BackendSession {
     public void close() {
         graph.close();
         closeLists();
-        compositePool.close();
     }
 }

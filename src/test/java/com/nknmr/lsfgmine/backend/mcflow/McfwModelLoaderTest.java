@@ -135,7 +135,8 @@ class McfwModelLoaderTest {
                 assertSpirv("fb_consistency.comp", McFlowShaders.fbConsistency(fp16, flow32f));
                 assertSpirv("refiner_prep_proj.comp", McFlowShaders.refinerPrepProj(fp16, flow32f, 3, 6));
                 assertSpirv("refiner_head.comp", McFlowShaders.refinerHead(fp16, flow32f, 6));
-                assertSpirv("fullres_synth.comp", McFlowShaders.fullResSynth(fp16, flow32f));
+                assertSpirv("fullres_synth_c1.comp", McFlowShaders.fullResSynth(fp16, flow32f, 1));
+                assertSpirv("fullres_synth_c3.comp", McFlowShaders.fullResSynth(fp16, flow32f, 3));
             }
         }
     }

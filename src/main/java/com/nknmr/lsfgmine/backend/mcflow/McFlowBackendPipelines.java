@@ -12,26 +12,19 @@ package com.nknmr.lsfgmine.backend.mcflow;
 import com.nknmr.lsfgmine.backend.BackendPipelines;
 import com.nknmr.lsfgmine.backend.BackendSession;
 import com.nknmr.lsfgmine.config.LsfgConfig;
-import com.nknmr.lsfgmine.lsfg.CompositePass;
-import com.nknmr.lsfgmine.lsfg.LsfgPipeline;
 import com.nknmr.lsfgmine.vulkan.VkContext;
 import com.nknmr.lsfgmine.vulkan.VkImage2D;
 
-import java.util.HashMap;
-import java.util.Map;
 import java.util.Objects;
 
 /**
- * Compiled {@code MCFlowNet} pipelines and shared UI composite pipelines cached per Vulkan device.
+ * Compiled {@code MCFlowNet} pipelines cached per Vulkan device (including fused HUD compositing).
  */
 public final class McFlowBackendPipelines implements BackendPipelines {
     private static final long FLOW_SCALE_SETTLE_NANOS = 500_000_000L;
 
     private final McFlowPipelines pipelines;
     private final String compiledModelPath;
-
-    private final Map<Integer, LsfgPipeline> compositePipelines = new HashMap<>();
-    private LsfgPipeline maskCompositePipeline;
 
     private long flowScaleSeenAt;
     private double pendingFlowScale;
@@ -101,18 +94,9 @@ public final class McFlowBackendPipelines implements BackendPipelines {
             int multiplier
     ) {
         flowScaleSeenAt = 0L;
-        int generatedFrames = Math.max(1, multiplier - 1);
-        LsfgPipeline compositePipeline = compositePipelines.computeIfAbsent(
-                generatedFrames, count -> CompositePass.createPipeline(ctx, count));
-        boolean wantMask = "mask".equals(LsfgConfig.presentTest());
-        if (wantMask && maskCompositePipeline == null) {
-            maskCompositePipeline = CompositePass.createMaskPipeline(ctx);
-        }
         return new McFlowBackendSession(
                 ctx,
                 pipelines,
-                compositePipeline,
-                wantMask ? maskCompositePipeline : null,
                 history,
                 realFrames,
                 width,
@@ -125,14 +109,6 @@ public final class McFlowBackendPipelines implements BackendPipelines {
 
     @Override
     public void close() {
-        for (LsfgPipeline pipeline : compositePipelines.values()) {
-            pipeline.close();
-        }
-        compositePipelines.clear();
-        if (maskCompositePipeline != null) {
-            maskCompositePipeline.close();
-            maskCompositePipeline = null;
-        }
         pipelines.close();
     }
 }

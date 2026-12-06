@@ -45,11 +45,13 @@ final class McFlowPipelines implements AutoCloseable {
     private static final int SAMPLER = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     private static final int IMAGE = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 
+    private final VkContext context;
     private final McfwModelLoader.ModelConfig config;
     private final McfwModelLoader.WeightTable weights;
     private final McFlowWeightBuffer weightBuffer;
     private final boolean fp16;
     private final boolean flow32f;
+    private final String variant;
     private final int flow2Format;
     private final int flow4Format;
 
@@ -67,7 +69,7 @@ final class McFlowPipelines implements AutoCloseable {
     private final McFlowPipeline refinerPrepProj;
     private final McFlowPipeline refinerBlock;
     private final McFlowPipeline refinerHead;
-    private final McFlowPipeline fullResSynth;
+    private final Map<Integer, McFlowPipeline> fullResSynthByCount = new HashMap<>();
 
     private McFlowPipelines(
             VkContext context,
@@ -76,14 +78,15 @@ final class McFlowPipelines implements AutoCloseable {
             boolean fp16,
             boolean flow32f
     ) {
+        this.context = context;
         this.config = model.config();
         this.weights = packed.table();
         this.fp16 = fp16;
         this.flow32f = flow32f;
+        this.variant = (fp16 ? "fp16" : "fp32") + "_" + (flow32f ? "f32" : "f16");
         this.flow2Format = flow32f ? VK_FORMAT_R32G32_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT;
         this.flow4Format = flow32f ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT;
 
-        String variant = (fp16 ? "fp16" : "fp32") + "_" + (flow32f ? "f32" : "f16");
         Map<String, McFlowPipeline> dedup = new HashMap<>();
         McFlowWeightBuffer uploaded = null;
         try {
@@ -200,12 +203,6 @@ final class McFlowPipelines implements AutoCloseable {
                     McFlowShaders.refinerHead(fp16, flow32f, refV),
                     new int[]{SSBO, IMAGE, IMAGE, IMAGE, IMAGE},
                     7 * Integer.BYTES));
-
-            this.fullResSynth = add(McFlowPipeline.create(
-                    context, "mcflow_v3_fullres_synth_" + variant, "fullres_synth.comp",
-                    McFlowShaders.fullResSynth(fp16, flow32f),
-                    new int[]{SAMPLER, SAMPLER, SAMPLER, SAMPLER, IMAGE},
-                    0));
         } catch (RuntimeException exception) {
             closeAll();
             if (uploaded != null) {
@@ -325,11 +322,30 @@ final class McFlowPipelines implements AutoCloseable {
         return refinerHead;
     }
 
-    McFlowPipeline fullResSynth() {
-        return fullResSynth;
+    McFlowPipeline fullResSynth(int outputCount) {
+        int count = Math.max(1, outputCount);
+        return fullResSynthByCount.computeIfAbsent(count, c -> {
+            int[] bindings = new int[4 + 3 * c];
+            bindings[0] = SAMPLER; // src0Tex
+            bindings[1] = SAMPLER; // src1Tex
+            bindings[2] = IMAGE;   // realFrame
+            bindings[3] = IMAGE;   // realWorld
+            for (int i = 0; i < c; i++) {
+                bindings[4 + i] = SAMPLER;         // flowTTex[i]
+                bindings[4 + c + i] = SAMPLER;     // maskResTex[i]
+                bindings[4 + 2 * c + i] = IMAGE;   // outImg[i]
+            }
+            return add(McFlowPipeline.create(
+                    context, "mcflow_v5_fullres_synth_c" + c + "_" + variant,
+                    "fullres_synth_c" + c + ".comp",
+                    McFlowShaders.fullResSynth(fp16, flow32f, c),
+                    bindings,
+                    3 * Integer.BYTES));
+        });
     }
 
     private void closeAll() {
+        fullResSynthByCount.clear();
         for (McFlowPipeline p : all) {
             p.close();
         }

@@ -1276,40 +1276,239 @@ final class McFlowShaders {
     }
 
     /**
-     * Pass 9: Full-resolution synthesis with ZERO convolutions at 1x resolution.
+     * Pass 9: Full-resolution multi-output synthesis with fused HUD/vignette/crosshair
+     * compositing directly into the double-buffered presentation slots (zero convolutions at 1x,
+     * zero intermediate full-res generated images).
+     * <p>
+     * Evaluates {@code realFrame}, {@code realWorld}, and the HUD/vignette classification once per
+     * pixel across all {@code outputCount} generated frames, skipping all neural texture fetches
+     * completely on opaque HUD / open-screen pixels. Supports raw ({@code flags & 2}) and
+     * diagnostic HUD mask ({@code flags & 4}) modes via push constants.
      */
-    static String fullResSynth(boolean fp16, boolean flow32f) {
-        return preamble(fp16, flow32f) + """
+    static String fullResSynth(boolean fp16, boolean flow32f, int outputCount) {
+        int count = Math.max(1, outputCount);
+        StringBuilder sb = new StringBuilder(8192);
+        sb.append(preamble(fp16, flow32f));
+        sb.append("""
                 layout(local_size_x = 16, local_size_y = 8) in;
                 layout(binding = 0) uniform sampler2D src0Tex;
                 layout(binding = 1) uniform sampler2D src1Tex;
-                layout(binding = 2) uniform sampler2D flowTTex;
-                layout(binding = 3) uniform sampler2D maskResTex;
-                layout(binding = 4, rgba8) uniform writeonly image2D outImg;
+                layout(binding = 2, rgba8) uniform readonly image2D realFrame;
+                layout(binding = 3, rgba8) uniform readonly image2D realWorld;
+                """);
+        for (int i = 0; i < count; i++) {
+            sb.append("layout(binding = ").append(4 + i)
+                    .append(") uniform sampler2D flowTTex").append(i).append(";\n");
+        }
+        for (int i = 0; i < count; i++) {
+            sb.append("layout(binding = ").append(4 + count + i)
+                    .append(") uniform sampler2D maskResTex").append(i).append(";\n");
+        }
+        for (int i = 0; i < count; i++) {
+            sb.append("layout(binding = ").append(4 + 2 * count + i)
+                    .append(", rgba8) uniform writeonly image2D outImg").append(i).append(";\n");
+        }
+        sb.append("""
+                layout(push_constant) uniform SynthComposite {
+                    float strength;
+                    int count;
+                    int flags;
+                } push;
+
+                const float TINT_RESIDUAL = 32.0 / 255.0;
+                const float DRAWN_RESIDUAL = 96.0 / 255.0;
+                const float FLOOR = 2.0 / 255.0;
+                const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+                const ivec2 AROUND[8] = ivec2[8](
+                        ivec2(1, 0), ivec2(1, 1), ivec2(0, 1), ivec2(-1, 1),
+                        ivec2(-1, 0), ivec2(-1, -1), ivec2(0, -1), ivec2(1, -1));
+
+                float sampleNeighbourhoodGain(ivec2 at, ivec2 bounds, int r0, int r1, bool skipHudAlpha, out bool ok) {
+                    float candidates[16];
+                    int found = 0;
+                    for (int ring = 0; ring < 2; ring++) {
+                        if (ring == 1 && found >= 3) {
+                            break;
+                        }
+                        int r = ring == 0 ? r0 : r1;
+                        for (int step = 0; step < 8; step++) {
+                            ivec2 tap = clamp(at + AROUND[step] * r, ivec2(0), bounds);
+                            vec4 tapRealRgba = imageLoad(realFrame, tap);
+                            if (skipHudAlpha && tapRealRgba.a > 0.5 / 255.0) {
+                                continue;
+                            }
+                            vec3 tapWorldRgb = imageLoad(realWorld, tap).rgb;
+                            float tapWorld = dot(tapWorldRgb, LUMA) + FLOOR;
+                            if (tapWorld <= 20.0 / 255.0) {
+                                continue;
+                            }
+                            vec3 tapRealRgb = tapRealRgba.rgb;
+                            float tapReal = dot(tapRealRgb, LUMA) + FLOOR;
+                            float tapGain = tapReal / tapWorld;
+                            vec3 tapPredicted = tapWorldRgb * tapGain;
+                            float tapResidual = max(max(
+                                    abs(tapRealRgb.r - tapPredicted.r),
+                                    abs(tapRealRgb.g - tapPredicted.g)),
+                                    abs(tapRealRgb.b - tapPredicted.b));
+                            if (tapResidual < 24.0 / 255.0 && found < 16) {
+                                float tapLit = tapWorld - FLOOR;
+                                if (tapLit > FLOOR) {
+                                    tapGain += (tapGain - 1.0) * FLOOR / tapLit;
+                                }
+                                tapGain = clamp(tapGain, 0.0, 1.0);
+                                int pos = found;
+                                while (pos > 0 && candidates[pos - 1] > tapGain) {
+                                    candidates[pos] = candidates[pos - 1];
+                                    pos--;
+                                }
+                                candidates[pos] = tapGain;
+                                found++;
+                            }
+                        }
+                    }
+                    ok = found > 0;
+                    return ok ? candidates[found >> 1] : 1.0;
+                }
 
                 void main() {
                     ivec2 pxOut = ivec2(gl_GlobalInvocationID.xy);
-                    ivec2 size = imageSize(outImg);
+                    ivec2 size = imageSize(outImg0);
                     if (any(greaterThanEqual(pxOut, size))) {
                         return;
+                    }
+
+                    bool hasGuiAlpha = (push.flags & 1) != 0;
+                    bool rawOnly = (push.flags & 2) != 0;
+                    bool maskOnly = (push.flags & 4) != 0;
+
+                    if (maskOnly) {
+                        vec4 realRgba = imageLoad(realFrame, pxOut);
+                        vec3 real = realRgba.rgb;
+                        float hudAlpha = hasGuiAlpha ? realRgba.a : 0.0;
+                        vec3 world = imageLoad(realWorld, pxOut).rgb;
+                        float gain = clamp((dot(real, LUMA) + FLOOR) / (dot(world, LUMA) + FLOOR), 0.0, 1.0);
+                        vec3 predicted = world * gain;
+                        float residual = max(max(abs(real.r - predicted.r), abs(real.g - predicted.g)),
+                                             abs(real.b - predicted.b));
+                        vec3 shown = vec3(0.0);
+                        if (hudAlpha >= 0.999) {
+                            shown = vec3(1.0);
+                        } else if (hasGuiAlpha && abs(hudAlpha - 1.0 / 255.0) < 0.4 / 255.0
+                                && all(lessThan(abs(real + world - vec3(1.0)), vec3(8.0 / 255.0)))) {
+                            shown = vec3(1.0, 0.0, 1.0);
+                        } else if (hudAlpha > 0.5 / 255.0) {
+                            shown = vec3(0.0, hudAlpha, 1.0);
+                        } else if (residual > DRAWN_RESIDUAL) {
+                            shown = vec3(1.0);
+                        } else if (residual > TINT_RESIDUAL || abs(gain - 1.0) > 0.02) {
+                            shown = vec3(0.0, 1.0, 0.0);
+                        }
+                        imageStore(outImg0, pxOut, vec4(shown, 1.0));
+                        return;
+                    }
+
+                    float w = 1.0;
+                    vec3 base = vec3(0.0);
+                    if (!rawOnly) {
+                        vec4 realRgba = imageLoad(realFrame, pxOut);
+                        vec3 real = realRgba.rgb;
+                        float hudAlpha = hasGuiAlpha ? realRgba.a : 0.0;
+                        float strength = clamp(push.strength, 0.0, 1.0);
+                        if (strength >= 0.999 || hudAlpha >= 0.999) {
+                            // Opaque HUD or open screen: write real bit-for-bit and skip all warps.
+                """);
+        for (int i = 0; i < count; i++) {
+            sb.append("            if (push.count > ").append(i)
+                    .append(") { imageStore(outImg").append(i).append(", pxOut, vec4(real, 1.0)); }\n");
+        }
+        sb.append("""
+                            return;
+                        }
+                        vec3 world = imageLoad(realWorld, pxOut).rgb;
+                        float worldLuma = dot(world, LUMA) + FLOOR;
+                        if (hasGuiAlpha && abs(hudAlpha - 1.0 / 255.0) < 0.4 / 255.0) {
+                            // Sentinel from GlStateManagerBlendMixin for ONE_MINUS_DST_COLOR crosshair.
+                            if (all(lessThan(abs(real + world - vec3(1.0)), vec3(8.0 / 255.0)))) {
+                                w = -1.0;
+                                base = vec3(1.0);
+                            } else if (any(greaterThan(abs(real - world), vec3(4.0 / 255.0)))) {
+                                w = 0.0;
+                                base = real;
+                            } else {
+                                float alpha = clamp(max(hudAlpha, strength), 0.0, 1.0);
+                                w = 1.0 - alpha;
+                                base = real - world * w;
+                            }
+                        } else if (hudAlpha > 0.5 / 255.0) {
+                            bool foundGain;
+                            float wide = sampleNeighbourhoodGain(pxOut, size - 1, 24, 112, true, foundGain);
+                            float vignetteGain = 1.0;
+                            if (foundGain) {
+                                float believable = smoothstep(1.0 / 255.0, 6.0 / 255.0, abs(wide - 1.0));
+                                vignetteGain = clamp(mix(1.0, wide, believable), 0.0, 1.0);
+                            }
+                            float wExact = (1.0 - hudAlpha) * vignetteGain;
+                            float alpha = clamp(max(1.0 - wExact, strength), 0.0, 1.0);
+                            w = 1.0 - alpha;
+                            base = real - world * w;
+                        } else if (all(equal(real, world)) && worldLuma >= 32.0 / 255.0) {
+                            w = 1.0 - strength;
+                            base = real - world * w;
+                        } else {
+                            float realLuma = dot(real, LUMA) + FLOOR;
+                            float measured = realLuma / worldLuma;
+                            float lit = worldLuma - FLOOR;
+                            if (lit > FLOOR) {
+                                measured += (measured - 1.0) * FLOOR / lit;
+                            }
+                            float trust = smoothstep(8.0 / 255.0, 32.0 / 255.0, worldLuma);
+                            if (trust < 0.99) {
+                                bool foundGain;
+                                float wide = sampleNeighbourhoodGain(pxOut, size - 1, 8, 48, hasGuiAlpha, foundGain);
+                                if (foundGain) {
+                                    measured = mix(wide, measured, trust);
+                                    trust = 1.0;
+                                }
+                            }
+                            float believable = smoothstep(1.0 / 255.0, 6.0 / 255.0, abs(measured - 1.0));
+                            float gain = clamp(mix(1.0, measured, trust * believable), 0.0, 1.0);
+                            vec3 predicted = world * gain;
+                            float residual = max(max(abs(real.r - predicted.r), abs(real.g - predicted.g)),
+                                                 abs(real.b - predicted.b));
+                            float brightened = smoothstep(4.0 / 255.0, 24.0 / 255.0, realLuma - worldLuma);
+                            vec3 centredWorld = world - dot(world, vec3(1.0 / 3.0));
+                            vec3 centredReal = real - dot(real, vec3(1.0 / 3.0));
+                            float spread = dot(centredWorld, centredWorld);
+                            float slope = dot(centredWorld, centredReal) / max(spread, 1.0e-6);
+                            float chromatic = smoothstep(10.0 / 255.0, 28.0 / 255.0, sqrt(spread));
+                            float opacity = chromatic * clamp(1.0 - slope, 0.0, 1.0);
+                            float alpha = clamp(max(max(max(max(1.0 - gain, brightened), opacity),
+                                    strength),
+                                    smoothstep(TINT_RESIDUAL, DRAWN_RESIDUAL, residual)), 0.0, 1.0);
+                            w = 1.0 - alpha;
+                            base = real - world * w;
+                        }
                     }
 
                     vec2 uvTop = vec2(
                             (float(pxOut.x) + 0.5) / float(size.x),
                             (float(size.y - 1 - pxOut.y) + 0.5) / float(size.y));
-
-                    vec4 flows = textureLod(flowTTex, uvTop, 0.0);
-                    vec4 maskRes = textureLod(maskResTex, uvTop, 0.0);
-
-                    vec2 uv0Top = uvTop + flows.xy;
-                    vec2 uv1Top = uvTop + flows.zw;
-                    vec3 w0 = textureLod(src0Tex, vec2(uv0Top.x, 1.0 - uv0Top.y), 0.0).rgb;
-                    vec3 w1 = textureLod(src1Tex, vec2(uv1Top.x, 1.0 - uv1Top.y), 0.0).rgb;
-
-                    float m = maskRes.a;
-                    vec3 pred = clamp(m * w0 + (1.0 - m) * w1 + maskRes.rgb, vec3(0.0), vec3(1.0));
-                    imageStore(outImg, pxOut, vec4(pred, 1.0));
-                }
-                """;
+                """);
+        for (int i = 0; i < count; i++) {
+            sb.append("    if (push.count > ").append(i).append(") {\n");
+            sb.append("        vec4 flows = textureLod(flowTTex").append(i).append(", uvTop, 0.0);\n");
+            sb.append("        vec4 maskRes = textureLod(maskResTex").append(i).append(", uvTop, 0.0);\n");
+            sb.append("        vec2 uv0Top = uvTop + flows.xy;\n");
+            sb.append("        vec2 uv1Top = uvTop + flows.zw;\n");
+            sb.append("        vec3 w0 = textureLod(src0Tex, vec2(uv0Top.x, 1.0 - uv0Top.y), 0.0).rgb;\n");
+            sb.append("        vec3 w1 = textureLod(src1Tex, vec2(uv1Top.x, 1.0 - uv1Top.y), 0.0).rgb;\n");
+            sb.append("        float m = maskRes.a;\n");
+            sb.append("        vec3 pred = clamp(m * w0 + (1.0 - m) * w1 + maskRes.rgb, vec3(0.0), vec3(1.0));\n");
+            sb.append("        vec3 rgb = rawOnly ? pred : clamp(base + pred * w, 0.0, 1.0);\n");
+            sb.append("        imageStore(outImg").append(i).append(", pxOut, vec4(rgb, 1.0));\n");
+            sb.append("    }\n");
+        }
+        sb.append("}\n");
+        return sb.toString();
     }
 }
