@@ -307,9 +307,9 @@ final class PresentThread implements AutoCloseable {
         return cell.get() != null;
     }
 
-    /** Records the render thread's active CPU draw time for JIT wake scheduling. */
-    void recordRenderCpuDraw(long cpuDrawNanos) {
-        jitWake.recordRenderCpuDraw(cpuDrawNanos);
+    /** Records the render thread's active CPU draw and Reflex sleep times for JIT wake scheduling. */
+    void recordRenderFrame(long cpuDrawNanos, long reflexSleepNanos) {
+        jitWake.recordRenderFrame(cpuDrawNanos, reflexSleepNanos);
     }
 
     /** Monotonic wake deadline set by JIT prefetch scheduling, or 0 if no hold is active. */

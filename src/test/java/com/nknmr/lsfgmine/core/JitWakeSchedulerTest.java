@@ -28,10 +28,10 @@ class JitWakeSchedulerTest {
             scheduler.recordComputeGpuTime(5_500_000L);
             scheduler.recordPrefetchCompletion(13_100_000L, 6_400_000L, 13_400_000L);
         }
-        // Expected target: (13.1 - 5.5) - 3.3 - 1.0 = 3.3 ms
+        // Expected target: (13.1 - 5.5) - 3.3 - 1.25 = 3.05 ms
         long delay = scheduler.delayNanos();
-        assertTrue(delay >= 3_100_000L && delay <= 3_350_000L,
-                "Expected ~3.3 ms JIT delay, got " + (delay / 1e6) + " ms");
+        assertTrue(delay >= 2_850_000L && delay <= 3_100_000L,
+                "Expected ~3.05 ms JIT delay, got " + (delay / 1e6) + " ms");
 
         long now = 100 * MS;
         assertTrue(scheduler.scheduleAfterPrefetch(now));
@@ -47,10 +47,10 @@ class JitWakeSchedulerTest {
             scheduler.recordComputeGpuTime(8_300_000L);
             scheduler.recordPrefetchCompletion(17_200_000L, 4_100_000L, 17_500_000L);
         }
-        // Expected target: (17.2 - 8.3) - 3.3 - 1.0 = 4.6 ms
+        // Expected target: (17.2 - 8.3) - 3.3 - 1.25 = 4.35 ms
         long delay = scheduler.delayNanos();
-        assertTrue(delay >= 4_400_000L && delay <= 4_650_000L,
-                "Expected ~4.6 ms JIT delay, got " + (delay / 1e6) + " ms");
+        assertTrue(delay >= 4_150_000L && delay <= 4_400_000L,
+                "Expected ~4.35 ms JIT delay, got " + (delay / 1e6) + " ms");
     }
 
     @Test
@@ -74,10 +74,27 @@ class JitWakeSchedulerTest {
             scheduler.recordComputeGpuTime(5_500_000L);
             scheduler.recordPrefetchCompletion(13_100_000L, 6_400_000L, 13_400_000L);
         }
-        assertTrue(scheduler.delayNanos() > 3 * MS);
+        assertTrue(scheduler.delayNanos() > 2_500_000L);
 
         // Sudden chunk-rebuild / GC spike on the render thread before the next prefetch.
         scheduler.recordRenderCpuDraw(12_000_000L);
+        assertFalse(scheduler.scheduleAfterPrefetch(200 * MS));
+        assertEquals(0L, scheduler.wakeNotBeforeNanos());
+        assertEquals(0L, scheduler.delayNanos());
+    }
+
+    @Test
+    void activeReflexSleepImmediatelyYieldsJitDelay() {
+        JitWakeScheduler scheduler = new JitWakeScheduler();
+        for (int i = 0; i < 40; i++) {
+            scheduler.recordRenderFrame(3_300_000L, 40_000L);
+            scheduler.recordComputeGpuTime(5_500_000L);
+            scheduler.recordPrefetchCompletion(13_100_000L, 6_400_000L, 13_400_000L);
+        }
+        assertTrue(scheduler.delayNanos() > 2_500_000L);
+
+        // NVIDIA Reflex actively sleeps 4 ms on this frame -> JIT yields immediately.
+        scheduler.recordRenderFrame(3_300_000L, 4_000_000L);
         assertFalse(scheduler.scheduleAfterPrefetch(200 * MS));
         assertEquals(0L, scheduler.wakeNotBeforeNanos());
         assertEquals(0L, scheduler.delayNanos());
@@ -91,7 +108,7 @@ class JitWakeSchedulerTest {
             scheduler.recordComputeGpuTime(5_500_000L);
             scheduler.recordPrefetchCompletion(13_100_000L, 6_400_000L, 13_400_000L);
         }
-        assertTrue(scheduler.delayNanos() > 3 * MS);
+        assertTrue(scheduler.delayNanos() > 2_500_000L);
 
         // GPU finished early (sync = 0): immediate pullback to 0.
         scheduler.recordPrefetchCompletion(6_500_000L, 0L, 13_400_000L);
@@ -101,7 +118,7 @@ class JitWakeSchedulerTest {
         for (int i = 0; i < 40; i++) {
             scheduler.recordPrefetchCompletion(13_100_000L, 6_400_000L, 13_400_000L);
         }
-        assertTrue(scheduler.delayNanos() > 3 * MS);
+        assertTrue(scheduler.delayNanos() > 2_500_000L);
         scheduler.recordPrefetchCompletion(8_000_000L, 2_000_000L, 8_500_000L);
         assertEquals(0L, scheduler.delayNanos());
     }
@@ -116,7 +133,7 @@ class JitWakeSchedulerTest {
         }
         assertTrue(scheduler.scheduleAfterPrefetch(100 * MS));
         long wakeAt = scheduler.wakeNotBeforeNanos();
-        assertTrue(wakeAt > 103 * MS);
+        assertTrue(wakeAt > 102 * MS);
 
         // Compensates 0.5 ms Windows timer tick overshoot.
         assertEquals(2_500_000L, JitWakeScheduler.parkDurationFor(wakeAt, wakeAt - 3 * MS, 10 * MS));

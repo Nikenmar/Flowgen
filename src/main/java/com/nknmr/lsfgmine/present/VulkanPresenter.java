@@ -184,6 +184,7 @@ public final class VulkanPresenter implements AutoCloseable {
     private boolean reflexClosed;
     private long framePresentId;
     private long frameActiveStartNanos;
+    private long frameReflexSleepNanos;
     private boolean renderSubmitClosed = true;
     private int resourceMultiplier;
     private long epoch;
@@ -706,8 +707,10 @@ public final class VulkanPresenter implements AutoCloseable {
             reflexRenderEnd();
             if (frameActiveStartNanos > 0L) {
                 long cpuDrawNanos = System.nanoTime() - frameActiveStartNanos;
+                long reflexSleepNanos = frameReflexSleepNanos;
                 frameActiveStartNanos = 0L;
-                thread.recordRenderCpuDraw(cpuDrawNanos);
+                frameReflexSleepNanos = 0L;
+                thread.recordRenderFrame(cpuDrawNanos, reflexSleepNanos);
             }
             commitInteropJob(thread, claim, job);
             transport.advanceSlot();
@@ -1628,6 +1631,7 @@ public final class VulkanPresenter implements AutoCloseable {
             FrameMetrics.time("pre_frame_wait_cpu", waited);
         }
 
+        long reflexSleep = 0L;
         if (reflex != null) {
             if (session.viewState() == ViewState.HIDDEN
                     || session.viewState() == ViewState.UNFOCUSED) {
@@ -1636,11 +1640,13 @@ public final class VulkanPresenter implements AutoCloseable {
                 // would stall on its 100 ms sleep timeout.
                 framePresentId = 0L;
                 frameActiveStartNanos = 0L;
+                frameReflexSleepNanos = 0L;
                 return;
             }
             long sleepFrom = System.nanoTime();
             framePresentId = reflex.beginFrame();
-            totalPreWait += System.nanoTime() - sleepFrom;
+            reflexSleep = System.nanoTime() - sleepFrom;
+            totalPreWait += reflexSleep;
             if (reflex.consumeSwapchainRebuild()) {
                 // Latency mode is declared when a swapchain is created and cannot be changed
                 // afterwards, so switching it takes a new one.
@@ -1653,6 +1659,7 @@ public final class VulkanPresenter implements AutoCloseable {
             FrameMetrics.count("pre_frame_input_polls");
         }
 
+        frameReflexSleepNanos = reflexSleep;
         frameActiveStartNanos = System.nanoTime();
         if (reflex != null && framePresentId != 0L) {
             reflex.mark(framePresentId, com.nknmr.lsfgmine.vulkan.NvLowLatency.MARKER_INPUT_SAMPLE);

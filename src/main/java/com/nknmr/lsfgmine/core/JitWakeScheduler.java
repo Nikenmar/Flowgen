@@ -42,9 +42,11 @@ public final class JitWakeScheduler {
     /** Minimum GPU timeline wait required to treat a prefetch completion as GPU-bound. */
     static final long MIN_SYNC_WAIT_NANOS = 100_000L;
     /** Headroom before the estimated OpenGL tail to absorb driver pipelining and wake jitter. */
-    static final long SAFETY_MARGIN_NANOS = 1_000_000L;
+    static final long SAFETY_MARGIN_NANOS = 1_250_000L;
     /** Minimum headroom before the next batch's prefetch so the handoff cell is never missed. */
-    static final long PREFETCH_MARGIN_NANOS = 2_000_000L;
+    static final long PREFETCH_MARGIN_NANOS = 2_500_000L;
+    /** Reflex sleep duration above which NVIDIA Reflex is considered actively pacing frames. */
+    static final long REFLEX_ACTIVE_THRESHOLD_NANOS = 500_000L;
     /** Delays below 0.5 ms are smaller than one Windows timer tick and are skipped. */
     static final long MIN_EFFECTIVE_DELAY_NANOS = 500_000L;
     /** Hard upper bound on any single phase shift. */
@@ -54,6 +56,8 @@ public final class JitWakeScheduler {
 
     /** Render-thread active CPU draw time (fast attack, slow decay). Written on render thread. */
     private volatile long cpuDrawGuardNanos;
+    /** Recent NVIDIA Reflex sleep duration (immediate attack, slow decay) to avoid double-sleeping. */
+    private volatile long reflexSleepGuardNanos;
     /** Vulkan compute total GPU time EMA. Written on present thread. */
     private long computeGpuEmaNanos;
     /** Most recent prefetch timing sample for live CPU-spike clamping. Written on present thread. */
@@ -67,18 +71,33 @@ public final class JitWakeScheduler {
 
     /** Records one render-thread frame's active CPU draw time (excluding pre-frame waits). */
     public void recordRenderCpuDraw(long cpuDrawNanos) {
-        if (cpuDrawNanos <= 0L || cpuDrawNanos > MAX_VALID_SAMPLE_NANOS) {
-            return;
+        recordRenderFrame(cpuDrawNanos, 0L);
+    }
+
+    /**
+     * Records one render-thread frame's active CPU draw time together with any NVIDIA Reflex
+     * {@code vkLatencySleepNV} wait on that frame so this scheduler yields immediately instead
+     * of stacking sleep on top of Reflex.
+     */
+    public void recordRenderFrame(long cpuDrawNanos, long reflexSleepNanos) {
+        if (cpuDrawNanos > 0L && cpuDrawNanos <= MAX_VALID_SAMPLE_NANOS) {
+            long current = cpuDrawGuardNanos;
+            if (current <= 0L) {
+                cpuDrawGuardNanos = cpuDrawNanos;
+            } else if (cpuDrawNanos > current) {
+                // Fast upward attack so a CPU spike immediately reduces JIT delay.
+                cpuDrawGuardNanos = current + (cpuDrawNanos - current) / 2L;
+            } else {
+                // Slow downward decay so an isolated light frame never causes late wakes.
+                cpuDrawGuardNanos = current - (current - cpuDrawNanos) / 16L;
+            }
         }
-        long current = cpuDrawGuardNanos;
-        if (current <= 0L) {
-            cpuDrawGuardNanos = cpuDrawNanos;
-        } else if (cpuDrawNanos > current) {
-            // Fast upward attack so a CPU spike immediately reduces JIT delay.
-            cpuDrawGuardNanos = current + (cpuDrawNanos - current) / 2L;
-        } else {
-            // Slow downward decay so an isolated light frame never causes late wakes.
-            cpuDrawGuardNanos = current - (current - cpuDrawNanos) / 16L;
+        long clampedReflex = Math.min(Math.max(0L, reflexSleepNanos), MAX_VALID_SAMPLE_NANOS);
+        long currentReflex = reflexSleepGuardNanos;
+        if (clampedReflex >= REFLEX_ACTIVE_THRESHOLD_NANOS) {
+            reflexSleepGuardNanos = Math.max(currentReflex, clampedReflex);
+        } else if (currentReflex > 0L) {
+            reflexSleepGuardNanos = Math.max(0L, currentReflex - (currentReflex + 15L) / 16L);
         }
     }
 
@@ -124,6 +143,7 @@ public final class JitWakeScheduler {
     private long computeTargetDelay(
             long prefetchToDoneNanos, long syncWaitNanos, long periodNanos) {
         long cpuGuard = cpuDrawGuardNanos;
+        long reflexGuard = reflexSleepGuardNanos;
         long computeGpu = computeGpuEmaNanos;
         if (syncWaitNanos <= MIN_SYNC_WAIT_NANOS
                 || prefetchToDoneNanos <= 0L
@@ -133,8 +153,8 @@ public final class JitWakeScheduler {
             return 0L;
         }
         long glTailAfterPrefetch = prefetchToDoneNanos - computeGpu;
-        long byGlTail = glTailAfterPrefetch - cpuGuard - SAFETY_MARGIN_NANOS;
-        long byNextPrefetch = periodNanos - cpuGuard - PREFETCH_MARGIN_NANOS;
+        long byGlTail = glTailAfterPrefetch - cpuGuard - reflexGuard - SAFETY_MARGIN_NANOS;
+        long byNextPrefetch = periodNanos - cpuGuard - reflexGuard - PREFETCH_MARGIN_NANOS;
         long hardCap = Math.min(MAX_DELAY_NANOS, periodNanos / 2L);
         long clamped = Math.min(byGlTail, Math.min(byNextPrefetch, hardCap));
         return Math.max(0L, clamped);
@@ -172,6 +192,7 @@ public final class JitWakeScheduler {
     /** Clears all smoothed state on graph rebuild, quiesce, or pacing reset. */
     public void reset() {
         cpuDrawGuardNanos = 0L;
+        reflexSleepGuardNanos = 0L;
         computeGpuEmaNanos = 0L;
         lastPrefetchToDoneNanos = 0L;
         lastSyncWaitNanos = 0L;
