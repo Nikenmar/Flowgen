@@ -267,7 +267,8 @@ final class LsfgBackendSession implements BackendSession {
             FrameMetrics.count("generated_stages");
             graph.recordGenerated(commandBuffer, inputs.frameSequence(), 0);
             stageTimers.afterGenerated(commandBuffer);
-            maskComposites.get(slot * 2 + parity).record(commandBuffer, inputs.compositeStrength());
+            maskComposites.get(slot * 2 + parity).record(
+                    commandBuffer, inputs.compositeStrength(), 1, inputs.hasGuiAlpha());
             generalBarrier(
                     stack, commandBuffer, slotComposed[0].image(),
                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
@@ -281,7 +282,7 @@ final class LsfgBackendSession implements BackendSession {
         stageTimers.afterGenerated(commandBuffer);
         if (wanted > 0) {
             composites.get(slot * 2 + parity)
-                    .record(commandBuffer, inputs.compositeStrength(), wanted);
+                    .record(commandBuffer, inputs.compositeStrength(), wanted, inputs.hasGuiAlpha());
         }
         if (wanted > 0) {
             VkImageMemoryBarrier.Buffer outputBarriers =

@@ -19,8 +19,12 @@ public record FrameInputs(
         float[] timesteps,
         int generatedCount,
         float compositeStrength,
+        boolean hasGuiAlpha,
         boolean maskOnly,
         int rawDiagnostic,
-        int probeDiagnostic
+        int probeDiagnostic,
+        float[] homography01,
+        float[] homography10,
+        boolean resetCameraHistory
 ) {
 }

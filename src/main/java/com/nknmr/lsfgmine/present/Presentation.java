@@ -10,6 +10,7 @@
 package com.nknmr.lsfgmine.present;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
+import com.mojang.blaze3d.systems.RenderSystem;
 import com.nknmr.lsfgmine.LSFGMine;
 import com.nknmr.lsfgmine.backend.BackendPipelines;
 import com.nknmr.lsfgmine.backend.BackendRegistry;
@@ -27,6 +28,8 @@ import org.lwjgl.glfw.GLFWVulkan;
 import org.lwjgl.opengl.EXTMemoryObject;
 import org.lwjgl.opengl.GL;
 import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL14;
+import org.lwjgl.opengl.GL30;
 import org.lwjgl.opengl.GLCapabilities;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.windows.User32;
@@ -36,6 +39,7 @@ import org.lwjgl.vulkan.VkWin32SurfaceCreateInfoKHR;
 import org.lwjgl.vulkan.VkInstance;
 
 import java.nio.ByteBuffer;
+import java.nio.FloatBuffer;
 import java.nio.LongBuffer;
 
 /**
@@ -94,6 +98,11 @@ public final class Presentation {
      * the moment the chain runs, which is the only moment it certainly describes this frame.
      */
     private static float blurStrength;
+
+    /** True while {@code Gui.render} is drawing into {@code mainRenderTarget} with cleared alpha. */
+    private static boolean guiAlphaActive;
+    /** True if {@link #beginGuiAlpha()} cleared mainRenderTarget alpha on the current frame. */
+    private static boolean guiAlphaCaptured;
 
     /** The window the surface was made for; a different one needs a different surface. */
     private static long surfaceWindow;
@@ -281,22 +290,13 @@ public final class Presentation {
     }
 
     /**
-     * Two things the loader cannot check, asked again on every frame.
+     * Live window-mode guard checked on every frame.
      * <p>
-     * Iris being installed proves the jar resolved. It proves nothing about a shader pack
-     * being <em>active</em>, and nothing about the window not being in exclusive fullscreen
-     * (if built-in borderless was turned off) - and both of those are silent failures. Without a pack
-     * the interpolation is visibly wrong on foliage; in exclusive fullscreen Windows
-     * re-cuts the card's memory budget and everything slows several-fold over twenty
-     * seconds while nothing fails and nothing leaks, which cost days of looking in the
-     * wrong place.
-     * <p>
-     * Both stand the takeover down rather than refusing it. The permanent refusal next door
-     * is for a setup that is known to be broken - no Vulkan, missing extensions, a lost
-     * device - and neither of these is that: both are choices a person can undo in the next
-     * second, and a mod that latches itself off because a shader pack was briefly unloaded
-     * reads as broken. Standing down gives the window back to OpenGL and comes straight
-     * back when the condition clears.
+     * In exclusive fullscreen (if built-in borderless was turned off), Windows re-cuts the
+     * card's memory budget and cross-API Vulkan presentation slows several-fold over twenty
+     * seconds while nothing fails and nothing leaks. Standing the takeover down (rather than
+     * latching {@link #unavailable}) keeps the check reversible the moment the player switches
+     * back to borderless or windowed mode.
      * <p>
      * What cannot be read is reported once and then allowed: refusing on a probe that
      * failed would disable a working setup for a reason that is our fault, not the
@@ -529,6 +529,9 @@ public final class Presentation {
      * otherwise.
      */
     public static void presentOrBlit(RenderTarget target, int windowWidth, int windowHeight) {
+        if (guiAlphaActive) {
+            endGuiAlpha();
+        }
         FrameMetrics.count("game_iterations");
         FrameMetrics.report();
         applyEnvironment();
@@ -578,6 +581,85 @@ public final class Presentation {
         }
         blurDrawn = false;
         blurStrength = 0.0f;
+        guiAlphaActive = false;
+        guiAlphaCaptured = false;
+    }
+
+    /**
+     * Clears only the alpha channel of {@code mainRenderTarget} to {@code 0} immediately
+     * before {@code Gui.render} so HUD draws accumulate exact Porter-Duff coverage in-place
+     * without creating a second FBO, adding a third readback, or breaking RGB blends such as
+     * the vanilla inverse crosshair.
+     */
+    public static void beginGuiAlpha() {
+        VulkanPresenter active = presenter;
+        if (active == null || !active.isWorldCaptured()) {
+            guiAlphaActive = false;
+            guiAlphaCaptured = false;
+            return;
+        }
+        RenderTarget target = Minecraft.getInstance().getMainRenderTarget();
+        if (target == null || target.frameBufferId <= 0) {
+            guiAlphaActive = false;
+            guiAlphaCaptured = false;
+            return;
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            int previousDrawFbo = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
+            boolean scissorWasEnabled = GL11.glIsEnabled(GL11.GL_SCISSOR_TEST);
+            ByteBuffer colorMask = stack.malloc(4);
+            FloatBuffer clearColor = stack.mallocFloat(4);
+            GL11.glGetBooleanv(GL11.GL_COLOR_WRITEMASK, colorMask);
+            GL11.glGetFloatv(GL11.GL_COLOR_CLEAR_VALUE, clearColor);
+            try {
+                if (previousDrawFbo != target.frameBufferId) {
+                    GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, target.frameBufferId);
+                }
+                if (scissorWasEnabled) {
+                    GL11.glDisable(GL11.GL_SCISSOR_TEST);
+                }
+                GL11.glColorMask(false, false, false, true);
+                GL11.glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                GL11.glClear(GL11.GL_COLOR_BUFFER_BIT);
+            } finally {
+                GL11.glClearColor(
+                        clearColor.get(0), clearColor.get(1), clearColor.get(2), clearColor.get(3));
+                GL11.glColorMask(
+                        colorMask.get(0) != 0, colorMask.get(1) != 0,
+                        colorMask.get(2) != 0, colorMask.get(3) != 0);
+                if (scissorWasEnabled) {
+                    GL11.glEnable(GL11.GL_SCISSOR_TEST);
+                }
+                if (previousDrawFbo != target.frameBufferId) {
+                    GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, previousDrawFbo);
+                }
+            }
+        }
+        guiAlphaActive = true;
+        guiAlphaCaptured = true;
+        // Re-assert defaultBlendFunc() so GlStateManager updates its alpha factors immediately
+        // even if a GUI layer skips calling defaultBlendFunc() before its first draw.
+        RenderSystem.defaultBlendFunc();
+    }
+
+    /** Restores vanilla alpha blend factors after {@code GameRenderer.render} finishes GUI draws. */
+    public static void endGuiAlpha() {
+        if (!guiAlphaActive) {
+            return;
+        }
+        guiAlphaActive = false;
+        GL14.glBlendColor(0.0f, 0.0f, 0.0f, 0.0f);
+        RenderSystem.defaultBlendFunc();
+    }
+
+    /** Whether {@code GlStateManagerBlendMixin} should preserve/accumulate GUI coverage alpha. */
+    public static boolean isGuiAlphaActive() {
+        return guiAlphaActive;
+    }
+
+    /** Whether {@code mainRenderTarget.a} holds exact HUD coverage for the current frame. */
+    static boolean guiAlphaCaptured() {
+        return guiAlphaCaptured;
     }
 
     /**

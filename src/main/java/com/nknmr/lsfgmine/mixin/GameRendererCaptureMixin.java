@@ -18,7 +18,8 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Captures the world before the interface is drawn over it.
+ * Captures the world before the interface is drawn over it, then brackets GUI drawing so
+ * {@code mainRenderTarget}'s alpha channel records exact Porter-Duff HUD coverage in-place.
  * <p>
  * This is the single reason the mod exists rather than running Lossless Scaling against the
  * window. Interpolating a frame that already has a crosshair and a hotbar on it drags them
@@ -60,5 +61,26 @@ public abstract class GameRendererCaptureMixin {
     )
     private void lsfgmine$captureWorld(DeltaTracker deltaTracker, boolean renderLevel, CallbackInfo ci) {
         Presentation.captureWorld();
+    }
+
+    @Inject(
+            method = "render(Lnet/minecraft/client/DeltaTracker;Z)V",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/gui/Gui;render(Lnet/minecraft/client/gui/GuiGraphics;Lnet/minecraft/client/DeltaTracker;)V"
+            ),
+            require = 0
+    )
+    private void lsfgmine$beginGuiAlpha(DeltaTracker deltaTracker, boolean renderLevel, CallbackInfo ci) {
+        Presentation.beginGuiAlpha();
+    }
+
+    @Inject(
+            method = "render(Lnet/minecraft/client/DeltaTracker;Z)V",
+            at = @At("RETURN"),
+            require = 0
+    )
+    private void lsfgmine$endGuiAlpha(DeltaTracker deltaTracker, boolean renderLevel, CallbackInfo ci) {
+        Presentation.endGuiAlpha();
     }
 }

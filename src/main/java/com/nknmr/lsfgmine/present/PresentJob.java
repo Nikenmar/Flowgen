@@ -39,18 +39,31 @@ record PresentJob(
          * screen is open, the blur's own fraction while it fades, zero otherwise.
          */
         float compositeStrength,
+        /**
+         * Whether {@code realFrame.a} holds exact in-place Porter-Duff HUD coverage from
+         * {@code mainRenderTarget}'s alpha channel (false on screens, blur fades, or fallback).
+         */
+        boolean hasGuiAlpha,
         boolean reportProbe,
         boolean solidColour,
         /**
          * The frame id Reflex knows this rendered frame by, carried unchanged to the real
          * present so the markers and the present describe one frame rather than several.
          */
-        long presentId
+        long presentId,
+        /** Row-major 3x3 top-down Vulkan UV homographies (previous -> current, current -> previous). */
+        float[] homography01,
+        float[] homography10,
+        /** True after teleport, dimension switch, pause, or stale pair to reset temporal flow history. */
+        boolean resetCameraHistory
 ) {
     static PresentJob solid(long epoch, long capturedAtNanos) {
         return new PresentJob(
                 epoch, 0, capturedAtNanos, 0, 0, false, false, 1,
-                FramePacer.DEFAULT_PERIOD_NANOS, FramePacer.DEFAULT_PERIOD_NANOS, new float[0], new long[0], 0, FramePacer.DEFAULT_PERIOD_NANOS, -1, -1, -1, false, false, 0.0f, false, true, 0L
+                FramePacer.DEFAULT_PERIOD_NANOS, FramePacer.DEFAULT_PERIOD_NANOS, new float[0], new long[0], 0, FramePacer.DEFAULT_PERIOD_NANOS, -1, -1, -1, false, false, 0.0f, false, false, true, 0L,
+                CameraRotationTracker.identityHomography(),
+                CameraRotationTracker.identityHomography(),
+                true
         );
     }
 }

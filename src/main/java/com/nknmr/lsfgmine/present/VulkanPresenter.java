@@ -64,6 +64,7 @@ import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
 import static org.lwjgl.vulkan.VK10.VK_PIPELINE_STAGE_TRANSFER_BIT;
 import static org.lwjgl.vulkan.VK10.VK_QUEUE_FAMILY_IGNORED;
+import static org.lwjgl.vulkan.VK10.VK_REMAINING_ARRAY_LAYERS;
 import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
 import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 import static org.lwjgl.vulkan.VK10.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -299,6 +300,7 @@ public final class VulkanPresenter implements AutoCloseable {
     private void stopGenerating() {
         policy.suspend();
         worldCaptured = false;
+        CameraRotationTracker.reset();
         cancelPendingClaim();
         if (reflex != null) {
             reflex.setGenerating(false);
@@ -312,6 +314,11 @@ public final class VulkanPresenter implements AutoCloseable {
         FrameMetrics.time("world_capture_cpu", System.nanoTime() - captureStarted);
         FrameMetrics.count("world_captures");
         worldCaptured = true;
+    }
+
+    /** Whether {@link #captureWorld} has captured the HUD-less world on the current frame. */
+    boolean isWorldCaptured() {
+        return worldCaptured;
     }
 
     /** Captures the finished framebuffer (world + HUD) into the current transport slot. */
@@ -585,6 +592,9 @@ public final class VulkanPresenter implements AutoCloseable {
         float compositeStrength = client.screen != null
                 ? 1.0f
                 : (blurred ? Presentation.blurStrength() : 0.0f);
+        // Post-chain blur blits overwrite mainRenderTarget.a with 1.0 across the full screen,
+        // so fall back to smooth compositeStrength during menu/blur fades.
+        boolean hasGuiAlpha = Presentation.guiAlphaCaptured() && !blurred && client.screen == null;
         if (blurred && client.screen == null) {
             diagnostics.noteBlurOutlivingScreen();
         }
@@ -673,14 +683,17 @@ public final class VulkanPresenter implements AutoCloseable {
                 ? new FramePacer.Plan(0, new float[0], new long[0], 0L)
                 : pacer.plan(outputStep, Math.max(1, multiplier - 1));
         int slot = transport.currentSlot();
+        CameraRotationTracker.PairHomography cameraPrior =
+                CameraRotationTracker.advancePair(worldCaptured, inWorld, pair.fresh());
         PresentJob job = new PresentJob(
                 epoch, slot, capturedAt, sequence % 2, sequence, worldCaptured,
                 interpolate,
                 multiplier, outputStep, pacer.periodNanos(),
                 plan.timesteps(), plan.offsets(), plan.generated(), plan.realOffset(),
                 generatedDiagnostic, probeDiagnostic, rawDiagnostic,
-                "real".equals(diagnostic), "mask".equals(diagnostic), compositeStrength, reportProbe,
-                false, framePresentId);
+                "real".equals(diagnostic), "mask".equals(diagnostic), compositeStrength, hasGuiAlpha, reportProbe,
+                false, framePresentId,
+                cameraPrior.homography01(), cameraPrior.homography10(), cameraPrior.resetHistory());
 
         boolean signalled = false;
         try {
@@ -864,6 +877,7 @@ public final class VulkanPresenter implements AutoCloseable {
             epoch++;
             pacer.reset();
             worldCaptured = false;
+            CameraRotationTracker.reset();
             policy.suspend();
             session.markWarm();
             realFrames = 0;
@@ -944,6 +958,7 @@ public final class VulkanPresenter implements AutoCloseable {
             }
             session.markWarm();
             worldCaptured = false;
+            CameraRotationTracker.reset();
             policy.suspend();
             probed = false;
             resourceMultiplier = multiplier;
@@ -1032,9 +1047,13 @@ public final class VulkanPresenter implements AutoCloseable {
                 job.timesteps(),
                 job.generatedCount(),
                 job.compositeStrength(),
+                job.hasGuiAlpha(),
                 job.maskOnly(),
                 job.rawDiagnostic(),
-                job.probeDiagnostic()), stageTimers);
+                job.probeDiagnostic(),
+                job.homography01(),
+                job.homography10(),
+                job.resetCameraHistory()), stageTimers);
     }
 
     void recordPresentBlit(
@@ -1234,7 +1253,7 @@ public final class VulkanPresenter implements AutoCloseable {
                 VkImageSubresourceRange whole = VkImageSubresourceRange.calloc(stack)
                         .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
                         .baseMipLevel(0).levelCount(1)
-                        .baseArrayLayer(0).layerCount(1);
+                        .baseArrayLayer(0).layerCount(VK_REMAINING_ARRAY_LAYERS);
                 // Batch all UNDEFINED -> GENERAL transitions into a single barrier (allocated
                 // off-stack so large graphs never approach LWJGL's 64 KB MemoryStack limit),
                 // clear every image, then finish with one global memory barrier to compute.
@@ -1253,7 +1272,7 @@ public final class VulkanPresenter implements AutoCloseable {
                                 .image(images.get(i));
                         barrier.subresourceRange()
                                 .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).baseMipLevel(0).levelCount(1)
-                                .baseArrayLayer(0).layerCount(1);
+                                .baseArrayLayer(0).layerCount(VK_REMAINING_ARRAY_LAYERS);
                     }
                     vkCmdPipelineBarrier(
                             commandBuffer,
@@ -1426,6 +1445,7 @@ public final class VulkanPresenter implements AutoCloseable {
     private void suspendGeneration() {
         policy.suspend();
         worldCaptured = false;
+        CameraRotationTracker.reset();
         // Release any claim reserved by captureWorld() earlier in this frame so a mid-frame
         // transition to HIDDEN cannot leave PresentThread.claimed stuck true.
         cancelPendingClaim();

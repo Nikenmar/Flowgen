@@ -21,6 +21,10 @@ class CompositePassTest {
             String glsl = CompositePass.buildMultiSource(outputs);
             assertTrue(glsl.contains("layout(binding = 48, rgba8) uniform readonly image2D realFrame;"), glsl);
             assertTrue(glsl.contains("layout(binding = 49, rgba8) uniform readonly image2D realWorld;"), glsl);
+            assertTrue(glsl.contains("int flags;"), glsl);
+            assertTrue(glsl.contains("bool hasGuiAlpha = (composite.flags & 1) != 0;"), glsl);
+            assertTrue(glsl.contains("float wExact = (1.0 - hudAlpha) * vignetteGain;"), glsl);
+            assertTrue(glsl.contains("w = -1.0;"), glsl);
             for (int i = 0; i < outputs; i++) {
                 assertTrue(glsl.contains("layout(binding = " + (50 + i)
                         + ", rgba8) uniform readonly image2D generatedWorld" + i + ";"), glsl);
