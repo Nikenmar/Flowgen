@@ -102,7 +102,7 @@ final class McFlowPipelines implements AutoCloseable {
             for (int l = 0; l < LEVELS; l++) {
                 int inVecs = (l == 0) ? 1 : config.encVecs(l - 1);
                 int outVecs = config.encVecs(l);
-                String s2Key = "mcflow_v3_s2_" + inVecs + "_" + outVecs + "_" + variant;
+                String s2Key = "mcflow_v5_s2_" + inVecs + "_" + outVecs + "_" + variant;
                 this.encS2[l] = dedup.computeIfAbsent(s2Key, k -> add(McFlowPipeline.create(
                         context, k, "conv3x3_s2_" + inVecs + "x" + outVecs + ".comp",
                         McFlowShaders.conv3x3S2Act(fp16, flow32f, inVecs, outVecs),
@@ -152,7 +152,7 @@ final class McFlowPipelines implements AutoCloseable {
                 int decV = config.decVecs(level);
                 int corrMode = (level == 0) ? 0 : (level == LEVELS - 1 ? 2 : 1);
                 boolean gated = config.usePriorGate() && level > 0;
-                String projKey = (gated ? "mcflow_v4_proj_g_l" : "mcflow_v3_proj_l")
+                String projKey = (gated ? "mcflow_v5_proj_g_l" : "mcflow_v5_proj_l")
                         + level + "_" + encV + "_" + decV + "_c" + corrMode + "_" + variant;
                 this.decProj[level] = dedup.computeIfAbsent(projKey, k -> add(McFlowPipeline.create(
                         context, k, "level_corr_proj_l" + level + ".comp",
@@ -168,7 +168,7 @@ final class McFlowPipelines implements AutoCloseable {
                         6 * Integer.BYTES)));
 
                 boolean hasCtx = l > 0;
-                String headKey = "mcflow_v3_head_" + decV + "_" + (hasCtx ? "ctx" : "noctx") + "_" + variant;
+                String headKey = "mcflow_v5_head_" + decV + "_" + (hasCtx ? "ctx" : "noctx") + "_" + variant;
                 this.decHead[l] = dedup.computeIfAbsent(headKey, k -> add(McFlowPipeline.create(
                         context, k, "flow_ctx_head_" + decV + ".comp",
                         McFlowShaders.flowCtxHead(fp16, flow32f, decV, hasCtx),
@@ -185,7 +185,7 @@ final class McFlowPipelines implements AutoCloseable {
             int enc1V = config.encVecs(0);
             int refV = config.refinerVecs();
             this.refinerPrepProj = add(McFlowPipeline.create(
-                    context, "mcflow_v3_ref_prep_" + enc1V + "_" + refV + "_" + variant,
+                    context, "mcflow_v5_ref_prep_" + enc1V + "_" + refV + "_" + variant,
                     "refiner_prep_proj.comp",
                     McFlowShaders.refinerPrepProj(fp16, flow32f, enc1V, refV),
                     new int[]{SSBO, SAMPLER, SAMPLER, SAMPLER, SAMPLER, SAMPLER, SAMPLER, SAMPLER, IMAGE, IMAGE},
@@ -199,7 +199,7 @@ final class McFlowPipelines implements AutoCloseable {
                     6 * Integer.BYTES)));
 
             this.refinerHead = add(McFlowPipeline.create(
-                    context, "mcflow_v3_ref_head_" + refV + "_" + variant, "refiner_head.comp",
+                    context, "mcflow_v5_ref_head_" + refV + "_" + variant, "refiner_head.comp",
                     McFlowShaders.refinerHead(fp16, flow32f, refV),
                     new int[]{SSBO, IMAGE, IMAGE, IMAGE, IMAGE},
                     7 * Integer.BYTES));
@@ -260,6 +260,10 @@ final class McFlowPipelines implements AutoCloseable {
 
     McFlowWeightBuffer weightBuffer() {
         return weightBuffer;
+    }
+
+    boolean fp16() {
+        return fp16;
     }
 
     int flow2Format() {
