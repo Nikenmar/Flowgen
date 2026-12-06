@@ -109,7 +109,7 @@ dependencies {
 // LWJGL finds a native by asking the classpath for windows/x64/org/lwjgl/<name>, so the
 // library only has to be at that path inside some jar on the classpath. Ours will do.
 tasks.named<Jar>("jar") {
-    from("LICENSE")
+    from("LICENSE", "THIRD_PARTY_LICENSES.txt")
     from(provider { shadercNatives.map(::zipTree) }) {
         include("windows/**")
     }
