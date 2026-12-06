@@ -228,7 +228,7 @@ final class McFlowPipelines implements AutoCloseable {
                 model.totalParams(),
                 (compiled.weightBuffer.sizeBytes() + 1023L) / 1024L,
                 fp16 ? "fp16" : "fp32",
-                compiled.weightBuffer.deviceLocal() ? "DEVICE_LOCAL" : "HOST_VISIBLE",
+                compiled.weightBuffer.pureDeviceLocal() ? "PURE_DEVICE_LOCAL" : "DEVICE_LOCAL",
                 flow32f ? "RG32F/RGBA32F" : "RGBA16F",
                 externalModelPath != null ? externalModelPath : "bundled"
         );

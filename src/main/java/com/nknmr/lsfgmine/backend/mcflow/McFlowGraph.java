@@ -515,10 +515,13 @@ final class McFlowGraph implements AutoCloseable {
                 && !needEncodePrev
                 && lastFlowSequence == frameSeq - 1;
 
-        // 1. Update device-local FrameParams UBO in-order on the GPU command stream
+        // 1. Upload weights once into pure DEVICE_LOCAL VRAM (if needed) + update FrameParams UBO
         stageBarrier(stack, cmd,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        if (pipelines.weightBuffer().needsUpload()) {
+            pipelines.weightBuffer().recordUpload(cmd);
+        }
         ByteBuffer uboData = stack.malloc(FRAME_PARAMS_BYTES);
         writeFrameParams(uboData, inputs.homography01(), inputs.homography10(), hasPrevRes);
         vkCmdUpdateBuffer(cmd, frameParamsBuffer, 0L, uboData);
