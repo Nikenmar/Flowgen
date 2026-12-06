@@ -159,6 +159,29 @@ class SoftwarePacerTest {
     }
 
     @Test
+    void recoversFastFromPostSpikePeriodOverestimateWithoutLowFpsRatchet() {
+        // Mirrors a 2x 50 ms hitch snapping periodNanos to 49 ms while the GPU immediately
+        // returns to 13.5 ms uncapped. Must shed the stale lead rapidly instead of stalling
+        // at ~30 FPS for 1.5+ seconds.
+        SoftwarePacer pacer = new SoftwarePacer();
+        long estPeriod = 49 * MS;
+        long now = 0L;
+        for (int i = 0; i < 15; i++) {
+            long step = estPeriod / 2;
+            SoftwarePacer.BatchTiming t = pacer.planBatch(now, estPeriod, step, 2, true);
+            long batchEnd = t.baseNanos() + t.stepNanos() + 250_000L;
+            long actualGpuReady = now + 13_500_000L;
+            long nextReady = Math.max(batchEnd, actualGpuReady);
+            long cycle = nextReady - now;
+            estPeriod = estPeriod + Math.round((cycle - estPeriod) * 0.2d);
+            now = nextReady;
+        }
+        assertTrue(estPeriod < 22_000_000L,
+                "Expected rapid recovery from 49 ms post-spike period within 15 frames, stuck at "
+                        + (estPeriod / 1e6) + " ms");
+    }
+
+    @Test
     void noisyShaderWorkloadMaintainsEvenCadenceWithoutDrift() {
         // Real Iris shader packs fluctuate by +/- 1.0 ms frame to frame around ~11.5 ms (2x)
         // and ~15.7 ms (4x). Verify cadence remains smooth with zero FPS drift.

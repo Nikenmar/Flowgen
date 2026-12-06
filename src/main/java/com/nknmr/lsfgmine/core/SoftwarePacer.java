@@ -78,10 +78,22 @@ public final class SoftwarePacer {
             // next frame interval and the cell stays empty). Proportional gain with zero
             // deadband converges smoothly to the exact GPU period with zero steady-state lag.
             if (queuePressing && clampedLead > 0L) {
-                long basePull = Math.min(clampedLead / PULL_BASE_GAIN_DIV, safeStep / PULL_BASE_MAX_DIV);
-                long stepTrim = Math.min(
-                        clampedLead / (PULL_BASE_GAIN_DIV * safeOutputs),
-                        safeStep / PULL_STEP_MAX_DIV);
+                // When the GPU finished more than half an output step ahead while another
+                // rendered frame is already queued in the handoff cell, periodNanos is grossly
+                // overestimated (e.g. right after a transient hitch). Shed that stale lead faster
+                // so the pacer does not trap the game in a 1-2 s low-FPS ratchet, while keeping
+                // gentle steady-state gains whenever lead <= safeStep / 2.
+                long basePull;
+                long stepTrim;
+                if (lead > safeStep / 2L) {
+                    basePull = Math.min(clampedLead / 2L, safeStep / 2L);
+                    stepTrim = Math.min(clampedLead / (2L * safeOutputs), safeStep / 4L);
+                } else {
+                    basePull = Math.min(clampedLead / PULL_BASE_GAIN_DIV, safeStep / PULL_BASE_MAX_DIV);
+                    stepTrim = Math.min(
+                            clampedLead / (PULL_BASE_GAIN_DIV * safeOutputs),
+                            safeStep / PULL_STEP_MAX_DIV);
+                }
                 base = readyAtNanos + clampedLead - basePull;
                 pacedStep = Math.max(MIN_STEP_NANOS, safeStep - stepTrim);
             } else {

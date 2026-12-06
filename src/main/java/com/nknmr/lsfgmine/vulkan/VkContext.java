@@ -15,11 +15,14 @@ import org.lwjgl.PointerBuffer;
 import org.lwjgl.vulkan.EXTDebugUtils;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.vulkan.EXTGlobalPriority;
+import org.lwjgl.vulkan.KHRGlobalPriority;
 import org.lwjgl.vulkan.VkApplicationInfo;
 import org.lwjgl.vulkan.VkCommandPoolCreateInfo;
 import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkDeviceCreateInfo;
 import org.lwjgl.vulkan.VkDeviceQueueCreateInfo;
+import org.lwjgl.vulkan.VkDeviceQueueGlobalPriorityCreateInfoKHR;
 import org.lwjgl.vulkan.VkExtensionProperties;
 import org.lwjgl.vulkan.VkInstance;
 import org.lwjgl.vulkan.VkInstanceCreateInfo;
@@ -534,9 +537,15 @@ public final class VkContext implements AutoCloseable {
         if (queueFamilyIndex < 0) {
             throw new VkUtil.VulkanException("Selected Vulkan device cannot present to the window surface");
         }
-        // Request a second queue in the same family when available so compute (LSFG graph +
+        // Request a second queue in the same family when available so compute (frame-gen graph +
         // OpenGL semaphore waits) runs on its own submission stream without blocking present
-        // blits on queue 0.
+        // blits on queue 0, while avoiding cross-family CONCURRENT image sharing overhead.
+        //
+        // Both queues MUST share priority 1.0f: NVIDIA GPUs report discreteQueuePriorities = 2,
+        // so passing 0.5f drops computeQueue into the LOW hardware priority bucket where a 100%-GPU
+        // OpenGL shader pack (Iris + Distant Horizons) starves compute dispatches by 10-13x.
+        // When VK_KHR_global_priority / VK_EXT_global_priority is available, also ask for global
+        // HIGH priority with automatic fallback if the OS refuses HIGH without elevated privileges.
         boolean dedicatedComputeQueue = queueFamilyQueueCount(physicalDevice, queueFamilyIndex) >= 2;
 
         try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -545,7 +554,7 @@ public final class VkContext implements AutoCloseable {
                     .sType(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO)
                     .queueFamilyIndex(queueFamilyIndex)
                     .pQueuePriorities(dedicatedComputeQueue
-                            ? stack.floats(1.0f, 0.5f)
+                            ? stack.floats(1.0f, 1.0f)
                             : stack.floats(1.0f));
 
             List<String> required = new ArrayList<>(requiredDeviceExtensions());
@@ -582,6 +591,15 @@ public final class VkContext implements AutoCloseable {
                             && present.contains(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
             if (fullScreenExclusiveControl) {
                 required.add(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+            }
+            String globalPriorityExt = null;
+            if (present.contains(KHRGlobalPriority.VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME)) {
+                globalPriorityExt = KHRGlobalPriority.VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME;
+            } else if (present.contains(EXTGlobalPriority.VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME)) {
+                globalPriorityExt = EXTGlobalPriority.VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME;
+            }
+            if (globalPriorityExt != null) {
+                required.add(globalPriorityExt);
             }
             PointerBuffer extensionNames = stack.mallocPointer(required.size());
             for (String extension : required) {
@@ -635,6 +653,14 @@ public final class VkContext implements AutoCloseable {
                 );
             }
 
+            VkDeviceQueueGlobalPriorityCreateInfoKHR globalPriorityInfo = null;
+            if (globalPriorityExt != null) {
+                globalPriorityInfo = VkDeviceQueueGlobalPriorityCreateInfoKHR.calloc(stack)
+                        .sType(KHRGlobalPriority.VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR)
+                        .globalPriority(EXTGlobalPriority.VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR);
+                queueCreateInfo.get(0).pNext(globalPriorityInfo.address());
+            }
+
             VkDeviceCreateInfo createInfo = VkDeviceCreateInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO)
                     .pNext(features.address())
@@ -642,7 +668,19 @@ public final class VkContext implements AutoCloseable {
                     .ppEnabledExtensionNames(extensionNames);
 
             PointerBuffer pDevice = stack.mallocPointer(1);
-            VkUtil.check(vkCreateDevice(physicalDevice, createInfo, null, pDevice), "vkCreateDevice");
+            String globalPriorityLabel = globalPriorityInfo != null ? "HIGH" : "default";
+            int createResult = vkCreateDevice(physicalDevice, createInfo, null, pDevice);
+            if (createResult != 0 && globalPriorityInfo != null
+                    && (createResult == KHRGlobalPriority.VK_ERROR_NOT_PERMITTED_KHR
+                            || createResult == org.lwjgl.vulkan.VK10.VK_ERROR_INITIALIZATION_FAILED)) {
+                queueCreateInfo.get(0).pNext(0L);
+                globalPriorityLabel = "default (HIGH denied: " + createResult + ")";
+                createResult = vkCreateDevice(physicalDevice, createInfo, null, pDevice);
+            }
+            VkUtil.check(createResult, "vkCreateDevice");
+            LSFGMine.LOGGER.info(
+                    "Vulkan queues ready: family={}, dedicatedCompute={}, priority=1.0, globalPriority={}",
+                    queueFamilyIndex, dedicatedComputeQueue, globalPriorityLabel);
             VkDevice device = new VkDevice(pDevice.get(0), physicalDevice, createInfo, API_VERSION);
 
             PointerBuffer pQueue = stack.mallocPointer(1);
