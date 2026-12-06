@@ -13,6 +13,7 @@ import com.nikenmar.flowgen.Flowgen;
 import com.nikenmar.flowgen.backend.BackendAvailability;
 import com.nikenmar.flowgen.backend.BackendRegistry;
 import com.nikenmar.flowgen.backend.FrameGeneratorBackend;
+import com.nikenmar.flowgen.backend.lsfg.LsfgBackend;
 import com.nikenmar.flowgen.compat.BorderlessWindow;
 import com.nikenmar.flowgen.config.FlowgenConfig;
 import com.nikenmar.flowgen.config.FlowgenPathScreen;
@@ -45,6 +46,8 @@ import net.minecraft.resources.ResourceLocation;
  * screen entry stays in place for packs without it.
  */
 public final class SodiumConfigPage implements ConfigEntryPoint {
+    public static final ResourceLocation CONFIGURE_LSFG_PATH_ID = id("configure_lsfg_path");
+
     private static ResourceLocation id(String path) {
         return ResourceLocation.fromNamespaceAndPath(Flowgen.MOD_ID, path);
     }
@@ -203,6 +206,11 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
         return Component.literal(backend.shortName());
     }
 
+    private static boolean shouldShowConfigureLsfgPath(ConfigState state) {
+        return state.readEnumOption(id("backend"), BackendChoice.class) == BackendChoice.LSFG
+                && !BackendRegistry.global().resolve(LsfgBackend.ID).checkAvailability().available();
+    }
+
     private static OptionGroupBuilder generationGroup(ConfigBuilder builder) {
         return builder.createOptionGroup()
                 .setName(Component.translatable("flowgen.options.group"))
@@ -236,14 +244,14 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
                                 () -> BackendChoice.fromId(FlowgenConfig.backend())
                         )
                         .setStorageHandler(FlowgenConfig::save))
-                .addOption(builder.createExternalButtonOption(id("configure_lsfg_path"))
+                .addOption(builder.createExternalButtonOption(CONFIGURE_LSFG_PATH_ID)
                         .setName(Component.translatable("flowgen.options.lsfg_path.button"))
                         .setTooltip(Component.translatable("flowgen.options.lsfg_path.button.tooltip"))
                         .setEnabledProvider(
-                                state -> state.readEnumOption(id("backend"), BackendChoice.class)
-                                        == BackendChoice.LSFG,
+                                SodiumConfigPage::shouldShowConfigureLsfgPath,
                                 id("backend"),
-                                ConfigState.UPDATE_ON_REBUILD
+                                ConfigState.UPDATE_ON_REBUILD,
+                                ConfigState.UPDATE_ON_APPLY
                         )
                         .setScreenConsumer(parent ->
                                 Minecraft.getInstance().setScreen(new FlowgenPathScreen(parent))))

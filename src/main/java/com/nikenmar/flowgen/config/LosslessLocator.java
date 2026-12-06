@@ -57,6 +57,8 @@ public final class LosslessLocator {
 
     private static Path cached;
     private static boolean searched;
+    private static String cachedConfiguredKey;
+    private static Path cachedConfiguredPath;
 
     private LosslessLocator() {
     }
@@ -70,7 +72,13 @@ public final class LosslessLocator {
     public static synchronized Path find() {
         String configured = FlowgenConfig.dllPath();
         if (!configured.isEmpty()) {
-            return resolveConfiguredPath(configured);
+            if (configured.equals(cachedConfiguredKey)) {
+                return cachedConfiguredPath;
+            }
+            Path resolved = resolveConfiguredPath(configured);
+            cachedConfiguredKey = configured;
+            cachedConfiguredPath = resolved;
+            return resolved;
         }
         return findAutoDetected();
     }
@@ -158,6 +166,8 @@ public final class LosslessLocator {
     public static synchronized void invalidate() {
         searched = false;
         cached = null;
+        cachedConfiguredKey = null;
+        cachedConfiguredPath = null;
         GENERATION.incrementAndGet();
     }
 

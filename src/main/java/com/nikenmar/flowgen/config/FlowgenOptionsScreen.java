@@ -57,7 +57,8 @@ public final class FlowgenOptionsScreen extends OptionsSubScreen {
                 .width(150)
                 .tooltip(Tooltip.create(Component.translatable("flowgen.options.lsfg_path.button.tooltip")))
                 .build();
-        configurePathButton.active = LsfgBackend.ID.equals(BackendRegistry.active().id());
+        configurePathButton.visible = shouldShowConfigurePath(BackendRegistry.active().id());
+        configurePathButton.active = configurePathButton.visible;
 
         this.list.addSmall(enabledOption(), backendOption());
         this.list.addSmall(multiplierOption(), flowScaleOption());
@@ -84,11 +85,18 @@ public final class FlowgenOptionsScreen extends OptionsSubScreen {
                     FlowgenConfig.setBackend(value);
                     FlowgenConfig.save();
                     if (configurePathButton != null) {
-                        configurePathButton.active = LsfgBackend.ID.equals(value);
+                        boolean show = shouldShowConfigurePath(value);
+                        configurePathButton.visible = show;
+                        configurePathButton.active = show;
                     }
                     Presentation.setEnabled(FlowgenConfig.enabled());
                 }
         );
+    }
+
+    private static boolean shouldShowConfigurePath(String backendId) {
+        return LsfgBackend.ID.equals(backendId)
+                && !BackendRegistry.global().resolve(LsfgBackend.ID).checkAvailability().available();
     }
 
     private static Component backendValueLabel(String backendId) {

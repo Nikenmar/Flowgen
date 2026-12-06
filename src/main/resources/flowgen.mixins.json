@@ -2,6 +2,7 @@
   "required": true,
   "minVersion": "0.8.5",
   "package": "com.nikenmar.flowgen.mixin",
+  "plugin": "com.nikenmar.flowgen.mixin.FlowgenMixinPlugin",
   "compatibilityLevel": "JAVA_21",
   "client": [
     "FrameRateMixin",
@@ -13,6 +14,7 @@
     "MinecraftReflexMixin",
     "OptionsSubScreenAccessor",
     "RenderSystemSwapMixin",
+    "SodiumOptionListMixin",
     "VideoSettingsMixin",
     "WindowMixin"
   ],
