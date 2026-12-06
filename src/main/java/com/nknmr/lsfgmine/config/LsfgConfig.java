@@ -38,6 +38,7 @@ public final class LsfgConfig {
     private static final String KEY_PERFORMANCE = "performance";
     private static final String KEY_HDR = "hdr";
     private static final String KEY_DLL_PATH = "lossless_dll_path";
+    private static final String KEY_MCFLOW_MODEL_PATH = "mcflow_model_path";
     private static final String KEY_PRESENT_TEST = "debug_present_test";
     private static final String KEY_VALIDATION = "debug_validation";
     private static final String KEY_LOW_LATENCY = "low_latency";
@@ -70,6 +71,7 @@ public final class LsfgConfig {
     private static boolean performance;
     private static boolean hdr;
     private static String dllPath = "";
+    private static String mcflowModelPath = "";
     private static String presentTest = "";
     private static boolean validation;
     private static int dumpFrames;
@@ -108,6 +110,7 @@ public final class LsfgConfig {
         performance = readBoolean(properties, KEY_PERFORMANCE, false);
         hdr = readBoolean(properties, KEY_HDR, false);
         dllPath = properties.getProperty(KEY_DLL_PATH, "").trim();
+        mcflowModelPath = properties.getProperty(KEY_MCFLOW_MODEL_PATH, "").trim();
         presentTest = properties.getProperty(KEY_PRESENT_TEST, "").trim();
         validation = readBoolean(properties, KEY_VALIDATION, false);
         dumpFrames = clamp(readInt(properties, KEY_DUMP_FRAMES, 0), 0, 16);
@@ -128,6 +131,7 @@ public final class LsfgConfig {
         properties.setProperty(KEY_PERFORMANCE, Boolean.toString(performance));
         properties.setProperty(KEY_HDR, Boolean.toString(hdr));
         properties.setProperty(KEY_DLL_PATH, dllPath);
+        properties.setProperty(KEY_MCFLOW_MODEL_PATH, mcflowModelPath);
         properties.setProperty(KEY_PRESENT_TEST, presentTest);
         properties.setProperty(KEY_VALIDATION, Boolean.toString(validation));
         properties.setProperty(KEY_DUMP_FRAMES, Integer.toString(dumpFrames));
@@ -245,6 +249,17 @@ public final class LsfgConfig {
     public static synchronized void setDllPath(String value) {
         load();
         dllPath = value == null ? "" : value.trim();
+    }
+
+    /** Optional path to an external {@code .mcfw} model file, or empty to use the bundled V1 model. */
+    public static synchronized String mcflowModelPath() {
+        load();
+        return mcflowModelPath;
+    }
+
+    public static synchronized void setMcflowModelPath(String value) {
+        load();
+        mcflowModelPath = value == null ? "" : value.trim();
     }
 
     /**

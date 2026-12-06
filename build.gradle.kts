@@ -68,6 +68,11 @@ dependencies {
     testImplementation(platform("org.junit:junit-bom:5.11.4"))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+    testRuntimeOnly("com.google.code.gson:gson:2.10.1")
+    testRuntimeOnly("org.joml:joml:1.10.5")
+    testRuntimeOnly("org.lwjgl:lwjgl:${prop("lwjgl_version")}")
+    testRuntimeOnly("org.lwjgl:lwjgl:${prop("lwjgl_version")}:natives-windows")
+    testRuntimeOnly("org.lwjgl:lwjgl-shaderc:${prop("lwjgl_version")}:natives-windows")
 
     // jarJar only packs the built artifact, so the development client would launch without
     // the Vulkan bindings and fail exactly where a user never would.
