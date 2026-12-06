@@ -439,12 +439,240 @@ final class McFlowShaders {
     }
 
     /**
+     * Pass 3b (MCFlow v2): Computes 8-channel multi-hypothesis cues ({@code 2 x RGBA16F}) for
+     * {@code PriorGate} on levels L5..L2 (matching PyTorch {@code PriorGate.forward} bit-for-bit).
+     */
+    static String priorCues(boolean fp16, boolean flow32f, int levelIdx, int encVecs) {
+        boolean coarsest = (levelIdx == 4);
+        StringBuilder sb = new StringBuilder(4096);
+        sb.append(preamble(fp16, flow32f));
+        sb.append("""
+                layout(local_size_x = 16, local_size_y = 8) in;
+                layout(std140, binding = 0) uniform FrameParams {
+                    vec4 h01Row0;
+                    vec4 h01Row1;
+                    vec4 h01Row2;
+                    vec4 h10Row0;
+                    vec4 h10Row1;
+                    vec4 h10Row2;
+                    vec4 flags;
+                } frameParams;
+                layout(binding = 1, rgba16f) uniform readonly image2DArray featAImg;
+                layout(binding = 2) uniform sampler2DArray featBTex;
+                layout(binding = 3) uniform sampler2D prevFlowTex;
+                layout(binding = 4, rgba16f) uniform writeonly image2DArray outCuesImg;
+                layout(push_constant) uniform Push {
+                    int w;
+                    int h;
+                    int dirFlag;
+                    int pad;
+                } push;
+
+                vec2 evalHomography(vec2 uv, int dirFlag) {
+                    vec4 r0 = (dirFlag == 0) ? frameParams.h01Row0 : frameParams.h10Row0;
+                    vec4 r1 = (dirFlag == 0) ? frameParams.h01Row1 : frameParams.h10Row1;
+                    vec4 r2 = (dirFlag == 0) ? frameParams.h01Row2 : frameParams.h10Row2;
+                    float qx = r0.x * uv.x + r0.y * uv.y + r0.z;
+                    float qy = r1.x * uv.x + r1.y * uv.y + r1.z;
+                    float qz = r2.x * uv.x + r2.y * uv.y + r2.z;
+                    if (qz > 1.0e-4) {
+                        return clamp(vec2(qx / qz, qy / qz) - uv, vec2(-0.75), vec2(0.75));
+                    }
+                    return vec2(0.0);
+                }
+
+                void main() {
+                    int ox = int(gl_GlobalInvocationID.x);
+                    int oy = int(gl_GlobalInvocationID.y);
+                    if (ox >= push.w || oy >= push.h) return;
+
+                    vec2 uv = (vec2(ox, oy) + 0.5) / vec2(push.w, push.h);
+                    vec2 fRot = evalHomography(uv, push.dirFlag);
+                """);
+        if (!coarsest) {
+            sb.append("    vec2 fParent = textureLod(prevFlowTex, uv, 0.0).xy;\n");
+        }
+        sb.append("    float invCh = ").append(1.0f / (encVecs * 4)).append(";\n");
+        sb.append("    float sumSqA = 0.0;\n");
+        for (int iv = 0; iv < encVecs; iv++) {
+            sb.append("    vec4 fa").append(iv)
+                    .append(" = imageLoad(featAImg, ivec3(ox, oy, ").append(iv).append("));\n");
+            sb.append("    sumSqA += dot(fa").append(iv).append(", fa").append(iv).append(");\n");
+        }
+        sb.append("    float invNormA = 1.0 / max(sqrt(sumSqA), 1.0e-4);\n\n");
+
+        // Candidate: fRot
+        sb.append("    vec2 uvRot = uv + fRot;\n");
+        sb.append("    float dotRot = 0.0, sqRot = 0.0, l1Rot = 0.0;\n");
+        for (int iv = 0; iv < encVecs; iv++) {
+            sb.append("    { vec4 b = textureLod(featBTex, vec3(uvRot, ").append(iv)
+                    .append(".0), 0.0); dotRot += dot(fa").append(iv).append(", b); sqRot += dot(b, b); ")
+                    .append("vec4 d = abs(fa").append(iv).append(" - b); l1Rot += d.x + d.y + d.z + d.w; }\n");
+        }
+        sb.append("    float cosRot = dotRot * invNormA / max(sqrt(sqRot), 1.0e-4);\n");
+        sb.append("    l1Rot *= invCh;\n\n");
+
+        // Candidate: fZero (0, 0)
+        sb.append("    float dotZero = 0.0, sqZero = 0.0, l1Zero = 0.0;\n");
+        for (int iv = 0; iv < encVecs; iv++) {
+            sb.append("    { vec4 b = textureLod(featBTex, vec3(uv, ").append(iv)
+                    .append(".0), 0.0); dotZero += dot(fa").append(iv).append(", b); sqZero += dot(b, b); ")
+                    .append("vec4 d = abs(fa").append(iv).append(" - b); l1Zero += d.x + d.y + d.z + d.w; }\n");
+        }
+        sb.append("    float cosZero = dotZero * invNormA / max(sqrt(sqZero), 1.0e-4);\n");
+        sb.append("    l1Zero *= invCh;\n\n");
+
+        if (coarsest) {
+            sb.append("    vec4 cue0 = vec4(cosRot, l1Rot, cosZero, l1Zero);\n");
+            sb.append("    vec4 cue1 = vec4(cosZero - cosRot, l1Rot - l1Zero, abs(fRot.x) * 8.0, abs(fRot.y) * 8.0);\n");
+        } else {
+            sb.append("    vec2 uvPar = uv + fParent;\n");
+            sb.append("    float dotPar = 0.0, sqPar = 0.0, l1Par = 0.0;\n");
+            for (int iv = 0; iv < encVecs; iv++) {
+                sb.append("    { vec4 b = textureLod(featBTex, vec3(uvPar, ").append(iv)
+                        .append(".0), 0.0); dotPar += dot(fa").append(iv).append(", b); sqPar += dot(b, b); ")
+                        .append("vec4 d = abs(fa").append(iv).append(" - b); l1Par += d.x + d.y + d.z + d.w; }\n");
+            }
+            sb.append("    float cosPar = dotPar * invNormA / max(sqrt(sqPar), 1.0e-4);\n");
+            sb.append("    l1Par *= invCh;\n");
+            sb.append("    vec2 df = fParent - fRot;\n");
+            sb.append("    float diffMag = sqrt(dot(df, df) + 1.0e-8) * 8.0;\n");
+            sb.append("    float rotMag = sqrt(dot(fRot, fRot) + 1.0e-8) * 8.0;\n");
+            sb.append("    vec4 cue0 = vec4(cosPar, l1Par, cosZero, l1Zero);\n");
+            sb.append("    vec4 cue1 = vec4(cosRot, l1Rot, diffMag, rotMag);\n");
+        }
+        sb.append("    imageStore(outCuesImg, ivec3(ox, oy, 0), cue0);\n");
+        sb.append("    imageStore(outCuesImg, ivec3(ox, oy, 1), cue1);\n");
+        sb.append("}\n");
+        return sb.toString();
+    }
+
+    /**
+     * Pass 3c (MCFlow v2): {@code Conv3x3(8 -> K)} + hard {@code argmax} candidate selection
+     * writing the winning initial flow directly into {@code flowInitOutImg}.
+     */
+    static String priorSelect(boolean fp16, boolean flow32f, int levelIdx) {
+        boolean coarsest = (levelIdx == 4);
+        StringBuilder sb = new StringBuilder(3072);
+        sb.append(preamble(fp16, flow32f));
+        sb.append("""
+                layout(local_size_x = 16, local_size_y = 8) in;
+                layout(std430, binding = 0) readonly buffer Weights {
+                    W4 data[];
+                } weights;
+                layout(std140, binding = 1) uniform FrameParams {
+                    vec4 h01Row0;
+                    vec4 h01Row1;
+                    vec4 h01Row2;
+                    vec4 h10Row0;
+                    vec4 h10Row1;
+                    vec4 h10Row2;
+                    vec4 flags;
+                } frameParams;
+                layout(binding = 2, rgba16f) uniform readonly image2DArray inImg;
+                layout(binding = 3) uniform sampler2D prevFlowTex;
+                layout(binding = 4, FLOW2_FMT) uniform writeonly image2D flowInitOutImg;
+                layout(push_constant) uniform Push {
+                    int w;
+                    int h;
+                    int dirFlag;
+                    int weightOff;
+                    int biasOff;
+                } push;
+
+                shared W4 tile[2][10][18];
+
+                vec2 evalHomography(vec2 uv, int dirFlag) {
+                    vec4 r0 = (dirFlag == 0) ? frameParams.h01Row0 : frameParams.h10Row0;
+                    vec4 r1 = (dirFlag == 0) ? frameParams.h01Row1 : frameParams.h10Row1;
+                    vec4 r2 = (dirFlag == 0) ? frameParams.h01Row2 : frameParams.h10Row2;
+                    float qx = r0.x * uv.x + r0.y * uv.y + r0.z;
+                    float qy = r1.x * uv.x + r1.y * uv.y + r1.z;
+                    float qz = r2.x * uv.x + r2.y * uv.y + r2.z;
+                    if (qz > 1.0e-4) {
+                        return clamp(vec2(qx / qz, qy / qz) - uv, vec2(-0.75), vec2(0.75));
+                    }
+                    return vec2(0.0);
+                }
+
+                void main() {
+                    int lx = int(gl_LocalInvocationID.x);
+                    int ly = int(gl_LocalInvocationID.y);
+                    int tid = ly * 16 + lx;
+                    int baseX = int(gl_WorkGroupID.x) * 16 - 1;
+                    int baseY = int(gl_WorkGroupID.y) * 8 - 1;
+
+                    for (int idx = tid; idx < 180; idx += 128) {
+                        int ty = idx / 18;
+                        int tx = idx % 18;
+                        int gx = baseX + tx;
+                        int gy = baseY + ty;
+                        if (gx >= 0 && gx < push.w && gy >= 0 && gy < push.h) {
+                            tile[0][ty][tx] = W4(imageLoad(inImg, ivec3(gx, gy, 0)));
+                            tile[1][ty][tx] = W4(imageLoad(inImg, ivec3(gx, gy, 1)));
+                        } else {
+                            tile[0][ty][tx] = W4(0.0);
+                            tile[1][ty][tx] = W4(0.0);
+                        }
+                    }
+                    barrier();
+
+                    int ox = int(gl_GlobalInvocationID.x);
+                    int oy = int(gl_GlobalInvocationID.y);
+                    if (ox >= push.w || oy >= push.h) return;
+
+                    W4 acc = weights.data[push.biasOff];
+                    int wCursor = push.weightOff;
+                    for (int ky = 0; ky < 3; ky++) {
+                        int ty = ly + ky;
+                        for (int kx = 0; kx < 3; kx++) {
+                            int tx = lx + kx;
+                            for (int iv = 0; iv < 2; iv++) {
+                                W4 x = tile[iv][ty][tx];
+                                acc = fma(W4(x.x), weights.data[wCursor + 0], acc);
+                                acc = fma(W4(x.y), weights.data[wCursor + 1], acc);
+                                acc = fma(W4(x.z), weights.data[wCursor + 2], acc);
+                                acc = fma(W4(x.w), weights.data[wCursor + 3], acc);
+                                wCursor += 4;
+                            }
+                        }
+                    }
+
+                    vec4 lg = vec4(acc);
+                    vec2 uv = (vec2(ox, oy) + 0.5) / vec2(push.w, push.h);
+                """);
+        if (coarsest) {
+            sb.append("    vec2 fSel = (lg.y > lg.x) ? vec2(0.0) : evalHomography(uv, push.dirFlag);\n");
+        } else {
+            sb.append("""
+                        vec2 fSel;
+                        if (lg.y > lg.x && lg.y >= lg.z) {
+                            fSel = vec2(0.0);
+                        } else if (lg.z > lg.x && lg.z > lg.y) {
+                            fSel = evalHomography(uv, push.dirFlag);
+                        } else {
+                            fSel = textureLod(prevFlowTex, uv, 0.0).xy;
+                        }
+                    """);
+        }
+        sb.append("    imageStore(flowInitOutImg, ivec2(ox, oy), vec4(fSel, 0.0, 0.0));\n");
+        sb.append("}\n");
+        return sb.toString();
+    }
+
+    /**
      * Pass 4: Specialized fused per-level warp + L2-normalized local correlation + diff +
      * {@code Conv1x1(proj) + LeakyReLU(0.1)} with bank-conflict-free {@code sNormBW[encVecs][H][W]}
      * and native {@code W4} ({@code HFMA2}) projection accumulators.
      */
     static String levelCorrProj(
             boolean fp16, boolean flow32f, int levelIdx, int encVecs, int outVecs, int corrMode) {
+        return levelCorrProj(fp16, flow32f, levelIdx, encVecs, outVecs, corrMode, false);
+    }
+
+    static String levelCorrProj(
+            boolean fp16, boolean flow32f, int levelIdx, int encVecs, int outVecs,
+            int corrMode, boolean useGatedInit) {
         int r = (corrMode == 0) ? 1 : 2;
         int tileW = 16 + 2 * r;
         int tileH = 8 + 2 * r;
@@ -495,7 +723,7 @@ final class McFlowShaders {
         sb.append("shared W4 sNormBW[").append(encVecs).append("][").append(tileH)
                 .append("][").append(tileW).append("];\n\n");
 
-        if (coarsest) {
+        if (coarsest && !useGatedInit) {
             sb.append("""
                     vec2 evalHomography(vec2 uv, int dirFlag) {
                         vec4 r0 = (dirFlag == 0) ? frameParams.h01Row0 : frameParams.h10Row0;
@@ -534,7 +762,9 @@ final class McFlowShaders {
         sb.append("        int gx = clamp(baseX + tx, 0, push.w - 1);\n");
         sb.append("        int gy = clamp(baseY + ty, 0, push.h - 1);\n");
         sb.append("        vec2 uv = (vec2(gx, gy) + 0.5) * invSize;\n");
-        if (coarsest) {
+        if (useGatedInit) {
+            sb.append("        vec2 fInit = texelFetch(prevFlowTex, ivec2(gx, gy), 0).xy;\n");
+        } else if (coarsest) {
             sb.append("        vec2 fInit = evalHomography(uv, push.dirFlag);\n");
         } else {
             sb.append("        vec2 fInit = textureLod(prevFlowTex, uv, 0.0).xy;\n");
@@ -559,12 +789,15 @@ final class McFlowShaders {
         sb.append("    if (ox >= push.w || oy >= push.h) return;\n\n");
 
         sb.append("    vec2 uv = (vec2(ox, oy) + 0.5) * invSize;\n");
-        if (coarsest) {
+        if (useGatedInit) {
+            sb.append("    vec2 fInit = texelFetch(prevFlowTex, ivec2(ox, oy), 0).xy;\n");
+        } else if (coarsest) {
             sb.append("    vec2 fInit = evalHomography(uv, push.dirFlag);\n");
+            sb.append("    imageStore(flowInitOutImg, ivec2(ox, oy), vec4(fInit, 0.0, 0.0));\n");
         } else {
             sb.append("    vec2 fInit = textureLod(prevFlowTex, uv, 0.0).xy;\n");
+            sb.append("    imageStore(flowInitOutImg, ivec2(ox, oy), vec4(fInit, 0.0, 0.0));\n");
         }
-        sb.append("    imageStore(flowInitOutImg, ivec2(ox, oy), vec4(fInit, 0.0, 0.0));\n");
         sb.append("    vec2 wuv = uv + fInit;\n\n");
 
         sb.append("    float sumSqA = 0.0;\n");

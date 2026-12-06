@@ -60,6 +60,9 @@ final class McFlowPipelines implements AutoCloseable {
     private final McFlowPipeline[] decProj = new McFlowPipeline[LEVELS];
     private final McFlowPipeline[] decBlock = new McFlowPipeline[LEVELS];
     private final McFlowPipeline[] decHead = new McFlowPipeline[LEVELS];
+    private final McFlowPipeline[] gateCues = new McFlowPipeline[LEVELS];
+    private final McFlowPipeline gateConv1;
+    private final McFlowPipeline[] gateSelect = new McFlowPipeline[LEVELS];
     private final McFlowPipeline fbConsistency;
     private final McFlowPipeline refinerPrepProj;
     private final McFlowPipeline refinerBlock;
@@ -111,15 +114,46 @@ final class McFlowPipelines implements AutoCloseable {
                         6 * Integer.BYTES)));
             }
 
+            if (config.usePriorGate()) {
+                String gConvKey = "mcflow_v3_s1_2_nb_" + variant;
+                this.gateConv1 = dedup.computeIfAbsent(gConvKey, k -> add(McFlowPipeline.create(
+                        context, k, "conv3x3_s1_2.comp",
+                        McFlowShaders.conv3x3S1Act(fp16, flow32f, 2, false),
+                        new int[]{SSBO, IMAGE, IMAGE},
+                        6 * Integer.BYTES)));
+                for (int l = 1; l < LEVELS; l++) {
+                    final int level = l;
+                    int encV = config.encVecs(level);
+                    boolean coarsest = (level == LEVELS - 1);
+                    String cueKey = "mcflow_v4_gate_cues_" + (coarsest ? "k2" : "k3") + "_" + encV + "_" + variant;
+                    this.gateCues[level] = dedup.computeIfAbsent(cueKey, k -> add(McFlowPipeline.create(
+                            context, k, "prior_cues_l" + level + ".comp",
+                            McFlowShaders.priorCues(fp16, flow32f, level, encV),
+                            new int[]{UBO, IMAGE, SAMPLER, SAMPLER, IMAGE},
+                            4 * Integer.BYTES)));
+
+                    String selKey = "mcflow_v4_gate_sel_" + (coarsest ? "k2" : "k3") + "_" + variant;
+                    this.gateSelect[level] = dedup.computeIfAbsent(selKey, k -> add(McFlowPipeline.create(
+                            context, k, "prior_select_l" + level + ".comp",
+                            McFlowShaders.priorSelect(fp16, flow32f, level),
+                            new int[]{SSBO, UBO, IMAGE, SAMPLER, IMAGE},
+                            5 * Integer.BYTES)));
+                }
+            } else {
+                this.gateConv1 = null;
+            }
+
             for (int l = 0; l < LEVELS; l++) {
                 final int level = l;
                 int encV = config.encVecs(level);
                 int decV = config.decVecs(level);
                 int corrMode = (level == 0) ? 0 : (level == LEVELS - 1 ? 2 : 1);
-                String projKey = "mcflow_v3_proj_l" + level + "_" + encV + "_" + decV + "_c" + corrMode + "_" + variant;
+                boolean gated = config.usePriorGate() && level > 0;
+                String projKey = (gated ? "mcflow_v4_proj_g_l" : "mcflow_v3_proj_l")
+                        + level + "_" + encV + "_" + decV + "_c" + corrMode + "_" + variant;
                 this.decProj[level] = dedup.computeIfAbsent(projKey, k -> add(McFlowPipeline.create(
                         context, k, "level_corr_proj_l" + level + ".comp",
-                        McFlowShaders.levelCorrProj(fp16, flow32f, level, encV, decV, corrMode),
+                        McFlowShaders.levelCorrProj(fp16, flow32f, level, encV, decV, corrMode, gated),
                         new int[]{SSBO, UBO, IMAGE, SAMPLER, SAMPLER, SAMPLER, SAMPLER, IMAGE, IMAGE},
                         5 * Integer.BYTES)));
 
@@ -261,6 +295,18 @@ final class McFlowPipelines implements AutoCloseable {
 
     McFlowPipeline decHead(int level) {
         return decHead[level];
+    }
+
+    McFlowPipeline gateCues(int level) {
+        return gateCues[level];
+    }
+
+    McFlowPipeline gateConv1() {
+        return gateConv1;
+    }
+
+    McFlowPipeline gateSelect(int level) {
+        return gateSelect[level];
     }
 
     McFlowPipeline fbConsistency() {

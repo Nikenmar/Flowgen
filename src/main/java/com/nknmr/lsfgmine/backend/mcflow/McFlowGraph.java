@@ -142,7 +142,10 @@ final class McFlowGraph implements AutoCloseable {
     private final long[][] encS2Sets = new long[2][LEVELS];
     private final long[][] encS1Sets = new long[2][LEVELS];
     private final long[][][] decProjSets = new long[2][2][LEVELS]; // [parity][dir][level]
-    private final long[][] decB1Sets = new long[2][LEVELS];        // [dir][level]
+    private final long[][][] gateCuesSets = new long[2][2][LEVELS]; // [parity][dir][level] (v2 only, l=1..4)
+    private final long[][] gateConv1Sets = new long[2][LEVELS];      // [dir][level] (v2 only, l=1..4)
+    private final long[][] gateSelectSets = new long[2][LEVELS];     // [dir][level] (v2 only, l=1..4)
+    private final long[][] decB1Sets = new long[2][LEVELS];          // [dir][level]
     private final long[][] decB2Sets = new long[2][LEVELS];        // [dir][level]
     private final long[][] decHeadSets = new long[2][LEVELS];      // [dir][level]
     private final long[] fbConsistencySets = new long[2];          // [parity]
@@ -262,7 +265,7 @@ final class McFlowGraph implements AutoCloseable {
             }
 
             // 2. Create descriptor pool with generous headroom
-            int maxSets = 96 + 8 * Math.max(1, generatedCount);
+            int maxSets = 160 + 8 * Math.max(1, generatedCount);
             createdPool = createDescriptorPool(context, maxSets);
             this.descriptorPool = createdPool;
 
@@ -307,17 +310,28 @@ final class McFlowGraph implements AutoCloseable {
                         long prevFlowView = (l < LEVELS - 1) ? decFlow[dir][l + 1].view() : dummyFlow.view();
                         long prevCtxView = (l < LEVELS - 1) ? decCtx[dir][l + 1].view() : dummyCtx.view();
                         long prevResView = (l == LEVELS - 1) ? residualFlow[prev].view() : dummyFlow.view();
+                        boolean gated = config.usePriorGate() && l > 0;
+                        if (gated) {
+                            gateCuesSets[parity][dir][l] = allocSet(pipelines.gateCues(l));
+                            updateSet(gateCuesSets[parity][dir][l], new DescWrite[]{
+                                    DescWrite.ubo(0, frameParamsBuffer),
+                                    DescWrite.image(1, encPyr[slotA][l].view()),
+                                    DescWrite.sampler(2, encPyr[slotB][l].view(), sampler),
+                                    DescWrite.sampler(3, prevFlowView, sampler),
+                                    DescWrite.image(4, decPingA[dir][l].view())
+                            });
+                        }
                         decProjSets[parity][dir][l] = allocSet(pipelines.decProj(l));
                         updateSet(decProjSets[parity][dir][l], new DescWrite[]{
                                 DescWrite.ssbo(0, weightBuf),
                                 DescWrite.ubo(1, frameParamsBuffer),
                                 DescWrite.image(2, encPyr[slotA][l].view()),
                                 DescWrite.sampler(3, encPyr[slotB][l].view(), sampler),
-                                DescWrite.sampler(4, prevFlowView, sampler),
+                                DescWrite.sampler(4, gated ? decFlowInit[dir][l].view() : prevFlowView, sampler),
                                 DescWrite.sampler(5, prevCtxView, sampler),
                                 DescWrite.sampler(6, prevResView, sampler),
                                 DescWrite.image(7, decPingA[dir][l].view()),
-                                DescWrite.image(8, decFlowInit[dir][l].view())
+                                DescWrite.image(8, gated ? dummyFlow.view() : decFlowInit[dir][l].view())
                         });
                     }
                 }
@@ -325,6 +339,23 @@ final class McFlowGraph implements AutoCloseable {
 
             for (int dir = 0; dir < 2; dir++) {
                 for (int l = 0; l < LEVELS; l++) {
+                    if (config.usePriorGate() && l > 0) {
+                        long prevFlowView = (l < LEVELS - 1) ? decFlow[dir][l + 1].view() : dummyFlow.view();
+                        gateConv1Sets[dir][l] = allocSet(pipelines.gateConv1());
+                        updateSet(gateConv1Sets[dir][l], new DescWrite[]{
+                                DescWrite.ssbo(0, weightBuf),
+                                DescWrite.image(1, decPingA[dir][l].view()),
+                                DescWrite.image(2, decPingB[dir][l].view())
+                        });
+                        gateSelectSets[dir][l] = allocSet(pipelines.gateSelect(l));
+                        updateSet(gateSelectSets[dir][l], new DescWrite[]{
+                                DescWrite.ssbo(0, weightBuf),
+                                DescWrite.ubo(1, frameParamsBuffer),
+                                DescWrite.image(2, decPingB[dir][l].view()),
+                                DescWrite.sampler(3, prevFlowView, sampler),
+                                DescWrite.image(4, decFlowInit[dir][l].view())
+                        });
+                    }
                     decB1Sets[dir][l] = allocSet(pipelines.decBlock(l));
                     updateSet(decB1Sets[dir][l], new DescWrite[]{
                             DescWrite.ssbo(0, weightBuf),
@@ -657,6 +688,7 @@ final class McFlowGraph implements AutoCloseable {
 
     /** Dispatches both 0->1 and 1->0 flow decoders in lockstep waves from L5 down to L1. */
     private void recordEstimateLockstep(MemoryStack stack, VkCommandBuffer cmd, int parity) {
+        ByteBuffer push4 = stack.malloc(4 * Integer.BYTES);
         ByteBuffer push5 = stack.malloc(5 * Integer.BYTES);
         ByteBuffer push6 = stack.malloc(6 * Integer.BYTES);
         ByteBuffer push7 = stack.malloc(7 * Integer.BYTES);
@@ -666,6 +698,55 @@ final class McFlowGraph implements AutoCloseable {
             int h = levelH[l];
             int gx = ceilDiv(w, 16);
             int gy = ceilDiv(h, 8);
+
+            // Optional MCFlow v2 PriorGate waves (L5..L2): select world H vs hand 0 vs parent flow.
+            if (config.usePriorGate() && l > 0) {
+                // Wave G1: 8-channel multi-hypothesis cues -> decPingA[dir][l]
+                McFlowPipeline cuePipe = pipelines.gateCues(l);
+                LsfgPass.computeBarrier(cmd);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cuePipe.pipeline());
+                push4.putInt(0, w).putInt(4, h).putInt(12, 0);
+                for (int dir = 0; dir < 2; dir++) {
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cuePipe.pipelineLayout(),
+                            0, stack.longs(gateCuesSets[parity][dir][l]), null);
+                    push4.putInt(8, dir);
+                    vkCmdPushConstants(cmd, cuePipe.pipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, push4);
+                    vkCmdDispatch(cmd, gx, gy, 1);
+                }
+
+                // Wave G2: Conv3x3(8->8) + LeakyReLU -> decPingB[dir][l]
+                McFlowPipeline gConvPipe = pipelines.gateConv1();
+                LsfgPass.computeBarrier(cmd);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, gConvPipe.pipeline());
+                push6.putInt(0, w)
+                        .putInt(4, h)
+                        .putInt(8, wt.gateC1W()[l])
+                        .putInt(12, wt.gateC1B()[l])
+                        .putInt(16, -1)
+                        .putInt(20, 0);
+                vkCmdPushConstants(cmd, gConvPipe.pipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, push6);
+                for (int dir = 0; dir < 2; dir++) {
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, gConvPipe.pipelineLayout(),
+                            0, stack.longs(gateConv1Sets[dir][l]), null);
+                    vkCmdDispatch(cmd, gx, gy, 1);
+                }
+
+                // Wave G3: Conv3x3(8->K) + hard argmax -> decFlowInit[dir][l]
+                McFlowPipeline selPipe = pipelines.gateSelect(l);
+                LsfgPass.computeBarrier(cmd);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, selPipe.pipeline());
+                push5.putInt(0, w)
+                        .putInt(4, h)
+                        .putInt(12, wt.gateC2W()[l])
+                        .putInt(16, wt.gateC2B()[l]);
+                for (int dir = 0; dir < 2; dir++) {
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, selPipe.pipelineLayout(),
+                            0, stack.longs(gateSelectSets[dir][l]), null);
+                    push5.putInt(8, dir);
+                    vkCmdPushConstants(cmd, selPipe.pipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, push5);
+                    vkCmdDispatch(cmd, gx, gy, 1);
+                }
+            }
 
             // Wave A: Fused warp + corr + proj for both directions
             McFlowPipeline projPipe = pipelines.decProj(l);

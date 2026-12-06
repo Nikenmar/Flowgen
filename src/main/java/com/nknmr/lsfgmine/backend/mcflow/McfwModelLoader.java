@@ -52,7 +52,8 @@ public final class McfwModelLoader {
             int refinerChannels,
             int refinerBlocks,
             float maxLevelDeltaPx,
-            float residualRgbScale
+            float residualRgbScale,
+            boolean usePriorGate
     ) {
         public int encVecs(int level) {
             return (encChannels[level] + 3) / 4;
@@ -136,6 +137,10 @@ public final class McfwModelLoader {
             int[] decFlowB,
             int[] decCtxW,
             int[] decCtxB,
+            int[] gateC1W,
+            int[] gateC1B,
+            int[] gateC2W,
+            int[] gateC2B,
             int refProjW,
             int refProjB,
             int[] refBeta,
@@ -214,6 +219,7 @@ public final class McfwModelLoader {
         }
 
         JsonObject cfgObj = root.getAsJsonObject("config");
+        boolean usePriorGate = cfgObj.has("use_prior_gate") && cfgObj.get("use_prior_gate").getAsBoolean();
         ModelConfig config = new ModelConfig(
                 cfgObj.get("name").getAsString(),
                 intArray(cfgObj.getAsJsonArray("enc_channels")),
@@ -222,7 +228,8 @@ public final class McfwModelLoader {
                 cfgObj.get("refiner_channels").getAsInt(),
                 cfgObj.get("refiner_blocks").getAsInt(),
                 cfgObj.get("max_level_delta_px").getAsFloat(),
-                cfgObj.get("residual_rgb_scale").getAsFloat()
+                cfgObj.get("residual_rgb_scale").getAsFloat(),
+                usePriorGate
         );
         validateConfig(config);
 
@@ -314,6 +321,21 @@ public final class McfwModelLoader {
             }
         }
 
+        int[] gateC1W = new int[LEVELS];
+        int[] gateC1B = new int[LEVELS];
+        int[] gateC2W = new int[LEVELS];
+        int[] gateC2B = new int[LEVELS];
+        if (cfg.usePriorGate()) {
+            for (int i = 1; i < LEVELS; i++) {
+                int numCands = (i == LEVELS - 1) ? 2 : 3;
+                String prefix = "pair_estimator.prior_gates.l" + (i + 1);
+                gateC1W[i] = out.appendConv3x3(model.readHalfTensor(prefix + ".conv1.0.weight"), 8, 8);
+                gateC1B[i] = out.appendVec4(model.readHalfTensor(prefix + ".conv1.0.bias"), 8);
+                gateC2W[i] = out.appendConv3x3(model.readHalfTensor(prefix + ".conv2.weight"), numCands, 8);
+                gateC2B[i] = out.appendVec4(model.readHalfTensor(prefix + ".conv2.bias"), numCands);
+            }
+        }
+
         int rCh = cfg.refinerChannels();
         TensorInfo refProjInfo = model.tensors().get("refiner.proj.0.weight");
         if (refProjInfo == null || refProjInfo.shape().length != 4) {
@@ -342,6 +364,7 @@ public final class McfwModelLoader {
                 decB1Beta, decB1W, decB1B,
                 decB2Beta, decB2W, decB2B,
                 decFlowW, decFlowB, decCtxW, decCtxB,
+                gateC1W, gateC1B, gateC2W, gateC2B,
                 refProjW, refProjB, refBeta, refW, refB,
                 refHeadW, refHeadB
         );

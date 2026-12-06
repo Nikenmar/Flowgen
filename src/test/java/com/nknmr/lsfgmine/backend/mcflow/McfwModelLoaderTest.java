@@ -18,6 +18,7 @@ import java.nio.ByteOrder;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -38,6 +39,7 @@ class McfwModelLoaderTest {
         assertEquals(3, cfg.refinerBlocks());
         assertEquals(4.0f, cfg.maxLevelDeltaPx(), 1e-6f);
         assertEquals(0.5f, cfg.residualRgbScale(), 1e-6f);
+        assertFalse(cfg.usePriorGate());
     }
 
     @Test
@@ -115,12 +117,19 @@ class McfwModelLoaderTest {
                 assertSpirv("input_prep.comp", McFlowShaders.inputPrep(fp16, flow32f));
                 assertSpirv("conv3x3_s2_1x3.comp", McFlowShaders.conv3x3S2Act(fp16, flow32f, 1, 3));
                 assertSpirv("conv3x3_s2_6x6.comp", McFlowShaders.conv3x3S2Act(fp16, flow32f, 6, 6));
+                assertSpirv("conv3x3_s1_2.comp", McFlowShaders.conv3x3S1Act(fp16, flow32f, 2, false));
                 assertSpirv("conv3x3_s1_3.comp", McFlowShaders.conv3x3S1Act(fp16, flow32f, 3, false));
                 assertSpirv("res_conv3x3_6.comp", McFlowShaders.conv3x3S1Act(fp16, flow32f, 6, true));
                 assertSpirv("res_conv3x3_7.comp", McFlowShaders.conv3x3S1Act(fp16, flow32f, 7, true));
-                assertSpirv("level_corr_proj_l0.comp", McFlowShaders.levelCorrProj(fp16, flow32f, 0, 3, 4, 0));
-                assertSpirv("level_corr_proj_l2.comp", McFlowShaders.levelCorrProj(fp16, flow32f, 2, 5, 6, 1));
-                assertSpirv("level_corr_proj_l4.comp", McFlowShaders.levelCorrProj(fp16, flow32f, 4, 6, 7, 2));
+                assertSpirv("prior_cues_l1.comp", McFlowShaders.priorCues(fp16, flow32f, 1, 4));
+                assertSpirv("prior_cues_l4.comp", McFlowShaders.priorCues(fp16, flow32f, 4, 6));
+                assertSpirv("prior_select_l1.comp", McFlowShaders.priorSelect(fp16, flow32f, 1));
+                assertSpirv("prior_select_l4.comp", McFlowShaders.priorSelect(fp16, flow32f, 4));
+                assertSpirv("level_corr_proj_l0.comp", McFlowShaders.levelCorrProj(fp16, flow32f, 0, 3, 4, 0, false));
+                assertSpirv("level_corr_proj_l2.comp", McFlowShaders.levelCorrProj(fp16, flow32f, 2, 5, 6, 1, false));
+                assertSpirv("level_corr_proj_l2_gated.comp", McFlowShaders.levelCorrProj(fp16, flow32f, 2, 5, 6, 1, true));
+                assertSpirv("level_corr_proj_l4.comp", McFlowShaders.levelCorrProj(fp16, flow32f, 4, 6, 7, 2, false));
+                assertSpirv("level_corr_proj_l4_gated.comp", McFlowShaders.levelCorrProj(fp16, flow32f, 4, 6, 7, 2, true));
                 assertSpirv("flow_ctx_head_l0.comp", McFlowShaders.flowCtxHead(fp16, flow32f, 4, false));
                 assertSpirv("flow_ctx_head_l4.comp", McFlowShaders.flowCtxHead(fp16, flow32f, 7, true));
                 assertSpirv("fb_consistency.comp", McFlowShaders.fbConsistency(fp16, flow32f));
