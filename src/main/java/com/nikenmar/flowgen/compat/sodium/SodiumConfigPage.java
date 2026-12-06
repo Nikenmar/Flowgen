@@ -68,7 +68,7 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
                     // 256 costs nothing.
                     .setNonTintedIcon(id("textures/gui/icon.png"))
                     .addPage(builder.createOptionPage()
-                            .setName(Component.translatable("flowgen.options.title"))
+                            .setName(Component.translatable("flowgen.options.page.general"))
                             .addOptionGroup(statusGroup(builder))
                             .addOptionGroup(generationGroup(builder))
                             .addOptionGroup(presentationGroup(builder)));

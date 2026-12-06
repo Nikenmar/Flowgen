@@ -1,5 +1,6 @@
 {
   "flowgen.options.title": "Flowgen",
+  "flowgen.options.page.general": "General",
   "flowgen.options.button": "Frame Generation...",
   "flowgen.options.enabled": "Frame Generation",
   "flowgen.options.enabled.tooltip": "Generates intermediate frames using the selected backend (built-in MCFlow 1.1 AI or optional LSFG 3.1). Applies immediately.",
