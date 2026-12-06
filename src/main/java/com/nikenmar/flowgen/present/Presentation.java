@@ -258,6 +258,22 @@ public final class Presentation {
     }
 
     /**
+     * Reports whether OpenGL's {@code glfwSwapBuffers} must be suppressed at the frame boundary.
+     * <p>
+     * True whenever Vulkan presented this frame or a live, healthy Vulkan swapchain currently
+     * owns this HWND (including {@code Save and Quit} forced ticks or {@code noRender} frames
+     * where {@code RenderSystem.flipFrame} runs without {@code blitToScreen}).
+     */
+    public static boolean shouldSuppressOpenGlSwap() {
+        boolean presented = consumeFramePresented();
+        if (presented) {
+            return true;
+        }
+        VulkanPresenter active = presenter;
+        return active != null && active.ownsWindowDisplay();
+    }
+
+    /**
      * Turns the takeover on or off. Safe to call at any time from the render thread,
      * including from a settings screen with the game running behind it.
      */

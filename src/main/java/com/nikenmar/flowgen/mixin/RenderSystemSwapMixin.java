@@ -36,7 +36,7 @@ public abstract class RenderSystemSwapMixin {
             require = 0
     )
     private static void flowgen$skipOpenGlSwap(long window) {
-        if (!Presentation.consumeFramePresented()) {
+        if (!Presentation.shouldSuppressOpenGlSwap()) {
             GLFW.glfwSwapBuffers(window);
         }
     }
