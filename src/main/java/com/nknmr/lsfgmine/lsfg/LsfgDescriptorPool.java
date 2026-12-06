@@ -86,6 +86,29 @@ public final class LsfgDescriptorPool implements AutoCloseable {
         }
     }
 
+    /** Creates a minimal descriptor pool sized solely for {@link CompositePass} bindings. */
+    public static LsfgDescriptorPool createForComposite(VkContext context, int generatedFrames) {
+        int count = Math.max(1, generatedFrames);
+        int sets = 12;
+        int storageImages = 4 * (2 + 2 * count) + 4 * 4 + 8;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkDescriptorPoolSize.Buffer sizes = VkDescriptorPoolSize.calloc(1, stack);
+            sizes.get(0).type(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(storageImages);
+
+            VkDescriptorPoolCreateInfo createInfo = VkDescriptorPoolCreateInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO)
+                    .maxSets(sets)
+                    .pPoolSizes(sizes);
+
+            LongBuffer pPool = stack.mallocLong(1);
+            VkUtil.check(
+                    vkCreateDescriptorPool(context.device(), createInfo, null, pPool),
+                    "vkCreateDescriptorPool (composite)"
+            );
+            return new LsfgDescriptorPool(context, pPool.get(0));
+        }
+    }
+
     /** Allocates one set for {@code layout}. */
     public long allocate(long layout) {
         try (MemoryStack stack = MemoryStack.stackPush()) {

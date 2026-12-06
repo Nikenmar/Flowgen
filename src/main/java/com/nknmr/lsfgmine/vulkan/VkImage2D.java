@@ -71,6 +71,11 @@ public final class VkImage2D implements AutoCloseable {
         return RESIDENT.get();
     }
 
+    /** Adjusts the global tracked device-local image byte total (e.g. for 2D-array images). */
+    public static void trackResidentBytes(long deltaBytes) {
+        RESIDENT.addAndGet(deltaBytes);
+    }
+
     private final long memoryBytes;
     private final VkContext context;
     private final long image;
