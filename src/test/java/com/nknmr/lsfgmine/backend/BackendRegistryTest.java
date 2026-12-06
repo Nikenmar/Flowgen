@@ -10,6 +10,7 @@
 package com.nknmr.lsfgmine.backend;
 
 import com.nknmr.lsfgmine.backend.lsfg.LsfgBackend;
+import com.nknmr.lsfgmine.backend.mcflow.McFlowBackend;
 import com.nknmr.lsfgmine.vulkan.VkContext;
 import org.junit.jupiter.api.Test;
 
@@ -59,12 +60,15 @@ class BackendRegistryTest {
     }
 
     @Test
-    void globalRegistryContainsLsfgDefault() {
+    void globalRegistryContainsLsfgDefaultAndBuiltInMcFlow() {
         BackendRegistry registry = BackendRegistry.global();
         assertTrue(registry.find(LsfgBackend.ID).isPresent());
+        assertTrue(registry.find(McFlowBackend.ID).isPresent());
         assertSame(LsfgBackend.INSTANCE, registry.resolve(LsfgBackend.ID));
+        assertSame(McFlowBackend.INSTANCE, registry.resolve(McFlowBackend.ID));
         assertSame(LsfgBackend.INSTANCE, registry.resolve("unknown-backend"));
         assertSame(LsfgBackend.INSTANCE, registry.resolve(null));
+        assertTrue(McFlowBackend.INSTANCE.checkAvailability().available());
         assertEquals(
                 BackendCapabilities.InputKind.COLOR_ONLY,
                 LsfgBackend.INSTANCE.capabilities().inputKind());

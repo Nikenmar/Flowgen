@@ -10,6 +10,7 @@
 package com.nknmr.lsfgmine.backend;
 
 import com.nknmr.lsfgmine.backend.lsfg.LsfgBackend;
+import com.nknmr.lsfgmine.backend.mcflow.McFlowBackend;
 import com.nknmr.lsfgmine.config.LsfgConfig;
 
 import java.util.Collection;
@@ -29,7 +30,8 @@ import java.util.Optional;
 public final class BackendRegistry {
     public static final String DEFAULT_ID = LsfgBackend.ID;
 
-    private static final BackendRegistry GLOBAL = new BackendRegistry(List.of(LsfgBackend.INSTANCE));
+    private static final BackendRegistry GLOBAL = new BackendRegistry(
+            List.of(LsfgBackend.INSTANCE, McFlowBackend.INSTANCE));
 
     private final Map<String, FrameGeneratorBackend> backends;
     private final FrameGeneratorBackend fallback;

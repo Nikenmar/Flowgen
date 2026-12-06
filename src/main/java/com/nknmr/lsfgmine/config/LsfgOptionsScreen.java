@@ -42,7 +42,7 @@ public final class LsfgOptionsScreen extends OptionsSubScreen {
         if (this.list == null) {
             return;
         }
-        this.list.addBig(enabledOption());
+        this.list.addSmall(enabledOption(), backendOption());
         this.list.addSmall(multiplierOption(), flowScaleOption());
         // HDR is deliberately absent. The sixteen-bit path exists and has never run on a
         // display that would show it, so offering a switch for it is an invitation to find
@@ -50,6 +50,25 @@ public final class LsfgOptionsScreen extends OptionsSubScreen {
         this.list.addSmall(performanceOption(), skewOption());
         this.list.addSmall(lowLatencyOption(), displaySyncOption());
         this.list.addBig(borderlessOption());
+    }
+
+    private static OptionInstance<String> backendOption() {
+        java.util.List<String> ids = BackendRegistry.global().all().stream()
+                .map(FrameGeneratorBackend::id)
+                .toList();
+        return new OptionInstance<>(
+                "lsfgmine.options.backend",
+                OptionInstance.cachedConstantTooltip(
+                        Component.translatable("lsfgmine.options.backend.selector.tooltip")),
+                (caption, value) -> Component.literal(BackendRegistry.global().resolve(value).shortName()),
+                new OptionInstance.Enum<>(ids, com.mojang.serialization.Codec.STRING),
+                BackendRegistry.active().id(),
+                value -> {
+                    LsfgConfig.setBackend(value);
+                    LsfgConfig.save();
+                    Presentation.setEnabled(LsfgConfig.enabled());
+                }
+        );
     }
 
     private static OptionInstance<Boolean> enabledOption() {
@@ -247,12 +266,10 @@ public final class LsfgOptionsScreen extends OptionsSubScreen {
 
         FrameGeneratorBackend backend = BackendRegistry.active();
         BackendAvailability availability = backend.checkAvailability();
-        Component status = availability.available()
-                ? Component.translatable("lsfgmine.options.dll.found").withStyle(ChatFormatting.GREEN)
-                : Component.translatable("lsfgmine.options.dll.missing").withStyle(ChatFormatting.RED);
-        Component detail = availability.available()
-                ? Component.literal(availability.detail()).withStyle(ChatFormatting.DARK_GRAY)
-                : Component.translatable("lsfgmine.options.dll.hint").withStyle(ChatFormatting.GRAY);
+        Component status = Component.literal(backend.displayName() + ": " + availability.summary())
+                .withStyle(availability.available() ? ChatFormatting.GREEN : ChatFormatting.RED);
+        Component detail = Component.literal(availability.detail())
+                .withStyle(availability.available() ? ChatFormatting.DARK_GRAY : ChatFormatting.GRAY);
 
         graphics.drawCenteredString(this.font, status, this.width / 2, line, 0xFFFFFF);
         graphics.drawCenteredString(this.font, detail, this.width / 2, line + 11, 0xFFFFFF);

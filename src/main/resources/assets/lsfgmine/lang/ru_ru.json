@@ -2,7 +2,7 @@
   "lsfgmine.options.title": "LSFGMine",
   "lsfgmine.options.button": "Генерация кадров...",
   "lsfgmine.options.enabled": "Генерация кадров",
-  "lsfgmine.options.enabled.tooltip": "Генерирует промежуточные кадры через Lossless Scaling LSFG 3.1. Применяется сразу.",
+  "lsfgmine.options.enabled.tooltip": "Генерирует промежуточные кадры выбранным бэкендом (LSFG 3.1 или встроенный ИИ MCFlow v1). Применяется сразу.",
   "lsfgmine.options.multiplier": "Множитель",
   "lsfgmine.options.flow_scale": "Масштаб потока",
   "lsfgmine.options.flow_scale.tooltip": "Разрешение расчёта движения. Ниже — быстрее и более размыто в движении.",
@@ -44,6 +44,7 @@
   "lsfgmine.options.status.unavailable": "Недоступно",
   "lsfgmine.options.status.ready_detail": "Активный бэкенд: %s (%s)",
   "lsfgmine.options.backend": "Бэкенд",
-  "lsfgmine.options.backend.tooltip": "Активный бэкенд генерации кадров: %s. Путь: %s",
+  "lsfgmine.options.backend.selector.tooltip": "Переключается на лету между Lossless Scaling (LSFG 3.1) и встроенной открытой нейросетью MCFlow v1 на Vulkan FP16 (внешняя DLL не нужна).",
+  "lsfgmine.options.backend.tooltip": "Выбранный бэкенд: %s (%s). Переключается сразу без перезапуска.",
   "lsfgmine.options.backend.tooltip_missing": "Выбранный бэкенд: %s. %s"
 }

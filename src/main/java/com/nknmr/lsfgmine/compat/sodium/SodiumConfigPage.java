@@ -78,6 +78,31 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
         LIVE
     }
 
+    /** Selectable frame-generation backends exposed in Sodium's config UI. */
+    private enum BackendChoice {
+        LSFG("lsfg"),
+        MCFLOW("mcflow");
+
+        private final String id;
+
+        BackendChoice(String id) {
+            this.id = id;
+        }
+
+        String id() {
+            return id;
+        }
+
+        static BackendChoice fromId(String id) {
+            for (BackendChoice choice : values()) {
+                if (choice.id.equalsIgnoreCase(id)) {
+                    return choice;
+                }
+            }
+            return LSFG;
+        }
+    }
+
     private static OptionGroupBuilder statusGroup(ConfigBuilder builder) {
         return builder.createOptionGroup()
                 .setName(Component.translatable("lsfgmine.options.group.status"))
@@ -85,16 +110,6 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
                         .setName(Component.translatable("lsfgmine.options.status"))
                         .setTooltip(ignored -> liveStatusTooltip())
                         .setElementNameProvider(ignored -> liveStatusLabel())
-                        .setDefaultValue(StatusAnchor.LIVE)
-                        .setBinding(ignored -> {}, () -> StatusAnchor.LIVE)
-                        .setStorageHandler(() -> {})
-                        .setEnabled(false)
-                        .setControlHiddenWhenDisabled(false))
-                .addOption(builder.createEnumOption(id("backend"), StatusAnchor.class)
-                        .setName(Component.translatable("lsfgmine.options.backend"))
-                        .setTooltip(ignored -> activeBackendTooltip())
-                        .setElementNameProvider(ignored -> Component.literal(
-                                BackendRegistry.active().shortName()).withStyle(ChatFormatting.AQUA))
                         .setDefaultValue(StatusAnchor.LIVE)
                         .setBinding(ignored -> {}, () -> StatusAnchor.LIVE)
                         .setStorageHandler(() -> {})
@@ -149,7 +164,10 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
         FrameGeneratorBackend backend = BackendRegistry.active();
         BackendAvailability availability = backend.checkAvailability();
         if (!availability.available()) {
-            return Component.translatable("lsfgmine.options.dll.hint");
+            return Component.translatable(
+                    "lsfgmine.options.backend.tooltip_missing",
+                    backend.displayName(),
+                    availability.detail());
         }
         return Component.translatable(
                 "lsfgmine.options.status.ready_detail",
@@ -157,8 +175,8 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
                 availability.detail());
     }
 
-    private static Component activeBackendTooltip() {
-        FrameGeneratorBackend backend = BackendRegistry.active();
+    private static Component backendChoiceTooltip(BackendChoice choice) {
+        FrameGeneratorBackend backend = BackendRegistry.global().resolve(choice.id());
         BackendAvailability availability = backend.checkAvailability();
         if (!availability.available()) {
             return Component.translatable(
@@ -170,6 +188,11 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
                 "lsfgmine.options.backend.tooltip",
                 backend.displayName(),
                 availability.detail());
+    }
+
+    private static Component backendChoiceLabel(BackendChoice choice) {
+        FrameGeneratorBackend backend = BackendRegistry.global().resolve(choice.id());
+        return Component.literal(backend.shortName());
     }
 
     private static OptionGroupBuilder generationGroup(ConfigBuilder builder) {
@@ -189,6 +212,20 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
                                     Presentation.setEnabled(value);
                                 },
                                 LsfgConfig::enabled
+                        )
+                        .setStorageHandler(LsfgConfig::save))
+                .addOption(builder.createEnumOption(id("backend"), BackendChoice.class)
+                        .setName(Component.translatable("lsfgmine.options.backend"))
+                        .setTooltip(SodiumConfigPage::backendChoiceTooltip)
+                        .setElementNameProvider(SodiumConfigPage::backendChoiceLabel)
+                        .setImpact(OptionImpact.VARIES)
+                        .setDefaultValue(BackendChoice.LSFG)
+                        .setBinding(
+                                choice -> {
+                                    LsfgConfig.setBackend(choice.id());
+                                    Presentation.setEnabled(LsfgConfig.enabled());
+                                },
+                                () -> BackendChoice.fromId(LsfgConfig.backend())
                         )
                         .setStorageHandler(LsfgConfig::save))
                 .addOption(builder.createIntegerOption(id("multiplier"))

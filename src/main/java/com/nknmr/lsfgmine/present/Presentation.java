@@ -216,7 +216,9 @@ public final class Presentation {
         // asked for; only this says what arrived, and the whole point of splitting shown
         // from rendered was to be able to tell those apart at a glance. A line reading
         // 1.0X while the multiplier is 4 is the fault reporting itself.
-        return presented + " " + ratio(presented, rendered) + "XLSFG fps (" + rendered + " fps)" + rest;
+        String tag = com.nknmr.lsfgmine.backend.mcflow.McFlowBackend.ID.equals(compiledBackendId)
+                ? "XMCF" : "XLSFG";
+        return presented + " " + ratio(presented, rendered) + tag + " fps (" + rendered + " fps)" + rest;
     }
 
     /** Formats shown against rendered to one decimal, or the multiplier when unreadable. */
@@ -455,7 +457,8 @@ public final class Presentation {
 
     private static String compileFingerprint() {
         return LsfgConfig.backend() + "|" + LsfgConfig.performance() + "|"
-                + LsfgConfig.hdr() + "|" + LsfgConfig.dllPath();
+                + LsfgConfig.hdr() + "|" + LsfgConfig.dllPath() + "|"
+                + LsfgConfig.mcflowModelPath();
     }
 
     /**
