@@ -18,6 +18,7 @@ import com.nknmr.lsfgmine.backend.StageTimers;
 import com.nknmr.lsfgmine.config.LsfgConfig;
 import com.nknmr.lsfgmine.core.DisplayMonitor;
 import com.nknmr.lsfgmine.core.EngagementPolicy;
+import com.nknmr.lsfgmine.core.JitWakeScheduler;
 import com.nknmr.lsfgmine.core.SessionController;
 import com.nknmr.lsfgmine.diag.Diagnostics;
 import com.nknmr.lsfgmine.transport.BufferTransport;
@@ -182,6 +183,7 @@ public final class VulkanPresenter implements AutoCloseable {
     /** Set once closed, so a straggling bind cannot create a second one. */
     private boolean reflexClosed;
     private long framePresentId;
+    private long frameActiveStartNanos;
     private boolean renderSubmitClosed = true;
     private int resourceMultiplier;
     private long epoch;
@@ -702,6 +704,11 @@ public final class VulkanPresenter implements AutoCloseable {
             // Close the render-submit marker strictly before waking PresentThread so
             // MARKER_RENDERSUBMIT_END can never race MARKER_PRESENT_START across threads.
             reflexRenderEnd();
+            if (frameActiveStartNanos > 0L) {
+                long cpuDrawNanos = System.nanoTime() - frameActiveStartNanos;
+                frameActiveStartNanos = 0L;
+                thread.recordRenderCpuDraw(cpuDrawNanos);
+            }
             commitInteropJob(thread, claim, job);
             transport.advanceSlot();
         } catch (Throwable throwable) {
@@ -1584,28 +1591,38 @@ public final class VulkanPresenter implements AutoCloseable {
      */
     void reflexFrameStart() {
         long totalPreWait = 0L;
+        long preWaitStart = System.nanoTime();
         PresentThread thread = presentThread;
         if (thread != null && policy.isGenerating()
                 && session.viewState() == ViewState.ACTIVE
-                && thread.isCellOccupied() && thread.canAcceptSoon()
+                && thread.shouldWaitBeforeFrame(preWaitStart) && thread.canAcceptSoon()
                 && presentFailure.get() == null) {
-            long waitedFrom = System.nanoTime();
-            long deadline = waitedFrom + slotWaitBudgetNanos(Math.max(1, resourceMultiplier));
+            long deadline = preWaitStart + slotWaitBudgetNanos(Math.max(1, resourceMultiplier));
             Thread self = Thread.currentThread();
             thread.setSlotWaiter(self);
             try {
-                while (thread.isCellOccupied() && thread.canAcceptSoon()
-                        && presentFailure.get() == null) {
-                    long remaining = deadline - System.nanoTime();
-                    if (remaining <= 0L) {
+                for (;;) {
+                    long now = System.nanoTime();
+                    long remaining = deadline - now;
+                    if (remaining <= 0L || !thread.canAcceptSoon()
+                            || presentFailure.get() != null) {
                         break;
                     }
-                    LockSupport.parkNanos(Math.min(remaining, 2_000_000L));
+                    if (thread.isCellOccupied()) {
+                        LockSupport.parkNanos(Math.min(remaining, 1_500_000L));
+                        continue;
+                    }
+                    long parkNanos = JitWakeScheduler.parkDurationFor(
+                            thread.renderWakeNotBeforeNanos(), now, remaining);
+                    if (parkNanos <= 0L) {
+                        break;
+                    }
+                    LockSupport.parkNanos(parkNanos);
                 }
             } finally {
                 thread.clearSlotWaiter(self);
             }
-            long waited = System.nanoTime() - waitedFrom;
+            long waited = System.nanoTime() - preWaitStart;
             totalPreWait += waited;
             diagnostics.notePreFrameWait(waited);
             FrameMetrics.time("pre_frame_wait_cpu", waited);
@@ -1618,6 +1635,7 @@ public final class VulkanPresenter implements AutoCloseable {
                 // driver asked to pace frame starts to presents has nothing to pace against and
                 // would stall on its 100 ms sleep timeout.
                 framePresentId = 0L;
+                frameActiveStartNanos = 0L;
                 return;
             }
             long sleepFrom = System.nanoTime();
@@ -1635,6 +1653,7 @@ public final class VulkanPresenter implements AutoCloseable {
             FrameMetrics.count("pre_frame_input_polls");
         }
 
+        frameActiveStartNanos = System.nanoTime();
         if (reflex != null && framePresentId != 0L) {
             reflex.mark(framePresentId, com.nknmr.lsfgmine.vulkan.NvLowLatency.MARKER_INPUT_SAMPLE);
             reflex.mark(framePresentId, com.nknmr.lsfgmine.vulkan.NvLowLatency.MARKER_SIMULATION_START);

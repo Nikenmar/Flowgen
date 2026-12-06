@@ -12,6 +12,7 @@ package com.nknmr.lsfgmine.present;
 import com.nknmr.lsfgmine.LSFGMine;
 import com.nknmr.lsfgmine.backend.StageTimers;
 import com.nknmr.lsfgmine.config.LsfgConfig;
+import com.nknmr.lsfgmine.core.JitWakeScheduler;
 import com.nknmr.lsfgmine.core.PacingStats;
 import com.nknmr.lsfgmine.core.SoftwarePacer;
 import com.nknmr.lsfgmine.vulkan.NvLowLatency;
@@ -129,7 +130,9 @@ final class PresentThread implements AutoCloseable {
     private final long[] slotLastPresentValue = new long[2];
     private volatile PresentJob prefetchedJob;
     private long prefetchedValue;
+    private long prefetchedAtNanos;
     private final SoftwarePacer softwarePacer = new SoftwarePacer();
+    private final JitWakeScheduler jitWake = new JitWakeScheduler();
     private final PacingStats pacingStats = new PacingStats();
     private int consecutiveSuboptimal;
     /** Frames shown and rendered strictly inside interpolated batches in the current report second. */
@@ -304,6 +307,22 @@ final class PresentThread implements AutoCloseable {
         return cell.get() != null;
     }
 
+    /** Records the render thread's active CPU draw time for JIT wake scheduling. */
+    void recordRenderCpuDraw(long cpuDrawNanos) {
+        jitWake.recordRenderCpuDraw(cpuDrawNanos);
+    }
+
+    /** Monotonic wake deadline set by JIT prefetch scheduling, or 0 if no hold is active. */
+    long renderWakeNotBeforeNanos() {
+        return jitWake.wakeNotBeforeNanos();
+    }
+
+    /** Whether the render thread should wait before polling input for its next frame. */
+    boolean shouldWaitBeforeFrame(long nowNanos) {
+        return cell.get() != null
+                || JitWakeScheduler.parkDurationFor(jitWake.wakeNotBeforeNanos(), nowNanos, Long.MAX_VALUE) > 0L;
+    }
+
     /** Registers the render thread to be unparked as soon as {@link #cell} is consumed. */
     void setSlotWaiter(Thread waiter) {
         slotWaiter = waiter;
@@ -316,6 +335,7 @@ final class PresentThread implements AutoCloseable {
     }
 
     private void wakeSlotWaiter() {
+        jitWake.clearWakeHold();
         Thread waiter = slotWaiter;
         if (waiter != null) {
             LockSupport.unpark(waiter);
@@ -368,6 +388,7 @@ final class PresentThread implements AutoCloseable {
         windowGenShown = 0L;
         windowGenRendered = 0L;
         softwarePacer.reset();
+        jitWake.reset();
         pacingStats.reset();
     }
 
@@ -445,7 +466,9 @@ final class PresentThread implements AutoCloseable {
             if (quiesced) {
                 prefetchedJob = null;
                 prefetchedValue = 0L;
+                prefetchedAtNanos = 0L;
                 softwarePacer.reset();
+                jitWake.reset();
                 PresentJob pending = cell.getAndSet(null);
                 wakeSlotWaiter();
                 try {
@@ -462,7 +485,9 @@ final class PresentThread implements AutoCloseable {
                 if (swapchainRebuildRequested || swapchain == null) {
                     prefetchedJob = null;
                     prefetchedValue = 0L;
+                    prefetchedAtNanos = 0L;
                     softwarePacer.reset();
+                    jitWake.reset();
                     PresentJob pending = cell.getAndSet(null);
                     wakeSlotWaiter();
                     if (pending != null && !pending.solidColour()) {
@@ -477,13 +502,16 @@ final class PresentThread implements AutoCloseable {
                 PresentJob readyJob = prefetchedJob;
                 if (readyJob != null) {
                     long readyValue = prefetchedValue;
+                    long readyPrefetchedAt = prefetchedAtNanos;
                     prefetchedJob = null;
                     prefetchedValue = 0L;
-                    consumeSubmitted(readyJob, readyValue);
+                    prefetchedAtNanos = 0L;
+                    consumeSubmitted(readyJob, readyValue, readyPrefetchedAt);
                     continue;
                 }
                 PresentJob job = cell.getAndSet(null);
                 if (job == null) {
+                    wakeSlotWaiter();
                     busy = false;
                     // A permit left by an unpark that raced this check returns at once, so a
                     // commit landing between the read and the park is never slept through.
@@ -596,6 +624,7 @@ final class PresentThread implements AutoCloseable {
         slotLastPresentValue[0] = 0L;
         slotLastPresentValue[1] = 0L;
         softwarePacer.reset();
+        jitWake.reset();
         pacingStats.reset();
         owner.noteSwapchainRebuild();
 
@@ -652,6 +681,7 @@ final class PresentThread implements AutoCloseable {
         slotLastPresentValue[0] = 0L;
         slotLastPresentValue[1] = 0L;
         softwarePacer.reset();
+        jitWake.reset();
         pacingStats.reset();
         return true;
     }
@@ -685,10 +715,10 @@ final class PresentThread implements AutoCloseable {
             }
             throw throwable;
         }
-        consumeSubmitted(job, value);
+        consumeSubmitted(job, value, 0L);
     }
 
-    private void consumeSubmitted(PresentJob job, long value) {
+    private void consumeSubmitted(PresentJob job, long value, long jobPrefetchedAtNanos) {
         lastPlannedGenerated = job.generatedCount();
         lastOutputStep = job.stepNanos();
         lastPeriod = job.periodNanos();
@@ -697,7 +727,7 @@ final class PresentThread implements AutoCloseable {
         lastTimestep = job.timesteps().length > 0 ? job.timesteps()[0] : 1.0f;
 
         owner.noteRenderedFrame();
-        presentOutputs(job, value);
+        presentOutputs(job, value, jobPrefetchedAtNanos);
         if (job.reportProbe()) {
             owner.reportProbe();
         }
@@ -839,7 +869,7 @@ final class PresentThread implements AutoCloseable {
         }
     }
 
-    private void presentOutputs(PresentJob job, long value) {
+    private void presentOutputs(PresentJob job, long value, long jobPrefetchedAtNanos) {
         // Whether a rendered frame may carry a whole batch, and separately whether this
         // thread is the one spacing it. Under display sync the batch goes out back to back
         // and the panel does the spacing.
@@ -906,8 +936,16 @@ final class PresentThread implements AutoCloseable {
                     break;
                 }
             }
-            long syncNanos = System.nanoTime() - batchStartedAt;
+            long finishedAt = System.nanoTime();
+            long syncNanos = finishedAt - batchStartedAt;
             FrameMetrics.time("pace_gpu_sync", syncNanos);
+            if (computeFinished && jobPrefetchedAtNanos > 0L) {
+                jitWake.recordPrefetchCompletion(
+                        finishedAt - jobPrefetchedAtNanos, syncNanos, Math.max(1L, job.periodNanos()));
+                if (LsfgConfig.debugMetrics()) {
+                    pacingStats.recordJitWake(jitWake.delayNanos(), jitWake.cpuDrawGuardNanos());
+                }
+            }
             if (LsfgConfig.debugMetrics()) {
                 pacingStats.recordGpuSync(syncNanos);
             }
@@ -995,18 +1033,27 @@ final class PresentThread implements AutoCloseable {
                 || next.reportProbe()) {
             return;
         }
+        // Schedule any JIT render-thread hold strictly BEFORE emptying the cell so the render
+        // thread can never observe an empty cell alongside a stale zero wake deadline.
+        long prefetchAt = System.nanoTime();
+        boolean jitHeld = jitWake.scheduleAfterPrefetch(prefetchAt);
         if (!cell.compareAndSet(next, null)) {
+            jitWake.clearWakeHold();
             return;
         }
-        wakeSlotWaiter();
+        if (!jitHeld) {
+            wakeSlotWaiter();
+        }
         boolean submitted = false;
         try {
             long nextValue = submitCompute(next);
             submitted = true;
             prefetchedJob = next;
             prefetchedValue = nextValue;
+            prefetchedAtNanos = prefetchAt;
             FrameMetrics.count("prefetched_jobs");
         } catch (Throwable throwable) {
+            wakeSlotWaiter();
             if (!submitted) {
                 drainInterop(next.captureSlot());
             }
@@ -1449,9 +1496,11 @@ final class PresentThread implements AutoCloseable {
     private void destroyVulkanState() {
         prefetchedJob = null;
         prefetchedValue = 0L;
+        prefetchedAtNanos = 0L;
         slotLastPresentValue[0] = 0L;
         slotLastPresentValue[1] = 0L;
         softwarePacer.reset();
+        jitWake.reset();
         if (swapchain == null && frameRing == null && timeline == null
                 && presentTimeline == null
                 && computeCommandBuffers[0] == null
@@ -1613,6 +1662,7 @@ final class PresentThread implements AutoCloseable {
         owner.noteGraphCost(graphOnlyNanos > 0L ? graphOnlyNanos : nanos);
         FrameMetrics.time("copies_gpu", copyNanos);
         if (interpolated) {
+            jitWake.recordComputeGpuTime(nanos);
             FrameMetrics.time("shared_gpu", sharedNanos);
             FrameMetrics.time("generated_gpu", generatedNanos);
             FrameMetrics.time("composite_gpu", compositeNanos);

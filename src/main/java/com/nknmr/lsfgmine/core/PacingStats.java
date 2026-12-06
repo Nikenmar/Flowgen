@@ -71,6 +71,11 @@ public final class PacingStats {
     private long acquireCpuMax;
     private long fenceCpuMax;
 
+    // JIT render-thread wake scheduler state
+    private int jitSamples;
+    private long jitDelaySum;
+    private long jitCpuGuardLast;
+
     public void recordPresentInterval(long intervalNanos, boolean interBatch) {
         if (intervalNanos < 0L) {
             return;
@@ -149,6 +154,12 @@ public final class PacingStats {
         presentCpuMax = Math.max(presentCpuMax, presentNanos);
         acquireCpuMax = Math.max(acquireCpuMax, acquireNanos);
         fenceCpuMax = Math.max(fenceCpuMax, fenceNanos);
+    }
+
+    public void recordJitWake(long delayNanos, long cpuGuardNanos) {
+        jitSamples++;
+        jitDelaySum += Math.max(0L, delayNanos);
+        jitCpuGuardLast = Math.max(0L, cpuGuardNanos);
     }
 
     public boolean hasData() {
@@ -253,6 +264,16 @@ public final class PacingStats {
                         presentCpuMax / 1e6, acquireCpuMax / 1e6, fenceCpuMax / 1e6));
             }
 
+            if (jitSamples > 0) {
+                if (!out.isEmpty()) {
+                    out.append(" | ");
+                }
+                double jitAvg = jitDelaySum / (double) jitSamples / 1e6;
+                out.append(String.format(Locale.ROOT,
+                        "jit[delay=%.2f, cpu=%.2f ms]",
+                        jitAvg, jitCpuGuardLast / 1e6));
+            }
+
             return out.toString();
         } finally {
             reset();
@@ -290,6 +311,9 @@ public final class PacingStats {
         presentCpuMax = 0L;
         acquireCpuMax = 0L;
         fenceCpuMax = 0L;
+        jitSamples = 0;
+        jitDelaySum = 0L;
+        jitCpuGuardLast = 0L;
     }
 
     static long percentile(long[] sorted, int count, int pct) {
