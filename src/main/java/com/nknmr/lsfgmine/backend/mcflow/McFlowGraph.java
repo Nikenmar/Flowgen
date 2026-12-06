@@ -692,7 +692,7 @@ final class McFlowGraph implements AutoCloseable {
                     .putInt(16, wt.encS2W()[l])
                     .putInt(20, wt.encS2B()[l]);
             vkCmdPushConstants(cmd, s2Pipe.pipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, push);
-            vkCmdDispatch(cmd, ceilDiv(outW, pipelines.fp16() ? 16 : 8), ceilDiv(outH, 8), 1);
+            vkCmdDispatch(cmd, ceilDiv(outW, 8), ceilDiv(outH, 8), 1);
 
             McFlowPipeline s1Pipe = pipelines.encS1(l);
             LsfgPass.computeBarrier(cmd);
