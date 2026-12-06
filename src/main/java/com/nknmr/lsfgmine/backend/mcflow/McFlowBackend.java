@@ -23,7 +23,7 @@ import java.nio.file.Paths;
 import java.util.List;
 
 /**
- * Built-in, open-source Vulkan FP16 neural frame interpolation backend ({@code MCFlowNet v1}).
+ * Built-in, open-source Vulkan FP16 neural frame interpolation backend ({@code MCFlow 1.1}).
  * <p>
  * Runs purely on Vulkan 1.2 compute shaders with bundled FP16 weights (~221 KiB, zero external
  * DLLs), guided by an analytical Camera-Rotation Homography Prior and Temporal Residual Flow
@@ -53,12 +53,12 @@ public final class McFlowBackend implements FrameGeneratorBackend {
 
     @Override
     public String displayName() {
-        return "MCFlow v1 (Built-in AI)";
+        return "MCFlow 1.1 (Built-in AI)";
     }
 
     @Override
     public String shortName() {
-        return "MCFlow v1";
+        return "MCFlow 1.1";
     }
 
     @Override
@@ -80,7 +80,7 @@ public final class McFlowBackend implements FrameGeneratorBackend {
             );
         }
         if (McFlowBackend.class.getResource(McfwModelLoader.BUNDLED_RESOURCE) != null) {
-            return BackendAvailability.ready("Built-in", "mcflow_base_v1.mcfw (221 KiB FP16)");
+            return BackendAvailability.ready("Built-in", "MCFlow 1.1 (221 KiB FP16)");
         }
         return BackendAvailability.unavailable(
                 "Model missing",
