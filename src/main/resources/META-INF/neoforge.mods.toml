@@ -1,62 +1,55 @@
 modLoader = "javafml"
 loaderVersion = "[4,)"
 license = "${mod_license}"
-issueTrackerURL = "https://github.com/nknmr/lsfgmine/issues"
+issueTrackerURL = "https://github.com/Nikenmar/Flowgen/issues"
 
 [[mods]]
 modId = "${mod_id}"
 version = "${mod_version}"
 displayName = "${mod_name}"
+displayURL = "https://github.com/Nikenmar/Flowgen"
 authors = "${mod_authors}"
-logoFile = "assets/lsfgmine/textures/gui/icon.png"
+logoFile = "assets/flowgen/textures/gui/icon.png"
 # Pixel art at sixteen logical pixels, stored at 256. Left to blur it is resampled
 # smooth and the edges turn to mush, which is the one thing this image cannot survive.
 logoBlur = false
 description = '''
-Lossless Scaling Frame Generation (LSFG 3.1) inside Minecraft.
+In-engine AI & optical-flow frame generation for Minecraft (Vulkan).
 
-Interpolates the HUD-less game image and presents the result through a Vulkan
-swapchain, so no window focus is required and the HUD never ghosts. Requires a
-legitimately owned copy of Lossless Scaling; its shaders are read from your own
-installation and are never redistributed.
+Ships with built-in open-source MCFlow 1.1 neural frame interpolation that works
+out of the box with no external files, plus optional Lossless Scaling (LSFG 3.1)
+support using your own legitimately owned Lossless.dll. Interpolates the HUD-less
+world and composites sharp UI on top with built-in borderless fullscreen and
+NVIDIA Reflex low-latency support.
 '''
 
 [[mixins]]
-config = "lsfgmine.mixins.json"
+config = "flowgen.mixins.json"
 
 # Sodium replaces the vanilla video settings screen, so this is how the mod becomes
-# reachable from the menu players actually open. Sodium loads the class by name only when
-# it is present, which is why no dependency on it is declared.
+# reachable from the menu players actually open. Sodium 0.8 loads the class by name
+# only when present; older Sodium versions ignore this property safely.
 [modproperties.${mod_id}]
-"sodium:config_api_user" = "com.nknmr.lsfgmine.compat.sodium.SodiumConfigPage"
+"sodium:config_api_user" = "com.nikenmar.flowgen.compat.sodium.SodiumConfigPage"
 
-[[dependencies.lsfgmine]]
+[[dependencies.flowgen]]
 modId = "neoforge"
 type = "required"
 versionRange = "[21.1,)"
 ordering = "NONE"
 side = "CLIENT"
 
-[[dependencies.lsfgmine]]
+[[dependencies.flowgen]]
 modId = "minecraft"
 type = "required"
 versionRange = "[1.21.1,1.21.2)"
 ordering = "NONE"
 side = "CLIENT"
 
-# Exclusive fullscreen breaks cross-API Vulkan presentation on Windows (Windows re-partitions
-# the card's VRAM budget from ~11 GB to ~8 GB, slowing compute and copies several-fold over
-# twenty seconds). LSFGMine handles this directly via its built-in native-resolution borderless
-# fullscreen controller paired with VK_EXT_full_screen_exclusive (DISALLOWED), so no external
-# borderless mod is required.
-#
-# Sodium is optional: when present, LSFGMine adds its settings page to Sodium's sidebar
-# via sodium:config_api_user; when absent, the vanilla Video Settings button is used.
-# Iris is not required — LSFGMine captures the finished main framebuffer after world
-# rendering, so it runs both with and without shader packs.
-[[dependencies.lsfgmine]]
-modId = "sodium"
-type = "optional"
-versionRange = "[0.8.13-beta.2,)"
-ordering = "AFTER"
-side = "CLIENT"
+# Zero required third-party mods:
+# - Built-in native-resolution borderless fullscreen handles Windows exclusive-fullscreen
+#   VRAM partitioning without needing an external borderless mod.
+# - Sodium is optional (no versionRange declared so packs with Sodium 0.6/0.7 never fail
+#   dependency checks; Mods -> Flowgen -> Config and vanilla Video Settings stay available).
+# - Iris is optional — Flowgen captures the finished main framebuffer after world rendering,
+#   working both with and without shaders.

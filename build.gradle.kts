@@ -5,7 +5,7 @@ plugins {
 
 fun prop(key: String): String = providers.gradleProperty(key).get()
 
-group = "com.nknmr"
+group = "com.nikenmar"
 version = prop("mod_version")
 
 base {
@@ -40,7 +40,7 @@ neoForge {
     runs {
         create("client") {
             client()
-            ideName = "LSFGMine Client"
+            ideName = "Flowgen Client"
             gameDirectory = project.file("run")
             jvmArgument("-Xmx4G")
         }
@@ -109,6 +109,7 @@ dependencies {
 // LWJGL finds a native by asking the classpath for windows/x64/org/lwjgl/<name>, so the
 // library only has to be at that path inside some jar on the classpath. Ours will do.
 tasks.named<Jar>("jar") {
+    from("LICENSE")
     from(provider { shadercNatives.map(::zipTree) }) {
         include("windows/**")
     }
