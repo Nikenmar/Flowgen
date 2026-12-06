@@ -114,8 +114,7 @@ public final class RuntimeSafety {
      * Read as a plain enum, {@code ON} looks like exclusive fullscreen and used to be
      * treated as one. It is not: Cubes Without Borders 3 sizes the window itself and
      * hands GLFW a null monitor for every one of its own types, so {@code ON} with
-     * {@code windows:windowed} - the shipped default, and what this machine runs - is a
-     * window with its border taken off and nothing more.
+     * {@code windows:windowed} (the shipped default) is a borderless window and nothing more.
      * <p>
      * Two types do give the display away. {@code minecraft:default} does nothing at all
      * and leaves vanilla to call {@code glfwSetWindowMonitor} with a real monitor;

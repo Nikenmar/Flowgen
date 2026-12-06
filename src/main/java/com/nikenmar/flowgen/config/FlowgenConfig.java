@@ -60,12 +60,10 @@ public final class FlowgenConfig {
     private static String backend = "mcflow";
     private static int multiplier = 2;
     /**
-     * How much of the frame the flow search looks at.
+     * How much of the frame the motion-estimation pass runs at.
      * <p>
-     * Eight tenths, which is both what the measured working session ran and what Lossless
-     * Scaling itself uses on this machine. Full resolution is the largest search, not the
-     * best-looking result, and it costs the whole difference at a resolution where the
-     * graph already takes three milliseconds of a six millisecond step.
+     * 0.8 matches Lossless Scaling's default balance between motion precision and GPU cost;
+     * full resolution rarely improves visual quality while significantly increasing graph time.
      */
     private static double flowScale = DEFAULT_FLOW_SCALE;
     private static boolean performance;
@@ -288,18 +286,8 @@ public final class FlowgenConfig {
     }
 
     /**
-     * NVIDIA Reflex: {@code off}, {@code on}, or {@code boost}.
-     * <p>
-     * Reflex holds the render thread back until the GPU is ready for it, so the queue of
-     * work waiting ahead of a frame stops growing. It does not shorten the half a rendered
-     * period the mod holds the real frame back by when generating - that is the price of
-     * having somewhere to put a generated frame. {@code boost} additionally keeps the GPU
-     * clocks up while the thread is held, which costs power for a little more consistency.
-     */
-    /**
-     * How far the generated frame leans toward the newer real frame, from nothing to all
-     * the way. Zero is the true midpoint, which is the arithmetically honest answer and
-     * also the one a person could not see at a high frame rate.
+     * How far the generated frame leans toward the newer real frame, from 0.0 (true midpoint)
+     * to 1.0 (fully toward the newer frame).
      */
     public static synchronized double interpolationSkew() {
         load();
@@ -351,6 +339,13 @@ public final class FlowgenConfig {
         return mode.equals("compat") || mode.equals("off") ? mode : "on";
     }
 
+    /**
+     * NVIDIA Reflex mode: {@code off}, {@code on} (default), or {@code boost}.
+     * <p>
+     * Holds each render frame start until the GPU is ready, keeping input sampled right before
+     * rendering rather than behind queued GPU work. {@code boost} additionally keeps GPU clocks
+     * elevated during the wait.
+     */
     public static synchronized String lowLatency() {
         load();
         return lowLatency;

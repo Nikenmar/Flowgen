@@ -20,14 +20,8 @@ import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.RegisterClientCommandsEvent;
 
 /**
- * Records a few frames when the person watching says so.
- *
- * <p>The dump used to start on a timer after a world loaded, which meant it always caught
- * whatever the scene happened to be doing at that moment - and every one of them caught a
- * still or nearly still picture. A still picture is exactly where a generated frame and a
- * real one are supposed to be identical, so those dumps measured the noise floor and
- * settled nothing. Whoever is at the keyboard knows when they are moving. This lets them
- * say it, and answers in chat when the frames are on disk.
+ * Client command {@code /flowgendump [frames]} that records a bounded sequence of presented
+ * frames on demand after a short delay, then announces the output folder in chat.
  */
 @EventBusSubscriber(modid = Flowgen.MOD_ID, value = Dist.CLIENT)
 public final class DumpCommand {

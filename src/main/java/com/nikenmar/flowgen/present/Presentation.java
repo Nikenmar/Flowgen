@@ -214,22 +214,10 @@ public final class Presentation {
     }
 
     /**
-     * Reports whether this frame was presented by Vulkan, and clears the flag.
-     * <p>
-     * Read once per frame by the buffer-swap hook. A false answer means Minecraft's own
-     * presentation must go ahead, which is what makes every failure path here degrade to
-     * an unmodified game rather than to a blank screen.
-     */
-    /**
-     * Records a few frames, a moment from now, because someone asked.
-     * <p>
-     * The dump used to arm itself when the graph was built and start on a timer, which put
-     * it wherever the scene happened to be a few seconds after a world loaded. Every dump
-     * taken that way caught a still picture, and a still picture is where a generated frame
-     * and a real one are meant to be identical - so it measured the noise floor and settled
-     * nothing. The person watching knows when they are moving. This lets them say so.
+     * Records a bounded sequence of presented frames on demand (via {@code /flowgendump})
+     * after a short delay so the player can trigger it while actively moving.
      *
-     * @return what to tell them, or null when it started
+     * @return refusal message, or {@code null} when armed
      */
     public static String requestDump(int frames, long delayNanos) {
         VulkanPresenter active = presenter;
@@ -251,6 +239,9 @@ public final class Presentation {
         });
     }
 
+    /**
+     * Reports whether this frame was presented by Vulkan, and clears the flag.
+     */
     public static boolean consumeFramePresented() {
         boolean presented = framePresented;
         framePresented = false;
@@ -274,13 +265,8 @@ public final class Presentation {
     }
 
     /**
-     * Turns the takeover on or off. Safe to call at any time from the render thread,
-     * including from a settings screen with the game running behind it.
-     */
-    /**
-     * The switch. Its argument is already in the config by the time this is called, and
-     * the environment check below is the one place that decides what to do about it - so
-     * the switch does nothing here but ask that question a frame early.
+     * Re-evaluates presentation engagement after a live config change. Safe to call on the
+     * render thread from any settings screen while the game is running.
      */
     public static void setEnabled(boolean enabled) {
         applyEnvironment();
@@ -402,9 +388,8 @@ public final class Presentation {
             // binding outlives the device that made it on this driver, so the device that
             // made it stays.
             //
-            // It holds a command pool and nothing else; the images, the transport buffers
-            // and the twenty-six passes are still freed when the switch goes off, which is
-            // where all one hundred and ninety-five megabytes were.
+            // The device holds a command pool and nothing else; the frame-generation passes
+            // and intermediate images are still freed when generation is switched off or idle.
             if (context == null) {
                 VkInstance createdInstance = instance;
                 long createdSurface = surface;
@@ -732,13 +717,6 @@ public final class Presentation {
     }
 
     /**
-     * Reads the world into the buffer the interpolation works from, before the interface is
-     * drawn over it.
-     * <p>
-     * Does nothing when the takeover is not engaged, and on frames where no world is drawn
-     * it is simply never reached.
-     */
-    /**
      * The head of a rendered frame: take its id and let Reflex hold us until the GPU is
      * ready. Called before the game samples input, which is where the latency is won.
      */
@@ -765,6 +743,10 @@ public final class Presentation {
         }
     }
 
+    /**
+     * Captures the HUD-less world color buffer immediately before GUI rendering.
+     * Does nothing when presentation is not engaged or interpolation is inactive.
+     */
     public static void captureWorld() {
         VulkanPresenter active = presenter;
         if (active == null) {

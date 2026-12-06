@@ -11,10 +11,10 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Offline analysis for LSFGMine debug frame dumps.
+ * Offline analysis for Flowgen debug frame dumps.
  *
  * Run with Java 21 source-file mode:
- *   java tools/frame-dump/AnalyzeFrameDump.java run/debug/lsfgmine-frames/<capture>
+ *   java tools/frame-dump/AnalyzeFrameDump.java run/debug/flowgen-frames/<capture>
  */
 public final class AnalyzeFrameDump {
     private static final double LR = 0.2126;

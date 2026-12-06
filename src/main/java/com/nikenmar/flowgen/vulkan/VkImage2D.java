@@ -55,13 +55,9 @@ public final class VkImage2D implements AutoCloseable {
     /**
      * Device memory this mod currently holds in images, in bytes.
      * <p>
-     * Worth counting because the cost of this feature is not only time. A machine already
-     * near its video memory at this resolution with a shader pack running will start
-     * evicting to system memory once the mod's own images are added, and evicted memory
-     * makes the very same shaders several times slower without anything leaking - which is
-     * what an evening of leak hunting found nothing to explain. Measured on a 12 GB card:
-     * 10.5 GB resident and 8.2 GB spilled to system memory, with the rendered rate falling
-     * from eighty to twelve and recovering only when the mod released its share.
+     * Tracked so VRAM usage is visible in diagnostics: when a GPU with heavy shader packs
+     * approaches its local VRAM budget and begins spilling to system RAM, compute passes slow
+     * down dramatically without any actual memory leak.
      */
     private static final java.util.concurrent.atomic.AtomicLong RESIDENT =
             new java.util.concurrent.atomic.AtomicLong();

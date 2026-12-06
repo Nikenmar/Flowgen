@@ -166,15 +166,8 @@ final class PresentThread implements AutoCloseable {
     private long graphNanosWorst;
     /** Of the bracket, what went on moving captured screens rather than interpolating. */
     private long copyNanosTotal;
-    /**
-     * Which of the three places a generated frame can die actually killed it.
-     * <p>
-     * Three conditions drop frames and every one of them reports the same thing to the
-     * counter that reaches the log: a number of dropped frames. An evening was spent
-     * reasoning about which was firing, wrongly, twice. They are counted separately now
-     * because the answer costs three integers and the guessing has cost far more.
-     */
-    /** Extras that ran past their moment and were shown anyway, which is the right thing. */
+    // Per-cause counters separating late presents, handoff refusals, and present failures.
+    /** Extras that ran past their deadline and were still presented. */
     private int lateShown;
     private int refusedNotReady;
     private int refusedClaimHeld;
@@ -1062,34 +1055,15 @@ final class PresentThread implements AutoCloseable {
     }
 
     /**
-     * Waits for a display deadline, parking most of the way and spinning the last of it.
+     * Waits for a display deadline, parking most of the way and spinning the final margin.
      * <p>
-     * The margin has to be wider than it looks. GLFW already asks Windows for a one
-     * millisecond timer period, but a park still cannot be shorter than one tick of it:
-     * measured on this machine, any request of a millisecond or less takes 1.22 ms on
-     * average, 1.6 ms at the ninetieth percentile and 2.5 ms at the ninety-ninth. A margin
-     * of a fifth of a millisecond therefore meant that a remainder of, say, eight tenths
-     * still went to a park, which woke up past the deadline - and the spin the margin
-     * exists for never ran at all. At a fifty millisecond step that half-millisecond
-     * overshoot is one per cent and invisible; at eight it turns the intervals into ten
-     * and six by turns, which is exactly the spread that was measured.
+     * Even with Windows' 1 ms timer resolution, {@code LockSupport.parkNanos} typically
+     * overshoots by ~1.2 ms average (up to ~2.5 ms at p99). Spinning the final 2 ms (capped
+     * at one third of the output step) keeps presentation wakeup precision within microseconds.
      * <p>
-     * Two milliseconds covers the ninety-fifth percentile of that overshoot and brings the
-     * average miss from half a millisecond to a few microseconds. It is capped at a third
-     * of the step as well, so a larger multiplier - which waits more often and for shorter
-     * - spends proportionally less of a core spinning rather than more.
-     */
-    /**
-     * Waits out a step's moment, and no longer treats a waiting job as a reason to stop.
-     * <p>
-     * The third place that held the same belief as the two waits below it: that work in the
-     * handoff cell means this batch has fallen behind. It does not - it means the render
-     * thread finished a frame, which it does constantly. Returning early here does not skip
-     * a frame, it presents it immediately, so the whole batch went out back to back and
-     * pacing became a no-op exactly when the pipeline was working. That was not visible
-     * until the second capture set stopped the render thread blocking on the interop, after
-     * which the cell is occupied nearly always. Measured then: jitter of 31 to 35 ms against
-     * a 5.66 ms step.
+     * Never aborts early simply because the handoff cell already holds the next rendered
+     * frame: with double-buffered capture slots, the cell is routinely occupied during normal
+     * operation, and returning early would collapse batch pacing.
      */
     private void waitUntil(long deadline, long stepNanos, PresentJob current, boolean allowPrefetch) {
         long enteredAt = System.nanoTime();
@@ -1561,8 +1535,7 @@ final class PresentThread implements AutoCloseable {
      * <p>A worker still alive after five seconds is left to its own devices. It is a
      * daemon, it will not hold the process open, and everything it owns is destroyed on
      * its own thread as it unwinds - which is the only thread that may destroy them.
-     */
-    /**
+     *
      * @return whether the worker actually stopped, which decides whether anything it was
      *         using may be destroyed
      */

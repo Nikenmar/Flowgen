@@ -109,7 +109,7 @@ class SoftwarePacerTest {
 
     @Test
     void twoXUncappedHasEvenCadenceAndNoSawtooth() {
-        // Mirrors user's RTX 4070 SUPER 3440x1440 Eclipse 2x run: ~8.5 ms GL + 2.8 ms LSFG = 11.3 ms
+        // Typical 2x shader-heavy workload: ~8.5 ms GL + 2.8 ms compute = 11.3 ms total.
         SimResult res = simulate(2, 400, 8_500_000L, 2_800_000L, 250_000L, 0L);
         assertTrue(res.jitterMs() < 0.5,
                 "Expected smooth 2x cadence (jitter < 0.5 ms), got " + res);
@@ -119,7 +119,7 @@ class SoftwarePacerTest {
 
     @Test
     void fourXUncappedHasZeroDownwardFpsDriftAndSmoothCadence() {
-        // Mirrors user's 4x run: ~10.5 ms GL + 5.2 ms LSFG = 15.7 ms, 0.25 ms/present overhead.
+        // Typical 4x workload: ~10.5 ms GL + 5.2 ms compute = 15.7 ms, 0.25 ms/present overhead.
         // Previously drifted from 16.0 ms -> 19.8 ms (63 -> 51 FPS) with 5-7 ms jitter.
         SimResult res = simulate(4, 500, 10_500_000L, 5_200_000L, 250_000L, 0L);
         assertTrue(res.jitterMs() < 0.5,

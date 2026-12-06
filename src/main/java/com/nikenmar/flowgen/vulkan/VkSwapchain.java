@@ -391,23 +391,10 @@ public final class VkSwapchain implements AutoCloseable {
             return VK_PRESENT_MODE_FIFO_KHR;
         }
 
-        // Let the panel follow us, when the panel can.
-        //
-        // A variable-refresh display holds each frame for exactly as long as the
-        // application asks, which is what makes a generated frame land where it was meant
-        // to. It engages on a FIFO chain: the driver then paces the panel to our rate
-        // instead of pacing us to a fixed one, so the usual objection to FIFO - that a
-        // present blocks until the next boundary - does not apply while we stay under the
-        // panel's ceiling.
-        //
-        // Lossless Scaling runs this way on this machine (GsyncSupport in its settings),
-        // with the same multiplier and the same flow scale as this mod, and the person
-        // testing reports its result feels different at identical frame rates. This is the
-        // one difference between the two that is not about the interpolation.
-        //
-        // Off by default because it has to be measured, not argued: if the panel is not in
-        // variable-refresh mode, FIFO is exactly the blocking present the objection
-        // describes.
+        // On variable-refresh displays (G-Sync / FreeSync), FIFO lets the display follow our
+        // paced cadence rather than forcing fixed-refresh boundaries while staying below the
+        // panel's ceiling. Off by default because on a fixed-refresh panel FIFO turns into
+        // ordinary blocking vsync.
         if (com.nikenmar.flowgen.config.FlowgenConfig.displaySync()) {
             return VK_PRESENT_MODE_FIFO_KHR;
         }
@@ -590,6 +577,11 @@ public final class VkSwapchain implements AutoCloseable {
         return images[index];
     }
 
+    /** The raw handle, which the low-latency extension is addressed against. */
+    public long handle() {
+        return swapchain;
+    }
+
     /**
      * The actual number of images supplied by the implementation.
      * <p>
@@ -597,11 +589,6 @@ public final class VkSwapchain implements AutoCloseable {
      * compare this value with {@code surfaceMinImageCount() + M}. If it is smaller, the
      * maximum safe effective multiplier is {@code imageCount() - surfaceMinImageCount()}.
      */
-    /** The raw handle, which the low-latency extension is addressed against. */
-    public long handle() {
-        return swapchain;
-    }
-
     public int imageCount() {
         return images.length;
     }
