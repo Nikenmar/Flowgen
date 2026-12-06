@@ -50,24 +50,13 @@ side = "CLIENT"
 # fullscreen controller paired with VK_EXT_full_screen_exclusive (DISALLOWED), so no external
 # borderless mod is required.
 #
-# Iris and Sodium, which this mod is built on rather than merely compatible with: the
-# capture is taken from Iris's finished frame, and the interpolation is only clean with a
-# shader pack running.
-#
-# The version ranges carry the beta qualifiers on purpose. Maven, which NeoForge uses to
-# compare versions, sorts a qualifier strictly before the release it qualifies - so
-# "[1.8.14,)" rejects 1.8.14-beta.1, which is the build this was developed and tested
-# against, and the mod would refuse to load against the very jar it works with.
-[[dependencies.lsfgmine]]
-modId = "iris"
-type = "required"
-versionRange = "[1.8.14-beta.1,)"
-ordering = "AFTER"
-side = "CLIENT"
-
+# Sodium is optional: when present, LSFGMine adds its settings page to Sodium's sidebar
+# via sodium:config_api_user; when absent, the vanilla Video Settings button is used.
+# Iris is not required — LSFGMine captures the finished main framebuffer after world
+# rendering, so it runs both with and without shader packs.
 [[dependencies.lsfgmine]]
 modId = "sodium"
-type = "required"
+type = "optional"
 versionRange = "[0.8.13-beta.2,)"
 ordering = "AFTER"
 side = "CLIENT"

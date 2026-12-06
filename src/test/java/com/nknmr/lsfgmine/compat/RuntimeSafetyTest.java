@@ -20,13 +20,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class RuntimeSafetyTest {
     @AfterEach
     void clearProbes() {
-        RuntimeSafety.packProbe = null;
         RuntimeSafety.windowProbe = null;
     }
 
     @Test
-    void allowsWhenPackActiveAndWindowSafe() {
-        RuntimeSafety.packProbe = () -> RuntimeSafety.Pack.ACTIVE;
+    void allowsWhenWindowSafe() {
         RuntimeSafety.windowProbe = () -> RuntimeSafety.WindowMode.SAFE;
 
         RuntimeSafety.Decision decision = RuntimeSafety.evaluate();
@@ -36,8 +34,7 @@ class RuntimeSafetyTest {
     }
 
     @Test
-    void blocksExclusiveFullscreenAheadOfPackCheck() {
-        RuntimeSafety.packProbe = () -> RuntimeSafety.Pack.INACTIVE;
+    void blocksExclusiveFullscreen() {
         RuntimeSafety.windowProbe = () -> RuntimeSafety.WindowMode.EXCLUSIVE;
 
         RuntimeSafety.Decision decision = RuntimeSafety.evaluate();
@@ -47,32 +44,12 @@ class RuntimeSafetyTest {
     }
 
     @Test
-    void blocksWhenShaderPackInactive() {
-        RuntimeSafety.packProbe = () -> RuntimeSafety.Pack.INACTIVE;
-        RuntimeSafety.windowProbe = () -> RuntimeSafety.WindowMode.SAFE;
-
-        RuntimeSafety.Decision decision = RuntimeSafety.evaluate();
-        assertTrue(decision.blocked());
-        assertEquals(RuntimeSafety.PACK_REASON, decision.reason());
-    }
-
-    @Test
-    void warnsWithoutBlockingWhenUnverifiable() {
-        RuntimeSafety.packProbe = () -> RuntimeSafety.Pack.UNVERIFIABLE;
-        RuntimeSafety.windowProbe = () -> RuntimeSafety.WindowMode.SAFE;
-
-        RuntimeSafety.Decision packUnknown = RuntimeSafety.evaluate();
-        assertFalse(packUnknown.blocked());
-        assertTrue(packUnknown.warning());
-        assertEquals(RuntimeSafety.PACK_UNVERIFIABLE, packUnknown.reason());
-
-        RuntimeSafety.packProbe = () -> RuntimeSafety.Pack.UNVERIFIABLE;
+    void warnsWithoutBlockingWhenWindowUnverifiable() {
         RuntimeSafety.windowProbe = () -> RuntimeSafety.WindowMode.UNVERIFIABLE;
 
-        RuntimeSafety.Decision bothUnknown = RuntimeSafety.evaluate();
-        assertFalse(bothUnknown.blocked());
-        assertTrue(bothUnknown.warning());
-        assertTrue(bothUnknown.reason().contains(RuntimeSafety.PACK_UNVERIFIABLE));
-        assertTrue(bothUnknown.reason().contains(RuntimeSafety.WINDOW_UNVERIFIABLE));
+        RuntimeSafety.Decision decision = RuntimeSafety.evaluate();
+        assertFalse(decision.blocked());
+        assertTrue(decision.warning());
+        assertEquals(RuntimeSafety.WINDOW_UNVERIFIABLE, decision.reason());
     }
 }

@@ -17,10 +17,9 @@ import java.lang.reflect.Method;
 /**
  * Live environment checks the loader cannot make.
  * <p>
- * Iris being installed only proves the jar resolved — generation is only clean with a
- * shader pack actually running. Exclusive fullscreen re-partitions the card's memory budget
- * on Windows until the picture decays and looks like a fault here. Both are live settings,
- * so the answers are re-read every frame and never written into
+ * Exclusive fullscreen re-partitions the card's memory budget on Windows until cross-API
+ * Vulkan presentation decays and looks like a fault here. Because fullscreen mode is a live
+ * setting, the answer is re-read every frame and never written into
  * {@code Presentation.unavailable}.
  * <p>
  * LSFGMine provides its own built-in borderless fullscreen controller ({@link BorderlessWindow})
@@ -28,7 +27,6 @@ import java.lang.reflect.Method;
  * retained only as a fallback when built-in borderless is explicitly turned off.
  */
 public final class RuntimeSafety {
-    public enum Pack { ACTIVE, INACTIVE, UNVERIFIABLE }
     public enum WindowMode { SAFE, EXCLUSIVE, UNVERIFIABLE }
 
     /**
@@ -50,19 +48,15 @@ public final class RuntimeSafety {
         }
     }
 
-    static final String PACK_REASON = "Enable an Iris shader pack";
     static final String EXCLUSIVE_REASON =
             "Switch off Exclusive Fullscreen (enable Borderless Fullscreen in LSFGMine settings)";
-    static final String PACK_UNVERIFIABLE =
-            "Could not read whether an Iris shader pack is active";
     static final String WINDOW_UNVERIFIABLE =
             "Could not read the window fullscreen mode";
 
     /**
-     * Optional probes so a unit test can drive the decision table without Iris,
-     * CWB, GLFW, or Minecraft. Null means the production probe.
+     * Optional probe so a unit test can drive the decision table without CWB,
+     * GLFW, or Minecraft. Null means the production probe.
      */
-    static PackProbe packProbe;
     static WindowProbe windowProbe;
 
     private static volatile Handles handles = Handles.unresolved();
@@ -72,40 +66,14 @@ public final class RuntimeSafety {
 
     public static Decision evaluate() {
         WindowMode window = windowProbe != null ? windowProbe.get() : nativeWindow();
-        Pack pack = packProbe != null ? packProbe.get() : nativePack();
 
         if (window == WindowMode.EXCLUSIVE) {
             return Decision.block(EXCLUSIVE_REASON);
-        }
-        if (pack == Pack.INACTIVE) {
-            return Decision.block(PACK_REASON);
-        }
-        if (pack == Pack.UNVERIFIABLE && window == WindowMode.UNVERIFIABLE) {
-            return Decision.warn(PACK_UNVERIFIABLE + "; " + WINDOW_UNVERIFIABLE);
-        }
-        if (pack == Pack.UNVERIFIABLE) {
-            return Decision.warn(PACK_UNVERIFIABLE);
         }
         if (window == WindowMode.UNVERIFIABLE) {
             return Decision.warn(WINDOW_UNVERIFIABLE);
         }
         return Decision.allow();
-    }
-
-    private static Pack nativePack() {
-        Handles h = handles();
-        if (h.packInstance == null || h.packInUse == null) {
-            return Pack.UNVERIFIABLE;
-        }
-        try {
-            Object value = h.packInUse.invoke(h.packInstance);
-            if (value instanceof Boolean inUse) {
-                return inUse ? Pack.ACTIVE : Pack.INACTIVE;
-            }
-            return Pack.UNVERIFIABLE;
-        } catch (Throwable throwable) {
-            return Pack.UNVERIFIABLE;
-        }
     }
 
     private static WindowMode nativeWindow() {
@@ -144,9 +112,7 @@ public final class RuntimeSafety {
      * treated as one. It is not: Cubes Without Borders 3 sizes the window itself and
      * hands GLFW a null monitor for every one of its own types, so {@code ON} with
      * {@code windows:windowed} - the shipped default, and what this machine runs - is a
-     * window with its border taken off and nothing more. Blocking it turned frame
-     * generation off for anyone who presses F11 with the mod configured the ordinary
-     * way: one warning at world join, and no generation for the rest of the session.
+     * window with its border taken off and nothing more.
      * <p>
      * Two types do give the display away. {@code minecraft:default} does nothing at all
      * and leaves vanilla to call {@code glfwSetWindowMonitor} with a real monitor;
@@ -228,18 +194,12 @@ public final class RuntimeSafety {
         return created;
     }
 
-    interface PackProbe {
-        Pack get();
-    }
-
     interface WindowProbe {
         WindowMode get();
     }
 
     private record Handles(
             boolean resolved,
-            Object packInstance,
-            Method packInUse,
             Object fullscreenInstance,
             Method fullscreenMode,
             Object configInstance,
@@ -248,20 +208,10 @@ public final class RuntimeSafety {
             Method typeId
     ) {
         static Handles unresolved() {
-            return new Handles(false, null, null, null, null, null, null, null, null);
+            return new Handles(false, null, null, null, null, null, null);
         }
 
         static Handles resolve() {
-            Object pack = null;
-            Method packInUse = null;
-            try {
-                Class<?> api = Class.forName("net.irisshaders.iris.api.v0.IrisApi");
-                pack = api.getMethod("getInstance").invoke(null);
-                packInUse = api.getMethod("isShaderPackInUse");
-            } catch (Throwable throwable) {
-                pack = null;
-                packInUse = null;
-            }
             Object fullscreen = null;
             Method fullscreenMode = null;
             try {
@@ -291,7 +241,7 @@ public final class RuntimeSafety {
                 borderlessType = null;
                 typeId = null;
             }
-            return new Handles(true, pack, packInUse, fullscreen, fullscreenMode,
+            return new Handles(true, fullscreen, fullscreenMode,
                     config, fullscreenType, borderlessType, typeId);
         }
     }
