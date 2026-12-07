@@ -10,9 +10,7 @@ displayName = "${mod_name}"
 displayURL = "https://github.com/Nikenmar/Flowgen"
 authors = "${mod_authors}"
 logoFile = "assets/flowgen/textures/gui/icon.png"
-# Pixel art at sixteen logical pixels, stored at 256. Left to blur it is resampled
-# smooth and the edges turn to mush, which is the one thing this image cannot survive.
-logoBlur = false
+logoBlur = true
 description = '''
 In-engine AI & optical-flow frame generation for Minecraft (Vulkan).
 
