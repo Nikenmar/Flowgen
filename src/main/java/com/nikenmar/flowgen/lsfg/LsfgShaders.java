@@ -139,7 +139,7 @@ public final class LsfgShaders {
             int length = instruction >>> 16;
             int opcode = instruction & 0xFFFF;
 
-            if (opcode == opCapability && length >= 2
+            if (opcode == opCapability && length >= 2 && i + 1 < wordCount
                     && words.getInt((i + 1) * Integer.BYTES) == capabilityStorageImageWriteWithoutFormat) {
                 words.putInt((i + 1) * Integer.BYTES, capabilityShader);
             }
@@ -157,8 +157,9 @@ public final class LsfgShaders {
         return patched;
     }
 
-    private static boolean isSpirv(byte[] bytes) {
-        return bytes.length >= 4
+    static boolean isSpirv(byte[] bytes) {
+        return bytes.length >= 20
+                && (bytes.length & 3) == 0
                 && (bytes[0] & 0xFF) == 0x03
                 && (bytes[1] & 0xFF) == 0x02
                 && (bytes[2] & 0xFF) == 0x23

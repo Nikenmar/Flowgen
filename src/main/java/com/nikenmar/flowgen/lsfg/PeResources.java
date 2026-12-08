@@ -49,6 +49,16 @@ public final class PeResources {
     private static final int SECTION_HEADER_SIZE = 40;
     private static final int DIRECTORY_HEADER_SIZE = 16;
     private static final int DIRECTORY_ENTRY_SIZE = 8;
+    private static final int DATA_ENTRY_SIZE = 16;
+    private static final int DOS_HEADER_MIN_SIZE = 64;
+    private static final int COFF_HEADER_SIZE = 24;
+
+    /** Generous upper bound for a real DLL (~7 MiB today) that blocks OOM on huge files. */
+    static final long MAX_FILE_BYTES = 64L * 1024 * 1024;
+    /** Cumulative cap on extracted RT_RCDATA payloads to prevent resource-aliasing heap bombs. */
+    static final long MAX_TOTAL_RESOURCE_BYTES = 64L * 1024 * 1024;
+    /** Upper bound on entries in a single PE resource directory table. */
+    private static final int MAX_RESOURCE_ENTRIES = 4096;
 
     private PeResources() {
     }
@@ -60,19 +70,36 @@ public final class PeResources {
      * @throws MalformedPeException if it is not a PE32+ image or its tables do not agree
      */
     public static Map<Integer, byte[]> readRcData(Path file) throws IOException {
-        ByteBuffer data = ByteBuffer.wrap(Files.readAllBytes(file)).order(ByteOrder.LITTLE_ENDIAN);
+        long fileSize = Files.size(file);
+        if (fileSize > MAX_FILE_BYTES) {
+            throw new MalformedPeException("PE image exceeds maximum size (" + fileSize + " bytes)");
+        }
+        return readRcData(Files.readAllBytes(file));
+    }
 
+    static Map<Integer, byte[]> readRcData(byte[] rawBytes) {
+        if (rawBytes.length > MAX_FILE_BYTES) {
+            throw new MalformedPeException("PE image exceeds maximum size (" + rawBytes.length + " bytes)");
+        }
+        ByteBuffer data = ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN);
+
+        checkedOffset(data, 0, DOS_HEADER_MIN_SIZE);
         if (u16(data, 0) != DOS_MAGIC) {
             throw new MalformedPeException("not a DOS executable");
         }
         int peOffset = data.getInt(60);
+        checkedOffset(data, peOffset, COFF_HEADER_SIZE);
         if (u32(data, peOffset) != PE_SIGNATURE) {
             throw new MalformedPeException("not a PE image");
         }
 
         int sectionCount = u16(data, peOffset + 6);
         int optionalHeaderSize = u16(data, peOffset + 20);
-        int optionalHeader = peOffset + 24;
+        long optionalHeaderLong = (long) peOffset + COFF_HEADER_SIZE;
+        if (optionalHeaderSize < RESOURCE_DIRECTORY_OFFSET + 8) {
+            throw new MalformedPeException("optional header is too small for a resource directory");
+        }
+        int optionalHeader = checkedOffset(data, optionalHeaderLong, optionalHeaderSize);
         if (u16(data, optionalHeader) != OPTIONAL_MAGIC_PE32_PLUS) {
             throw new MalformedPeException("not a 64-bit image");
         }
@@ -85,7 +112,8 @@ public final class PeResources {
 
         // Resource offsets are relative addresses; everything below works in file offsets,
         // so the section holding the directory supplies the translation between them.
-        int sectionHeaders = optionalHeader + optionalHeaderSize;
+        long sectionHeadersLong = optionalHeaderLong + optionalHeaderSize;
+        int sectionHeaders = checkedOffset(data, sectionHeadersLong, (long) sectionCount * SECTION_HEADER_SIZE);
         long resourceBase = -1;
         for (int i = 0; i < sectionCount; i++) {
             int section = sectionHeaders + i * SECTION_HEADER_SIZE;
@@ -115,6 +143,7 @@ public final class PeResources {
         }
 
         Map<Integer, byte[]> resources = new LinkedHashMap<>();
+        long totalExtracted = 0;
         for (Entry resource : entries(data, typeDirectory, resourceBase)) {
             if (!resource.isDirectory()) {
                 throw new MalformedPeException("resource " + resource.id() + " is not a directory");
@@ -129,19 +158,23 @@ public final class PeResources {
                 throw new MalformedPeException("resource " + resource.id() + " nests too deeply");
             }
 
-            long entry = resourceBase + languages[0].offset();
-            long dataRva = u32(data, (int) entry);
-            int size = (int) u32(data, (int) entry + 4);
+            int dataEntry = checkedOffset(data, resourceBase + languages[0].offset(), DATA_ENTRY_SIZE);
+            long dataRva = u32(data, dataEntry);
+            long sizeLong = u32(data, dataEntry + 4);
             if (dataRva < resourceRva || dataRva > resourceRva + resourceSize) {
                 throw new MalformedPeException("resource " + resource.id() + " points outside the section");
             }
 
             long start = (dataRva - resourceRva) + resourceBase;
-            if (size < 0 || start < 0 || start + size > data.capacity()) {
+            if (sizeLong > MAX_TOTAL_RESOURCE_BYTES || totalExtracted > MAX_TOTAL_RESOURCE_BYTES - sizeLong) {
+                throw new MalformedPeException("extracted RT_RCDATA exceeds maximum size");
+            }
+            if (start < 0 || start + sizeLong > data.capacity()) {
                 throw new MalformedPeException("resource " + resource.id() + " points outside the file");
             }
-            byte[] bytes = new byte[size];
+            byte[] bytes = new byte[(int) sizeLong];
             data.get((int) start, bytes);
+            totalExtracted += sizeLong;
             resources.put(resource.id(), bytes);
         }
         return resources;
@@ -152,6 +185,9 @@ public final class PeResources {
         int named = u16(data, header + 12);
         int numbered = u16(data, header + 14);
         int count = named + numbered;
+        if (count > MAX_RESOURCE_ENTRIES) {
+            throw new MalformedPeException("resource directory has too many entries (" + count + ")");
+        }
 
         Entry[] entries = new Entry[count];
         for (int i = 0; i < count; i++) {
@@ -166,8 +202,8 @@ public final class PeResources {
         return entries;
     }
 
-    private static int checkedOffset(ByteBuffer data, long offset, int length) {
-        if (offset < 0 || offset + length > data.capacity()) {
+    private static int checkedOffset(ByteBuffer data, long offset, long length) {
+        if (offset < 0 || length < 0 || length > data.capacity() || offset > data.capacity() - length) {
             throw new MalformedPeException("a resource table points outside the file");
         }
         return (int) offset;
