@@ -56,7 +56,7 @@ public final class FlowgenConfig {
 
     private static boolean loaded;
 
-    private static boolean enabled;
+    private static boolean enabled = true;
     private static String backend = "mcflow";
     private static int multiplier = 2;
     /**
@@ -96,12 +96,11 @@ public final class FlowgenConfig {
             try (InputStream in = Files.newInputStream(FILE)) {
                 properties.load(in);
             } catch (IOException exception) {
-                // An unreadable file must not take the game down: fall back to defaults,
-                // which leave the mod inert.
+                // An unreadable file must not take the game down: fall back to defaults.
                 properties.clear();
             }
         }
-        enabled = readBoolean(properties, KEY_ENABLED, false);
+        enabled = readBoolean(properties, KEY_ENABLED, true);
         backend = normalizeBackend(properties.getProperty(KEY_BACKEND, "mcflow"));
         multiplier = clamp(readInt(properties, KEY_MULTIPLIER, 2), MIN_MULTIPLIER, MAX_MULTIPLIER);
         flowScale = clamp(readDouble(properties, KEY_FLOW_SCALE, DEFAULT_FLOW_SCALE), MIN_FLOW_SCALE, MAX_FLOW_SCALE);

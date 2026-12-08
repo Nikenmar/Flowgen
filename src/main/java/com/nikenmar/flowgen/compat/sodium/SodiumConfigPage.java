@@ -218,7 +218,7 @@ public final class SodiumConfigPage implements ConfigEntryPoint {
                         .setName(Component.translatable("flowgen.options.enabled"))
                         .setTooltip(Component.translatable("flowgen.options.enabled.tooltip"))
                         .setImpact(OptionImpact.VARIES)
-                        .setDefaultValue(false)
+                        .setDefaultValue(true)
                         .setBinding(
                                 value -> {
                                     FlowgenConfig.setEnabled(value);
