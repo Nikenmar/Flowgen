@@ -14,11 +14,9 @@ logoBlur = true
 description = '''
 In-engine AI & optical-flow frame generation for Minecraft (Vulkan).
 
-Ships with built-in open-source MCFlow 1.1 neural frame interpolation that works
-out of the box with no external files, plus optional Lossless Scaling (LSFG 3.1)
-support using your own legitimately owned Lossless.dll. Interpolates the HUD-less
-world and composites sharp UI on top with built-in borderless fullscreen and
-NVIDIA Reflex low-latency support.
+Generates intermediate frames directly from the HUD-less world and composites
+the real UI cleanly on top. Includes the built-in MCFlow 1.1 model, optional
+Lossless Scaling (LSFG 3.1) support, borderless fullscreen, and NVIDIA Reflex.
 '''
 
 [[mixins]]
