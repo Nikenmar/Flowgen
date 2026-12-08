@@ -1,0 +1,65 @@
+name: Compatibility Report (GPU / Mod / Shader)
+description: Report how Flowgen behaves on an AMD/Intel/NVIDIA GPU, with a specific mod, shader pack, or HDR/VRR monitor.
+title: "[Compat]: "
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to report compatibility issues or verified test results with specific GPUs/drivers (especially AMD RDNA & Intel Arc), rendering mods, shader packs, or HDR/VRR setups.
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Compatibility Area
+      options:
+        - GPU / Driver (AMD, Intel, NVIDIA)
+        - Mod conflict / integration
+        - Shader pack (Iris)
+        - Display / VRR / HDR / Fullscreen
+    validations:
+      required: true
+
+  - type: input
+    id: target
+    attributes:
+      label: GPU, Mod, Shader Pack, or Display Name & Version
+      placeholder: "e.g. Radeon RX 7800 XT (Adrenalin 24.12.1) / Mod Name 1.2.3 / Shader Pack"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Backend Tested
+      options:
+        - MCFlow 1.1 (built-in)
+        - LSFG 3.1 (Lossless Scaling)
+        - Both
+    validations:
+      required: true
+
+  - type: input
+    id: flowgen_version
+    attributes:
+      label: Flowgen Version
+      placeholder: "e.g. 1.0.0-rc.1"
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Observed Behavior
+      description: Explain what breaks, flickers, conflicts, or works (include base FPS vs shown FPS if relevant).
+      placeholder: "Describe what happens in-game..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs_media
+    attributes:
+      label: Logs or Screenshots (optional)
+      description: Paste a [mclo.gs](https://mclo.gs/) link to `latest.log` or drop screenshots/clips directly here.
+    validations:
+      required: false

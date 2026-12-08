@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Requirements & Setup (README)
+    url: https://github.com/Nikenmar/Flowgen#readme
+    about: Check requirements, Lossless.dll lookup paths, and how MCFlow 1.1 / LSFG 3.1 work before opening an issue.

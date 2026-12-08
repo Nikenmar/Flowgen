@@ -1,0 +1,90 @@
+name: Bug Report
+description: Report a crash, visual glitch, black screen, stutter, or broken behavior in Flowgen.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please fill in the GPU, backend, and log fields below so the issue can be reproduced and fixed quickly.
+        For large logs, paste them on [mclo.gs](https://mclo.gs/) and share the link.
+
+  - type: input
+    id: versions
+    attributes:
+      label: Flowgen & NeoForge Version
+      placeholder: "e.g. Flowgen 1.0.0-rc.1, Minecraft 1.21.1, NeoForge 21.1.219"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Frame Generation Backend
+      options:
+        - MCFlow 1.1 (built-in)
+        - LSFG 3.1 (Lossless Scaling)
+        - Both / Happens before generation starts
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU & Driver Version
+      placeholder: "e.g. RTX 4070 SUPER (566.36) / RX 7800 XT (24.12.1) / Arc A770"
+    validations:
+      required: true
+
+  - type: input
+    id: display_settings
+    attributes:
+      label: Display & Flowgen Settings
+      description: Resolution, refresh rate, G-Sync/FreeSync, multiplier, display_sync, borderless_fullscreen, low_latency.
+      placeholder: "e.g. 2560x1440 165Hz G-Sync, 2x, display_sync=false, borderless=on, Reflex=on"
+    validations:
+      required: false
+
+  - type: input
+    id: mods_shaders
+    attributes:
+      label: Shaders & Relevant Mods
+      description: Mention Vanilla or list rendering/HUD mods (Sodium, Iris + shader pack, Distant Horizons, Voxy, Blur+, etc.).
+      placeholder: "e.g. Vanilla / Sodium 0.8 + Iris + Complementary Unbound + Distant Horizons"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened & steps to reproduce
+      description: Describe what went wrong and the exact steps that trigger it.
+      placeholder: |
+        1. Enter a world with...
+        2. Press F11 / open pause menu / switch backend...
+        3. Screen freezes / artifacts appear on...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Crash Report
+      description: |
+        Attach or link `logs/latest.log` (and `hs_err_pid*.log` for JVM/driver crashes).
+        For stutter, low FPS, or pacing issues, enable `debug_metrics=true` in `config/flowgen.properties` for ~15 seconds in-game and include those log lines.
+      placeholder: "Paste https://mclo.gs/... link or relevant log lines here"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Environment Checklist
+      options:
+        - label: I am running Minecraft on Windows 10 or 11 (x64) with a Vulkan 1.2 GPU.
+          required: true
+        - label: I checked existing open issues to avoid duplicates.
+          required: true
+        - label: I am not using Exclusive Fullscreen (or tested with Borderless Fullscreen enabled).
+          required: false
