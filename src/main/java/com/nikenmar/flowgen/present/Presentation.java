@@ -181,6 +181,17 @@ public final class Presentation {
     }
 
     /**
+     * The id of the backend whose pipelines are built and handed to the presenter, or null
+     * while there is none: nothing presented, parked, or the build failed and frames pass
+     * through 1:1. The same id the debug line's tag is chosen from.
+     */
+    public static String backendId() {
+        VulkanPresenter active = presenter;
+        String id = compiledBackendId;
+        return active == null || active.parked() || backendPipelines == null || id.isEmpty() ? null : id;
+    }
+
+    /**
      * Rewrites Minecraft's frame rate line to separate what was drawn from what was shown.
      * <p>
      * The two stop being the same number the moment interpolation is on, and that

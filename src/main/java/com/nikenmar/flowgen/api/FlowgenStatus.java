@@ -24,7 +24,7 @@ import com.nikenmar.flowgen.present.Presentation;
  * says whether the generated frames are being made at all, and {@link #shownFramesPerSecond()}
  * says whether they are reaching the screen. Those two are different questions whenever
  * the engagement policy stands the generation down, and the difference is the fault
- * reporting itself.
+ * reporting itself. {@link #backend()} says which backend makes them.
  */
 public final class FlowgenStatus {
     private FlowgenStatus() {
@@ -53,5 +53,17 @@ public final class FlowgenStatus {
      */
     public static boolean isGenerating() {
         return Presentation.isGenerating();
+    }
+
+    /**
+     * Which backend makes the generated frames: {@code "mcflow"} for the built-in MCFlow
+     * model, {@code "lsfg"} for Lossless Scaling's, or null while no backend is running -
+     * nothing presented, stood down, or its pipelines failed to build.
+     * <p>
+     * The ids are stable. A backend added later gets an id of its own, so a reader should
+     * treat an id it does not know as some other backend, not as either of these.
+     */
+    public static String backend() {
+        return Presentation.backendId();
     }
 }
